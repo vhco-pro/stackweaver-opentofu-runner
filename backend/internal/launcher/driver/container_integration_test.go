@@ -383,7 +383,7 @@ func TestContainerKeepsAFailedJobThenReapsIt(t *testing.T) {
 	if _, err := d.engine().inspect(t.Context(), p.ID); err != nil {
 		t.Fatalf("the failed container is gone %s after it ended, inside keep_failed_jobs_for (%s): %v", time.Since(ended.State.FinishedAt).Round(time.Millisecond), keep, err)
 	}
-	_ = d.Reap(t.Context(), map[string]string{LabelRunner: "keep-" + sfx})
+	_ = d.Reap(t.Context(), map[string]string{LabelRunner: "keep-" + sfx}, nil)
 	since := time.Since(ended.State.FinishedAt)
 	if _, err := d.engine().inspect(t.Context(), p.ID); err != nil && since < keep {
 		t.Fatalf("reaped %s after it ended, inside keep_failed_jobs_for (%s)", since.Round(time.Millisecond), keep)
@@ -391,7 +391,7 @@ func TestContainerKeepsAFailedJobThenReapsIt(t *testing.T) {
 	t.Logf("first sweep %s after the job ended", since.Round(time.Millisecond))
 	// keep_failed_jobs_for passes.
 	time.Sleep(time.Until(ended.State.FinishedAt.Add(keep + time.Second)))
-	_ = d.Reap(t.Context(), map[string]string{LabelRunner: "keep-" + sfx})
+	_ = d.Reap(t.Context(), map[string]string{LabelRunner: "keep-" + sfx}, nil)
 	if _, err := d.engine().inspect(t.Context(), p.ID); !isNotFound(err) {
 		t.Errorf("the kept container outlived keep_failed_jobs_for: %v", err)
 	}
@@ -434,7 +434,7 @@ func TestContainerReapTouchesOnlyItsOwnRunner(t *testing.T) {
 	_, other, _ := runProbe(t, d, Request{JobID: "other-" + sfx, Attempt: 1, KeepFailedFor: time.Millisecond, Env: []string{"PROBE_EXIT=1"}, Labels: map[string]string{LabelRunner: theirs}})
 	time.Sleep(10 * time.Millisecond)
 
-	if err := d.Reap(t.Context(), map[string]string{LabelRunner: mine}); err != nil {
+	if err := d.Reap(t.Context(), map[string]string{LabelRunner: mine}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.engine().inspect(t.Context(), own.ID); !isNotFound(err) {

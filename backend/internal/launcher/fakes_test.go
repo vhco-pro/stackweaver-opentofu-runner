@@ -384,7 +384,7 @@ func (d *fakeDriver) removal(job string) (driver.Placement, bool) {
 }
 
 // Reap records the selector of each sweep of kept placements.
-func (d *fakeDriver) Reap(_ context.Context, selector map[string]string) error {
+func (d *fakeDriver) Reap(_ context.Context, selector map[string]string, _ func(string) bool) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.reaped = append(d.reaped, maps.Clone(selector))

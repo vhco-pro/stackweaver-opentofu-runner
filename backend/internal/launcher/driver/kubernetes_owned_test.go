@@ -307,7 +307,7 @@ func TestKubernetesReapSweepsUnownedJobObjects(t *testing.T) {
 	pool := map[string]any{k8s.LabelManagedBy: k8s.ManagedByLauncher}
 	put("secrets", "sw-pull-ghcr", old, false, pool)
 
-	if err := d.Reap(t.Context(), map[string]string{LabelRunner: "runner-1"}); err != nil {
+	if err := d.Reap(t.Context(), map[string]string{LabelRunner: "runner-1"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	for path, want := range map[string]bool{

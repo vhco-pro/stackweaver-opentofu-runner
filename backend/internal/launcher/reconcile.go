@@ -109,7 +109,8 @@ func (l *Launcher) reserveRecovered(parent context.Context, placements []driver.
 
 func (l *Launcher) startRecovered(parent context.Context, key, jobID string, placement driver.Placement, unplaced *runnercontract.ActiveClaim) {
 	ctx, cancel := context.WithCancel(parent)
-	s := &supervised{jobID: jobID, placement: placement, cancel: cancel}
+	_, known := placementClaim(placement)
+	s := &supervised{jobID: jobID, placement: placement, cancel: cancel, unreportable: unplaced == nil && (!known || jobID == "")}
 	l.mu.Lock()
 	if _, exists := l.inflight[key]; exists {
 		l.mu.Unlock()

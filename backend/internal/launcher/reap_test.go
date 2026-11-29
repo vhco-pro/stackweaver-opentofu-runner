@@ -12,7 +12,7 @@ import (
 )
 
 // A launcher sweeps the failed placements it kept for inspection once their keep_failed_jobs_for
-// has passed: at start and then periodically, only its own (#933, D4, AC25).
+// has passed: once startup recovery is done and then periodically, only its own (#933, D4, AC25).
 func TestLauncherReapsItsKeptPlacements(t *testing.T) {
 	api := newFakeAPI(t, runnercontract.CapabilityJobToken, runnercontract.CapabilityClaimRecovery)
 	d := newFakeDriver("container")
