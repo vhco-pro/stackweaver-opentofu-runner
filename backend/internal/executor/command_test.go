@@ -8,8 +8,10 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -89,15 +91,38 @@ func TestRunDoesNotFailACommandThatExitedWhileItsWriterIsSlow(t *testing.T) {
 	}
 }
 
+// awaitExit waits until the process whose id the command printed on its first line has been reaped.
+func awaitExit(t *testing.T, out *slowWriter) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		line, _, complete := strings.Cut(out.String(), "\n")
+		if !complete {
+			continue
+		}
+		pid, err := strconv.Atoi(line)
+		if err != nil {
+			t.Fatalf("the command printed %q, want its process id", line)
+		}
+		p, err := os.FindProcess(pid)
+		if err != nil || errors.Is(p.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+			return
+		}
+	}
+	t.Fatal("the command did not exit")
+}
+
 // A command that exits on its own is not cut short while a descendant still writes to its pipe;
-// once its context is done, the bound applies.
+// once its context is done, the bound applies. The cancel comes after the command has exited, however
+// long it took to start: before that it would kill the command.
 func TestRunBoundsTheWaitOnlyAfterCancellation(t *testing.T) {
 	shortOrphanPipeWait(t)
 	ctx, cancel := context.WithCancel(t.Context())
-	cmd := exec.CommandContext(ctx, "sh", "-c", "sleep 30 & echo started")
-	var out bytes.Buffer
-	cmd.Stdout = &out
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sh", "-c", "echo $$; sleep 30 &")
+	out := &slowWriter{}
+	cmd.Stdout = out
 	done := runAsync(ctx, cmd)
+	awaitExit(t, out)
 	select {
 	case err := <-done:
 		t.Fatalf("returned before cancellation while a descendant held the pipe: %v", err)
