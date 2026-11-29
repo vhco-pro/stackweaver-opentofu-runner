@@ -487,13 +487,17 @@ func keptFor(p k8s.Pod) time.Duration {
 
 // Reap removes this launcher's ended pods whose keep window has passed, and its per-job Secrets
 // and ServiceAccounts a placement left without an owner (a launcher that stopped between writing
-// one and handing it to its pod), once older than any placement in progress (D8, AC46).
-func (d *Kubernetes) Reap(ctx context.Context, selector map[string]string) error {
+// one and handing it to its pod), once older than any placement in progress (D8, AC46). A pod of a
+// job supervised names is left to its watch, which reports how it ended.
+func (d *Kubernetes) Reap(ctx context.Context, selector map[string]string, supervised func(jobID string) bool) error {
 	var list k8s.PodList
 	if err := d.Client.List(ctx, k8s.Pods, d.Namespace, podSelector(selector), &list); err != nil {
 		return err
 	}
 	for _, pod := range list.Items {
+		if supervised != nil && supervised(pod.Annotations[k8s.AnnotationJobID]) {
+			continue
+		}
 		exit, done := exitOf(pod, d.placementTimeout())
 		if !done {
 			continue

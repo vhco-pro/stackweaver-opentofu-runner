@@ -254,12 +254,12 @@ func TestKubernetesKeepsAFailedPodThenReapsIt(t *testing.T) {
 	if f.get("/api/v1/namespaces/jobs/pods/"+p.ID) == nil {
 		t.Fatal("the failed pod was removed inside its keep window")
 	}
-	_ = d.Reap(t.Context(), map[string]string{LabelRunner: "runner-1"})
+	_ = d.Reap(t.Context(), map[string]string{LabelRunner: "runner-1"}, nil)
 	if f.get("/api/v1/namespaces/jobs/pods/"+p.ID) == nil {
 		t.Fatal("reaped inside its keep window")
 	}
 	f.finish(p.ID, 1, 2*time.Hour)
-	_ = d.Reap(t.Context(), map[string]string{LabelRunner: "runner-1"})
+	_ = d.Reap(t.Context(), map[string]string{LabelRunner: "runner-1"}, nil)
 	if f.get("/api/v1/namespaces/jobs/pods/"+p.ID) != nil {
 		t.Error("the kept pod outlived its window")
 	}

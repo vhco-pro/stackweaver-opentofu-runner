@@ -261,22 +261,21 @@ func (l *Launcher) Run(ctx context.Context) error {
 // Reaper is a driver that keeps failed placements for inspection (keep_failed_jobs_for) and
 // removes them once their window has passed.
 type Reaper interface {
-	Reap(ctx context.Context, selector map[string]string) error
+	// supervised answers whether the launcher watches a job's placement, which the sweep then
+	// leaves alone: the watch reads how it ended, reports it and removes it. Nil supervises nothing.
+	Reap(ctx context.Context, selector map[string]string, supervised func(jobID string) bool) error
 }
 
-// reapKept sweeps this launcher's kept placements at start and then every ReapInterval (AC25).
+// reapKept sweeps this launcher's kept placements every ReapInterval, once recovery allows it (AC25).
 func (l *Launcher) reapKept(ctx context.Context) {
 	r, ok := l.driver.(Reaper)
 	if !ok {
 		return
 	}
-	sel := map[string]string{driver.LabelManaged: "true", driver.LabelRunner: l.client.RunnerID()}
 	t := time.NewTicker(l.cfg.reapInterval())
 	defer t.Stop()
 	for {
-		if err := r.Reap(ctx, sel); err != nil && ctx.Err() == nil {
-			l.client.logf("Sweeping kept placements: %v", err)
-		}
+		l.reapOwn(ctx, r)
 		l.reapLostPeers(ctx, r)
 		select {
 		case <-ctx.Done():
@@ -284,6 +283,30 @@ func (l *Launcher) reapKept(ctx context.Context) {
 		case <-t.C:
 		}
 	}
+}
+
+// reapOwn sweeps this launcher's kept placements. A placement found at start has no watch until
+// reconcile has reserved it, so nothing is swept before then.
+func (l *Launcher) reapOwn(ctx context.Context, r Reaper) {
+	if !l.startupReady.Load() {
+		return
+	}
+	sel := map[string]string{driver.LabelManaged: "true", driver.LabelRunner: l.client.RunnerID()}
+	if err := r.Reap(ctx, sel, l.supervises); err != nil && ctx.Err() == nil {
+		l.client.logf("Sweeping kept placements: %v", err)
+	}
+}
+
+// supervises reports whether the launcher still has a job in flight whose end it can report.
+func (l *Launcher) supervises(jobID string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, s := range l.inflight {
+		if s.jobID == jobID && !s.unreportable {
+			return true
+		}
+	}
+	return false
 }
 
 // reapLostPeers stops and removes what the lost runners the API named left on this driver: a
@@ -318,7 +341,7 @@ func (l *Launcher) reapLostPeers(ctx context.Context, r Reaper) {
 				l.client.logf("Stopping %s of lost launcher %s: %v", p.ID, peer, err)
 			}
 		}
-		if err := r.Reap(ctx, sel); err != nil && ctx.Err() == nil {
+		if err := r.Reap(ctx, sel, nil); err != nil && ctx.Err() == nil {
 			l.client.logf("Sweeping the placements of lost launcher %s: %v", peer, err)
 		}
 	}

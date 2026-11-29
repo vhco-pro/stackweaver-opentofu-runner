@@ -30,6 +30,9 @@ type supervised struct {
 	// token is the job's token, which the launcher reports a failure of the job with.
 	token    string
 	expected runnercontract.JobTokenRequest
+	// unreportable is a recovered placement without the identity a job token needs: recovery holds
+	// its capacity but can never report how it ended, so the sweep still removes it.
+	unreportable bool
 }
 
 func (l *Launcher) watch(ctx context.Context, s *supervised, timeout time.Duration) {
