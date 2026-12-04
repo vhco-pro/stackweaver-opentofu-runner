@@ -96,3 +96,57 @@ func TestFirewallScript_HostIdentityLeavesMetadataOpen(t *testing.T) {
 		}
 	}
 }
+
+// enforcedEntries is the enforced segment of a limits report (the text after "resource limits
+// enforced: " up to the next ";" or the end), split on ", " into complete key=value entries (AC-11).
+func enforcedEntries(report string) []string {
+	const prefix = "resource limits enforced: "
+	i := strings.Index(report, prefix)
+	if i < 0 {
+		return nil
+	}
+	seg := report[i+len(prefix):]
+	if j := strings.Index(seg, ";"); j >= 0 {
+		seg = seg[:j]
+	}
+	return strings.Split(seg, ", ")
+}
+
+// The enforced-limits line names the ephemeral-storage limit beside CPU and memory, and the AC-11
+// segment check tells an enforced storage limit from an unenforced or different one (AC-11).
+func TestLimitsReportNamesEphemeralStorage(t *testing.T) {
+	r := Resources{CPULimit: "2", MemoryLimit: "2Gi", EphemeralStorageLimit: "8Gi"}
+	applied := podLimits(r)
+	if !slices.Equal(applied, []string{"cpu=2", "memory=2Gi", "ephemeral-storage=8Gi"}) {
+		t.Fatalf("podLimits = %v", applied)
+	}
+	got := LimitsReport(r, applied)
+	if got != "resource limits enforced: cpu=2, memory=2Gi, ephemeral-storage=8Gi" {
+		t.Errorf("report = %q", got)
+	}
+	want := []string{"cpu=2", "memory=2Gi", "ephemeral-storage=8Gi"}
+	hasAll := func(report string) bool {
+		entries := enforcedEntries(report)
+		for _, w := range want {
+			if !slices.Contains(entries, w) {
+				return false
+			}
+		}
+		return true
+	}
+	if !hasAll(got) {
+		t.Errorf("enforced segment of %q lacks one of %v", got, want)
+	}
+	for _, bad := range []string{
+		"resource limits enforced: cpu=2, memory=2Gi; resource limits not enforced by this driver or engine: ephemeral-storage=8Gi",
+		"resource limits enforced: cpu=20, memory=2Gi, ephemeral-storage=8Gi",
+	} {
+		if hasAll(bad) {
+			t.Errorf("the segment check accepts %q", bad)
+		}
+	}
+	// A driver that enforces only CPU and memory reports the storage limit as not enforced.
+	if got := LimitsReport(r, []string{"cpu=2", "memory=2Gi"}); !strings.Contains(got, "not enforced by this driver or engine: ephemeral-storage=8Gi") {
+		t.Errorf("report without storage enforcement = %q", got)
+	}
+}
