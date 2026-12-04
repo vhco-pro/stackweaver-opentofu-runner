@@ -42,6 +42,10 @@ type Config struct {
 	// hands the launcher more.
 	Capacity    int
 	NetworkMode string
+	// JobResources are the job defaults the six RUNNER_JOB_* resource variables set, as validated
+	// Kubernetes quantities; a Kubernetes-driver claim merges them with the pool's limits, and they
+	// are empty on every other driver, which refuses the variables at start.
+	JobResources driver.Resources
 	// JobImages maps each engine to its job image, which a job that names no run image runs in
 	// (one-launcher spec, A3).
 	JobImages map[string]string
@@ -599,8 +603,8 @@ func (l *Launcher) acquire(ctx context.Context, offer runnercontract.PendingJob,
 	if id := tok.Identity; id != nil {
 		req.Identity = &driver.Identity{Mechanism: id.Mechanism, ServiceAccount: id.ServiceAccount, Annotations: id.Annotations, PerJob: id.PerJob}
 	}
+	req.Resources = l.placementResources(tok.Pool)
 	if p := tok.Pool; p != nil {
-		req.Resources = driver.Resources{CPULimit: p.CPULimit, MemoryLimit: p.MemoryLimit, Required: p.LimitsRequired}
 		req.KeepFailedFor = time.Duration(p.KeepFailedForSeconds) * time.Second
 	}
 	if tok.Pool == nil || !tok.Pool.NoLocalReadthrough {

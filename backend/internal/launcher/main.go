@@ -160,6 +160,9 @@ func ConfigFromEnv(b Binary, getenv func(string) string) (Config, error) {
 		}
 		cfg.DrainGrace = d
 	}
+	if err := jobResourcesFromEnv(&cfg, getenv); err != nil {
+		return cfg, err
+	}
 	if err := cacheFromEnv(&cfg, getenv); err != nil {
 		return cfg, err
 	}

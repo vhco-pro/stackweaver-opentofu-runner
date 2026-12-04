@@ -50,6 +50,10 @@ type Resources struct {
 	CPULimit      string
 	MemoryRequest string
 	MemoryLimit   string
+	// EphemeralStorageRequest and EphemeralStorageLimit are applied by the Kubernetes driver only;
+	// the limit also bounds each of the pod's scratch volumes.
+	EphemeralStorageRequest string
+	EphemeralStorageLimit   string
 	// Required refuses a placement whose limits the driver cannot enforce.
 	Required bool
 	Class    string

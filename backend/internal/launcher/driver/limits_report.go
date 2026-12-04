@@ -11,8 +11,8 @@ import (
 // job's output (#933, D4, AC24). The executor reads the same name (executor.EnvLimitsReport).
 const EnvLimitsReport = "STACKWEAVER_LIMITS_REPORT"
 
-// LimitsReport says which of the limits a job's pool asked for the driver enforced (applied, as
-// "cpu=1" and "memory=1Gi") and which it could not, or "" when the pool asked for none.
+// LimitsReport says which of a job's limits the driver enforced (applied, as "cpu=1",
+// "memory=1Gi" and "ephemeral-storage=8Gi") and which it could not, or "" when the job has none.
 func LimitsReport(r Resources, applied []string) string {
 	var requested []string
 	if r.CPULimit != "" {
@@ -20,6 +20,9 @@ func LimitsReport(r Resources, applied []string) string {
 	}
 	if r.MemoryLimit != "" {
 		requested = append(requested, "memory="+r.MemoryLimit)
+	}
+	if r.EphemeralStorageLimit != "" {
+		requested = append(requested, "ephemeral-storage="+r.EphemeralStorageLimit)
 	}
 	if len(requested) == 0 {
 		return ""
