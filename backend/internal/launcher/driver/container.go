@@ -575,7 +575,7 @@ func (d *Container) removeContainer(ctx context.Context, id string, labels map[s
 
 // Reap removes ended job containers whose keep_failed_jobs_for has passed, and every ended one when
 // the pool keeps none.
-func (d *Container) Reap(ctx context.Context, selector map[string]string, supervised func(jobID string) bool) error {
+func (d *Container) Reap(ctx context.Context, selector map[string]string, leave func(Placement) bool) error {
 	e := d.engine()
 	sel := maps.Clone(selector)
 	if sel == nil {
@@ -590,7 +590,7 @@ func (d *Container) Reap(ctx context.Context, selector map[string]string, superv
 		if c.State == "running" || c.State == "created" || c.State == "restarting" {
 			continue
 		}
-		if supervised != nil && supervised(c.Labels[LabelJob]) {
+		if leave != nil && leave(Placement{ID: c.ID, Labels: c.Labels}) {
 			continue
 		}
 		var st struct {

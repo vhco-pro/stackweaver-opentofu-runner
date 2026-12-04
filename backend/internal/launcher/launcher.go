@@ -183,6 +183,13 @@ type Launcher struct {
 	// lostPeers are the lost runners of this launcher's pool the API last named (ReapRunners),
 	// whose leftover placements the reap sweep stops and removes (AC67).
 	lostPeers atomic.Pointer[[]string]
+	// listed is what the sweep last listed of them, for the loop to take before a heartbeat; orphans
+	// hands back what its answer confirmed.
+	listed  atomic.Pointer[orphans]
+	orphans chan orphans
+	// named wakes the sweep when the API first names a lost runner, so a launcher that exits before
+	// its next sweep still cleans up after it.
+	named chan struct{}
 
 	mu       sync.Mutex
 	inflight map[string]*supervised
@@ -206,6 +213,8 @@ func New(cfg Config, d driver.Driver) *Launcher {
 		cfg: cfg, client: c, driver: d, goos: runtime.GOOS,
 		poller:      &Poller{Client: c, Wait: cfg.HeartbeatWait},
 		inflight:    map[string]*supervised{},
+		orphans:     make(chan orphans, 1),
+		named:       make(chan struct{}, 1),
 		done:        make(chan struct{}, 1),
 		inContainer: runsInAContainer(),
 		promotions:  make(chan promotion, 64),
@@ -265,9 +274,9 @@ func (l *Launcher) Run(ctx context.Context) error {
 // Reaper is a driver that keeps failed placements for inspection (keep_failed_jobs_for) and
 // removes them once their window has passed.
 type Reaper interface {
-	// supervised answers whether the launcher watches a job's placement, which the sweep then
-	// leaves alone: the watch reads how it ended, reports it and removes it. Nil supervises nothing.
-	Reap(ctx context.Context, selector map[string]string, supervised func(jobID string) bool) error
+	// leave answers whether the sweep leaves a placement alone, such as one whose watch reads how it
+	// ended, reports it and removes it. Nil leaves none.
+	Reap(ctx context.Context, selector map[string]string, leave func(driver.Placement) bool) error
 }
 
 // reapKept sweeps this launcher's kept placements every ReapInterval, once recovery allows it (AC25).
@@ -280,11 +289,18 @@ func (l *Launcher) reapKept(ctx context.Context) {
 	defer t.Stop()
 	for {
 		l.reapOwn(ctx, r)
-		l.reapLostPeers(ctx, r)
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
+		l.listOrphans(ctx)
+		for waiting := true; waiting; {
+			select {
+			case <-ctx.Done():
+				return
+			case found := <-l.orphans:
+				l.reapOrphans(ctx, r, found)
+			case <-l.named:
+				l.listOrphans(ctx)
+			case <-t.C:
+				waiting = false
+			}
 		}
 	}
 }
@@ -296,7 +312,7 @@ func (l *Launcher) reapOwn(ctx context.Context, r Reaper) {
 		return
 	}
 	sel := map[string]string{driver.LabelManaged: "true", driver.LabelRunner: l.client.RunnerID()}
-	if err := r.Reap(ctx, sel, l.supervises); err != nil && ctx.Err() == nil {
+	if err := r.Reap(ctx, sel, func(p driver.Placement) bool { return l.supervises(p.Labels[driver.LabelJob]) }); err != nil && ctx.Err() == nil {
 		l.client.logf("Sweeping kept placements: %v", err)
 	}
 }
@@ -313,39 +329,74 @@ func (l *Launcher) supervises(jobID string) bool {
 	return false
 }
 
-// reapLostPeers stops and removes what the lost runners the API named left on this driver: a
-// replaced launcher's running pods or containers, whose work the API has already settled and
-// whose tokens it revoked (#933, D3, AC67). Only placements labelled with a named runner are
-// touched, so a live peer's work never is; the API names a runner only once the monitor has
-// marked it offline.
-func (l *Launcher) reapLostPeers(ctx context.Context, r Reaper) {
-	peers := l.lostPeers.Load()
-	if peers == nil {
+// orphans are runners the API named lost and the placements they left.
+type orphans struct {
+	peers  []string
+	placed []driver.Placement
+}
+
+// listOrphans lists the placements of the runners the API last named lost, in one request whatever
+// their number, and leaves them for the loop, which takes them before its next heartbeat. The sweep
+// calls it, so a slow cluster or engine holds no heartbeat back.
+func (l *Launcher) listOrphans(ctx context.Context) {
+	named := l.lostPeers.Load()
+	if named == nil {
 		return
 	}
 	self := l.client.RunnerID()
-	for _, peer := range *peers {
-		if peer == "" || peer == self {
+	peers := slices.DeleteFunc(slices.Clone(*named), func(id string) bool { return id == "" || id == self })
+	if len(peers) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	placed, err := l.driver.List(ctx, map[string]string{driver.LabelManaged: "true"})
+	if err != nil {
+		l.client.logf("Listing the placements of lost launchers: %v", err)
+		return
+	}
+	placed = slices.DeleteFunc(placed, func(p driver.Placement) bool { return !slices.Contains(peers, p.Labels[driver.LabelRunner]) })
+	l.listed.Store(&orphans{peers: peers, placed: placed})
+}
+
+// confirmOrphans hands the sweep the listed runners the answer still names lost, with their
+// placements. The API names an offline runner only while it has no active claim and no live job
+// token, and a placement exists only once its claim does. So a placement listed before the request,
+// of a runner named in its answer, belongs to a settled claim, which is never active again. A runner
+// that is back online, or has claimed since, is not named, and what it places later was not listed.
+func (l *Launcher) confirmOrphans(listed *orphans, lost []string) {
+	if listed == nil {
+		return
+	}
+	listed.peers = slices.DeleteFunc(listed.peers, func(id string) bool { return !slices.Contains(lost, id) })
+	listed.placed = slices.DeleteFunc(listed.placed, func(p driver.Placement) bool { return !slices.Contains(lost, p.Labels[driver.LabelRunner]) })
+	if len(listed.peers) == 0 {
+		return
+	}
+	select {
+	case l.orphans <- *listed:
+	default: // The previous ones are still being stopped; a later answer confirms these again.
+	}
+}
+
+// reapOrphans stops and removes the confirmed placements of lost runners: a replaced launcher's
+// running pods or containers, whose work the API has already settled and whose tokens it revoked
+// (#933, D3, AC67). A lost runner without placements can still have left other objects.
+func (l *Launcher) reapOrphans(ctx context.Context, r Reaper, found orphans) {
+	ids := map[string]bool{}
+	for _, p := range found.placed {
+		ids[p.ID] = true
+		if p.Ended {
 			continue
 		}
+		l.client.logf("Stopping %s, left running by lost launcher %s", p.ID, p.Labels[driver.LabelRunner])
+		if err := l.driver.Kill(ctx, p, l.cfg.killGrace()); err != nil && ctx.Err() == nil {
+			l.client.logf("Stopping %s of lost launcher %s: %v", p.ID, p.Labels[driver.LabelRunner], err)
+		}
+	}
+	for _, peer := range found.peers {
 		sel := map[string]string{driver.LabelManaged: "true", driver.LabelRunner: peer}
-		placed, err := l.driver.List(ctx, sel)
-		if err != nil {
-			if ctx.Err() == nil {
-				l.client.logf("Listing the placements of lost launcher %s: %v", peer, err)
-			}
-			continue
-		}
-		for _, p := range placed {
-			if p.Ended || p.Labels[driver.LabelRunner] != peer {
-				continue
-			}
-			l.client.logf("Stopping %s, left running by lost launcher %s", p.ID, peer)
-			if err := l.driver.Kill(ctx, p, l.cfg.KillGrace); err != nil && ctx.Err() == nil {
-				l.client.logf("Stopping %s of lost launcher %s: %v", p.ID, peer, err)
-			}
-		}
-		if err := r.Reap(ctx, sel, nil); err != nil && ctx.Err() == nil {
+		if err := r.Reap(ctx, sel, func(p driver.Placement) bool { return !ids[p.ID] }); err != nil && ctx.Err() == nil {
 			l.client.logf("Sweeping the placements of lost launcher %s: %v", peer, err)
 		}
 	}
@@ -464,6 +515,7 @@ func (l *Launcher) loop(ctx context.Context) {
 			state.Status = "busy"
 		}
 		state.Inventory = l.inventoryDue(ctx)
+		listed := l.listed.Swap(nil)
 		var resp runnercontract.HeartbeatResponse
 		var err error
 		if free > 0 {
@@ -482,7 +534,13 @@ func (l *Launcher) loop(ctx context.Context) {
 			// Every answer replaces the list: a runner the API no longer names (back online under
 			// the same identity) is never reaped from a stale one.
 			peers := slices.Clone(resp.ReapRunners)
-			l.lostPeers.Store(&peers)
+			if before := l.lostPeers.Swap(&peers); len(peers) > 0 && (before == nil || len(*before) == 0) {
+				select {
+				case l.named <- struct{}{}:
+				default:
+				}
+			}
+			l.confirmOrphans(listed, peers)
 			if resp.Drain {
 				l.client.logf("The API asked this launcher to drain")
 				return
