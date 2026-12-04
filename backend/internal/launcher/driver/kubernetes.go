@@ -469,6 +469,9 @@ func (d *Kubernetes) Kill(ctx context.Context, p Placement, grace time.Duration)
 	return err
 }
 
+// removeGrace is the grace of a pod removed while its executor still runs, the job pod's own.
+const removeGrace = 60 * time.Second
+
 // Remove deletes an ended pod (and with it its Secret and ServiceAccount), except a failed one
 // kept for inspection, which Reap removes later (AC25).
 func (d *Kubernetes) Remove(ctx context.Context, p Placement) error {
@@ -477,10 +480,18 @@ func (d *Kubernetes) Remove(ctx context.Context, p Placement) error {
 	if errors.Is(err, k8s.ErrNotFound) {
 		return nil
 	}
-	if err == nil {
-		if exit, done := exitOf(pod, d.placementTimeout()); done && !p.Canceled && exit.Code != 0 && keptFor(pod) > 0 {
-			return nil
-		}
+	if err != nil {
+		// Whether it has ended is not known: with grace it can finish if it still runs.
+		return d.Kill(ctx, p, removeGrace)
+	}
+	exit, done := exitOf(pod, d.placementTimeout())
+	switch {
+	case done && !p.Canceled && exit.Code != 0 && keptFor(pod) > 0:
+		return nil
+	case !done && pod.DeletionTimestamp != "":
+		return nil // already being deleted with its grace
+	case !done:
+		return d.Kill(ctx, p, removeGrace) // a stop that did not reach it
 	}
 	return d.Kill(ctx, p, 0)
 }
@@ -495,15 +506,15 @@ func keptFor(p k8s.Pod) time.Duration {
 
 // Reap removes this launcher's ended pods whose keep window has passed, and its per-job Secrets
 // and ServiceAccounts a placement left without an owner (a launcher that stopped between writing
-// one and handing it to its pod), once older than any placement in progress (D8, AC46). A pod of a
-// job supervised names is left to its watch, which reports how it ended.
-func (d *Kubernetes) Reap(ctx context.Context, selector map[string]string, supervised func(jobID string) bool) error {
+// one and handing it to its pod), once older than any placement in progress (D8, AC46). A pod
+// leave answers for, such as one whose watch reports how it ended, stays.
+func (d *Kubernetes) Reap(ctx context.Context, selector map[string]string, leave func(Placement) bool) error {
 	var list k8s.PodList
 	if err := d.Client.List(ctx, k8s.Pods, d.Namespace, podSelector(selector), &list); err != nil {
 		return err
 	}
 	for _, pod := range list.Items {
-		if supervised != nil && supervised(pod.Annotations[k8s.AnnotationJobID]) {
+		if leave != nil && leave(Placement{ID: pod.Name, Node: pod.Spec.NodeName, Labels: placementLabels(pod)}) {
 			continue
 		}
 		exit, done := exitOf(pod, d.placementTimeout())
