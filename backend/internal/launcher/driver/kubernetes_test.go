@@ -427,3 +427,21 @@ func TestKubernetesSetsTheImagePullPolicy(t *testing.T) {
 		}
 	}
 }
+
+// podRequest hands the renderer all six requests and limits of the placement (AC-01).
+func TestKubernetesPodRequestCopiesAllSixResources(t *testing.T) {
+	_, d := newKubeDriver(t)
+	req := kubeRequest()
+	req.Resources = Resources{
+		CPURequest: "250m", CPULimit: "2", MemoryRequest: "512Mi", MemoryLimit: "2Gi",
+		EphemeralStorageRequest: "1Gi", EphemeralStorageLimit: "8Gi",
+	}
+	got := d.podRequest(req).Resources
+	want := k8s.Resources{
+		CPURequest: "250m", CPULimit: "2", MemoryRequest: "512Mi", MemoryLimit: "2Gi",
+		EphemeralStorageRequest: "1Gi", EphemeralStorageLimit: "8Gi",
+	}
+	if got != want {
+		t.Errorf("pod request resources = %+v, want %+v", got, want)
+	}
+}

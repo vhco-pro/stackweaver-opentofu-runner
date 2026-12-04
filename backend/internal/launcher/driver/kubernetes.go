@@ -157,7 +157,11 @@ func (d *Kubernetes) podRequest(req Request) k8s.PodRequest {
 		Image: req.Image, PlatformImage: d.JobImages[req.Kind], ExecutorPath: executorPath,
 		ImagePullPolicy: kubePullPolicy[d.JobImagePull],
 		Env:             env, Token: req.Token, Labels: labels,
-		Resources:    k8s.Resources{CPURequest: req.Resources.CPURequest, CPULimit: req.Resources.CPULimit, MemoryRequest: req.Resources.MemoryRequest, MemoryLimit: req.Resources.MemoryLimit},
+		Resources: k8s.Resources{
+			CPURequest: req.Resources.CPURequest, CPULimit: req.Resources.CPULimit,
+			MemoryRequest: req.Resources.MemoryRequest, MemoryLimit: req.Resources.MemoryLimit,
+			EphemeralStorageRequest: req.Resources.EphemeralStorageRequest, EphemeralStorageLimit: req.Resources.EphemeralStorageLimit,
+		},
 		RuntimeClass: runtime, RunAsUser: d.RunAsUser,
 	}
 }
@@ -266,7 +270,8 @@ type jobObject struct {
 	name string
 }
 
-// podLimits are the limits a pod enforces: every one the request sets, as "cpu=1" and "memory=1Gi".
+// podLimits are the limits a pod's spec carries: every one the request sets, as "cpu=1",
+// "memory=1Gi" and "ephemeral-storage=8Gi". How the node enforces them is the cluster's.
 func podLimits(r Resources) []string {
 	var applied []string
 	if r.CPULimit != "" {
@@ -274,6 +279,9 @@ func podLimits(r Resources) []string {
 	}
 	if r.MemoryLimit != "" {
 		applied = append(applied, "memory="+r.MemoryLimit)
+	}
+	if r.EphemeralStorageLimit != "" {
+		applied = append(applied, "ephemeral-storage="+r.EphemeralStorageLimit)
 	}
 	return applied
 }
