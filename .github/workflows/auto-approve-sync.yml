@@ -1,72 +1,136 @@
 # Copyright (c) 2025 VH & Co BV. Licensed under the Business Source License 1.1. See LICENSE for details.
-#
-# Auto-approve and auto-merge sync PRs authored by stackweaver-release-bot[bot].
-#
-# This workflow implements D-SYNC-PR. Full threat model and rationale:
-#   - Public:   docs/security/sync-architecture.md (in monorepo)
-#   - Internal: docs/internal/security/osps-baseline-audit.md §14
-#
-# It performs NO actions/checkout, NO execution of PR code, and reads only
-# github.event.pull_request.* metadata. The four hard gates in `if:` below
-# enforce the security boundary; do not weaken them without audit review.
 
 name: Auto-approve sync PR
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows: [CodeQL]
+    types: [completed]
 
 permissions: {}
 
 concurrency:
-  group: auto-approve-${{ github.event.pull_request.number }}
+  group: auto-approve-${{ github.event.workflow_run.head_branch }}
   cancel-in-progress: false
 
 jobs:
   approve-and-merge:
     runs-on: ubuntu-latest
-    # Gate 1: author must be the release-bot App (the [bot] suffix is GitHub-reserved, unspoofable).
-    # Gate 2: branch must follow sync/* convention.
-    # Gate 3: PR must originate from the satellite itself, not a fork.
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
     if: >
-      github.event.pull_request.user.login == 'stackweaver-release-bot[bot]' &&
-      startsWith(github.event.pull_request.head.ref, 'sync/') &&
-      github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name
+      github.ref == 'refs/heads/main' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.path == '.github/workflows/codeql.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'sync/')
     steps:
+      # This job runs from the default branch and reads only GitHub API data.
+      # It never checks out PR code, downloads artifacts or restores a cache.
+      - name: Verify the tested sync PR and its changes
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_REF: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$HEAD_REF" =~ ^sync/[0-9a-f]{7,40}$ || ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::Invalid sync branch or commit.'
+            exit 1
+          fi
+
+          # CodeQL runs created by the release bot can have an empty pull_requests array.
+          candidates=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=open -f base=main -f head="$GITHUB_REPOSITORY_OWNER:$HEAD_REF" -F per_page=2)
+          if [[ $(jq 'length' <<<"$candidates") == 0 ]]; then
+            echo 'No open sync PR for this completed run.'
+            exit 0
+          fi
+          if ! pr=$(jq -er --arg repo "$GITHUB_REPOSITORY" --arg ref "$HEAD_REF" --arg sha "$HEAD_SHA" '
+            select(length == 1) | .[0] | select(
+              .draft == false and .user.login == "stackweaver-release-bot[bot]" and
+              .base.repo.full_name == $repo and .base.ref == "main" and
+              .head.repo.full_name == $repo and .head.ref == $ref and .head.sha == $sha
+            ) | .number | select(type == "number" and . > 0 and . == floor)' <<<"$candidates"); then
+            echo '::error::The completed check does not match exactly one open release-bot sync PR.'
+            exit 1
+          fi
+
+          endpoint="repos/$GITHUB_REPOSITORY/pulls/$pr"
+          before=$(gh api "$endpoint")
+          files=$(gh api --paginate --slurp "$endpoint/files?per_page=100")
+          after=$(gh api "$endpoint")
+          snapshot='[.state, .draft, .head.sha, .base.sha, .base.ref, .changed_files]'
+          if [[ $(jq -c "$snapshot" <<<"$before") != "$(jq -c "$snapshot" <<<"$after")" ]] ||
+            ! count=$(jq -er --arg sha "$HEAD_SHA" '
+              select(.state == "open" and .draft == false and .head.sha == $sha and .base.ref == "main")
+              | .changed_files | select(type == "number" and . > 0 and . <= 3000 and . == floor)' <<<"$after"); then
+            echo '::error::The PR changed during validation or its changed-file count cannot be verified.'
+            exit 1
+          fi
+          base_sha=$(jq -er '.base.sha | select(test("^[0-9a-f]{40}$"))' <<<"$after")
+
+          if ! jq -e --argjson count "$count" '
+            def workflow_path: test("^\\.github/workflows(/|$)"; "i");
+            if type != "array" or any(.[]; type != "array") then error("invalid file pages") else [.[][]] end
+            | length == $count and (unique_by(.filename) | length) == $count and all(.[];
+              (.filename | type == "string" and length > 0) and
+              (.filename | workflow_path | not) and
+              (if .status == "renamed" then (.previous_filename | type == "string" and length > 0) else true end) and
+              (if has("previous_filename") then (.previous_filename | workflow_path | not) else true end)
+            )' <<<"$files" >/dev/null; then
+            echo '::error::Workflow changes or an incomplete file list require manual review.'
+            exit 1
+          fi
+          printf 'pr=%s\nhead_sha=%s\nbase_sha=%s\n' "$pr" "$HEAD_SHA" "$base_sha" >> "$GITHUB_OUTPUT"
+
       - name: Mint pr-reviewer App token
         id: app-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        if: steps.guard.outputs.pr != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.PR_REVIEWER_APP_ID }}
           private-key: ${{ secrets.PR_REVIEWER_PRIVATE_KEY }}
 
-      # Gate 4: refuse to auto-approve any PR that touches workflow files.
-      # Belt + suspenders — the pr-reviewer App also lacks workflows:write,
-      # so GitHub would reject the merge server-side anyway, but failing
-      # fast here keeps the audit log clean.
-      - name: Gate 4 — refuse if PR touches .github/workflows/**
+      - name: Approve the verified commit and enable squash auto-merge
+        if: steps.guard.outputs.pr != ''
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          PR: ${{ github.event.pull_request.number }}
-          REPO: ${{ github.repository }}
+          PR: ${{ steps.guard.outputs.pr }}
+          HEAD_REF: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ steps.guard.outputs.head_sha }}
+          BASE_SHA: ${{ steps.guard.outputs.base_sha }}
         run: |
           set -euo pipefail
-          files=$(gh pr view "$PR" -R "$REPO" --json files --jq '.files[].path')
-          if echo "$files" | grep -qE '^\.github/workflows/'; then
-            echo "::warning::PR modifies .github/workflows/**; refusing auto-approval. Manual review required."
-            exit 0
+          endpoint="repos/$GITHUB_REPOSITORY/pulls/$PR"
+          verify_snapshot() {
+            gh api "$endpoint" | jq -e --arg repo "$GITHUB_REPOSITORY" --arg ref "$HEAD_REF" \
+              --arg head "$HEAD_SHA" --arg base "$BASE_SHA" '
+                .state == "open" and .draft == false and .user.login == "stackweaver-release-bot[bot]" and
+                .base.repo.full_name == $repo and .base.ref == "main" and .base.sha == $base and
+                .head.repo.full_name == $repo and .head.ref == $ref and .head.sha == $head
+              ' >/dev/null
+          }
+          if ! verify_snapshot; then
+            echo '::error::The PR snapshot could not be verified before approval.'
+            exit 1
           fi
-
-      - name: Approve PR
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          PR: ${{ github.event.pull_request.number }}
-          REPO: ${{ github.repository }}
-        run: gh pr review "$PR" -R "$REPO" --approve --body "Auto-approved by stackweaver-pr-reviewer per D-SYNC-PR. See docs/security/sync-architecture.md."
-
-      - name: Enable auto-merge (squash)
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          PR: ${{ github.event.pull_request.number }}
-          REPO: ${{ github.repository }}
-        run: gh pr merge "$PR" -R "$REPO" --auto --squash
+          review_id=$(gh api --method POST "$endpoint/reviews" \
+            -f event=APPROVE -f commit_id="$HEAD_SHA" \
+            -f body='Auto-approved by stackweaver-pr-reviewer per D-SYNC-PR.' --jq '.id')
+          if [[ ! "$review_id" =~ ^[0-9]+$ ]]; then
+            echo '::error::The approval response did not contain a valid review ID.'
+            exit 1
+          fi
+          if ! verify_snapshot; then
+            echo '::error::The PR snapshot could not be verified after approval. Auto-merge was not requested.'
+            if ! gh api --method PUT "$endpoint/reviews/$review_id/dismissals" \
+              -f message='The verified PR snapshot could not be confirmed after approval.' >/dev/null; then
+              echo "::error::Review $review_id requires manual dismissal."
+            fi
+            exit 1
+          fi
+          gh pr merge "$PR" -R "$GITHUB_REPOSITORY" --auto --squash --match-head-commit "$HEAD_SHA"
