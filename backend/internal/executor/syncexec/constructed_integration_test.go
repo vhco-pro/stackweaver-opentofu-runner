@@ -19,6 +19,7 @@
 package syncexec
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -304,7 +305,7 @@ func TestConstructedBuild_RowsNoLongerDerivedAreRemoved(t *testing.T) {
 // hand-made group, and one left over from before the rule is removed by the next rebuild.
 func TestConstructedBuild_IsDerivedOnly(t *testing.T) {
 	f := setupConstructedFixture(t)
-	if _, err := f.export.CreateGroup(f.constructed.ID, "handmade-"+uuid.NewString()[:8], "added by a person", nil, nil); !errors.Is(err, ansible.ErrConstructedInventory) {
+	if _, err := f.export.CreateGroup(context.Background(), f.constructed.ID, "handmade-"+uuid.NewString()[:8], "added by a person", nil, nil); !errors.Is(err, ansible.ErrConstructedInventory) {
 		t.Fatalf("creating a group by hand in a constructed inventory: %v, want ErrConstructedInventory", err)
 	}
 	leftOver := &models.AnsibleInventoryGroup{InventoryID: f.constructed.ID, Name: "handmade-" + uuid.NewString()[:8], Description: "added by a person before the rule"}
