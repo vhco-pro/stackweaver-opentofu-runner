@@ -174,6 +174,9 @@ func (l *Launcher) populate(ctx context.Context) {
 			l.mu.Lock()
 			delete(l.promoting, w.p.ID)
 			l.mu.Unlock()
+			if l.promoted != nil {
+				l.promoted(w.p.ID)
+			}
 		}
 	}
 }
