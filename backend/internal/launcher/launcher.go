@@ -179,6 +179,9 @@ type Launcher struct {
 	verifiers  func(*runnercontract.Mirror) map[runnercontract.CacheKind]cache.Verifier
 	promotions chan promotion
 	promoting  map[string]struct{}
+	// promoted, when a test sets it, runs once a promotion attempt has finished and released its
+	// in-flight marker.
+	promoted func(id string)
 
 	// lostPeers are the lost runners of this launcher's pool the API last named (ReapRunners),
 	// whose leftover placements the reap sweep stops and removes (AC67).
