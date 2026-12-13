@@ -167,8 +167,10 @@ type Launcher struct {
 	lastBeat   atomic.Int64
 	draining   atomic.Bool
 	// singlePlaced records successful placement, so a lost candidate does not consume single mode.
-	singlePlaced atomic.Bool
-	startupReady atomic.Bool
+	singlePlaced            atomic.Bool
+	startupReady            atomic.Bool
+	mutationRecoveryEnabled atomic.Bool
+	mutationRecoveryRuntime MutationRecoveryRuntime
 	// recoveryCancel bounds startup discovery at hard drain. It is assigned before the loop starts.
 	recoveryCancel context.CancelFunc
 
@@ -430,6 +432,7 @@ func (l *Launcher) noteAPICapabilities(caps []string) {
 	if !ready && l.apiReady.Load() == ready {
 		l.client.logf("The API does not support job tokens and claim recovery yet: this launcher waits before placing work")
 	}
+	l.mutationRecoveryEnabled.Store(slices.Contains(caps, runnercontract.CapabilityMutationRecovery))
 	l.apiReady.Store(ready)
 }
 

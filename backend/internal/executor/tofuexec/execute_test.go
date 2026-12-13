@@ -15,8 +15,11 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -44,6 +47,7 @@ case "$sub" in
 version)
   echo '{"terraform_version":"0.0.0-executetest"}' ;;
 init)
+  printf '%s\n' '{"backend":{"type":"local","config":{"path":null,"workspace_dir":null}}}' > "$TF_DATA_DIR/terraform.tfstate"
   if [ -n "$TF_CLI_CONFIG_FILE" ]; then
     cp "$TF_CLI_CONFIG_FILE" "$rec/tofurc"
     p=$(sed -n 's/^ *path *= *"\(.*\)"$/\1/p' "$TF_CLI_CONFIG_FILE")
@@ -80,13 +84,15 @@ exit 0
 
 // fakeTofuAPI is the slice of the runner control plane an OpenTofu job touches.
 type fakeTofuAPI struct {
-	mu        sync.Mutex
-	artifacts runnercontract.TofuArtifacts
-	plan      []byte // stored by POST /plan, served by GET /plan
-	outputs   []runnercontract.JobOutputRequest
-	state     []byte
-	completed *runnercontract.JobCompleteRequest
-	planGets  int
+	mu             sync.Mutex
+	artifacts      runnercontract.TofuArtifacts
+	plan           []byte // stored by POST /plan, served by GET /plan
+	planInvocation string
+	planEngine     string
+	outputs        []runnercontract.JobOutputRequest
+	state          []byte
+	completed      *runnercontract.JobCompleteRequest
+	planGets       int
 }
 
 func (f *fakeTofuAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -99,6 +105,8 @@ func (f *fakeTofuAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case strings.HasSuffix(r.URL.Path, "/plan") && r.Method == http.MethodPost:
 		f.plan, _ = io.ReadAll(r.Body)
+		f.planInvocation = r.Header.Get(runnercontract.PlanInvocationHeader)
+		f.planEngine = r.Header.Get(runnercontract.PlanEngineHeader)
 		_, _ = w.Write([]byte(`{"status":"stored"}`))
 	case strings.HasSuffix(r.URL.Path, "/plan"):
 		f.planGets++
@@ -129,11 +137,16 @@ func (f *fakeTofuAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // configTarball is a one-file configuration, base64-encoded as the artifacts carry it.
 func configTarball(t *testing.T) string {
 	t.Helper()
+	return configFileTarball(t, "main.tf", "resource \"null_resource\" \"a\" {}\n")
+}
+
+func configFileTarball(t *testing.T, name, content string) string {
+	t.Helper()
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
-	body := []byte(`resource "null_resource" "a" {}` + "\n")
-	if err := tw.WriteHeader(&tar.Header{Name: "main.tf", Mode: 0o644, Size: int64(len(body)), Typeflag: tar.TypeReg}); err != nil {
+	body := []byte(content)
+	if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(body)), Typeflag: tar.TypeReg}); err != nil {
 		t.Fatal(err)
 	}
 	_, _ = tw.Write(body)
@@ -233,7 +246,12 @@ func TestExecute_AppliesTheSavedPlanOfThePlanPhase(t *testing.T) {
 	}
 
 	// The API now serves the apply phase with the plan descriptor.
-	h.api.artifacts.Plan = &runnercontract.PlanDescriptor{Path: "/api/v2/runner/jobs/run-saved-plan/plan", SizeBytes: int64(len(h.api.plan))}
+	sum := sha256.Sum256(h.api.plan)
+	h.api.artifacts.StateInput = &runnercontract.PlanStateDescriptor{}
+	h.api.artifacts.Plan = &runnercontract.PlanDescriptor{
+		Path: "/api/v2/runner/jobs/run-saved-plan/plan", SizeBytes: int64(len(h.api.plan)), SHA256: hex.EncodeToString(sum[:]),
+		StateInput: h.api.artifacts.StateInput, InvocationSHA256: h.api.planInvocation, EngineSHA256: h.api.planEngine,
+	}
 	if err := os.WriteFile(filepath.Join(h.record, "calls"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -331,6 +349,88 @@ func TestExecute_StaleSavedPlanFailsTheApply(t *testing.T) {
 	}
 	if strings.Contains(h.read(t, "calls"), "plan ") {
 		t.Error("a stale saved plan was answered with a re-plan")
+	}
+}
+
+func TestExecute_RefusesChangedSavedPlanOrStateBeforeApply(t *testing.T) {
+	for _, change := range []string{"plan", "state", "invocation"} {
+		t.Run(change, func(t *testing.T) {
+			h := newTofuHarness(t, "run-bound-plan")
+			plannedState := []byte(`{"version":4,"serial":1,"lineage":"same","outputs":{}}`)
+			stateDigest := sha256.Sum256(plannedState)
+			input := &runnercontract.PlanStateDescriptor{Generation: 1, VersionID: "sv-test", SHA256: hex.EncodeToString(stateDigest[:])}
+			h.api.artifacts.StateInput = input
+			h.api.artifacts.StateJSON = base64.StdEncoding.EncodeToString(plannedState)
+			if res := h.execute(t, "plan"); res.Status != "completed" {
+				t.Fatalf("planning bound state: %+v", res)
+			}
+			planDigest := sha256.Sum256(h.api.plan)
+			h.api.artifacts.Plan = &runnercontract.PlanDescriptor{
+				Path: "/api/v2/runner/jobs/run-bound-plan/plan", SizeBytes: int64(len(h.api.plan)), SHA256: hex.EncodeToString(planDigest[:]),
+				StateInput: input, InvocationSHA256: h.api.planInvocation, EngineSHA256: h.api.planEngine,
+			}
+			switch change {
+			case "plan":
+				h.api.plan[0] ^= 1
+			case "state":
+				h.api.artifacts.StateJSON = base64.StdEncoding.EncodeToString(
+					[]byte(`{"version":4,"serial":1,"lineage":"same","outputs":{"x":{"value":"different"}}}`),
+				)
+			case "invocation":
+				h.api.artifacts.Plan.InvocationSHA256 = strings.Repeat("f", sha256.Size*2)
+			}
+			if res := h.execute(t, "apply"); res.Status != "failed" {
+				t.Fatalf("applying with different %s bytes: %+v", change, res)
+			}
+			if calls := h.read(t, "calls"); strings.Contains(calls, "apply") {
+				t.Fatalf("the executor started apply with different %s bytes: %q", change, calls)
+			}
+		})
+	}
+}
+
+func TestExecute_RefusesConflictingEngineSettings(t *testing.T) {
+	tests := []struct {
+		name        string
+		file        string
+		config      string
+		environment map[string]string
+	}{
+		{
+			name:   "external backend",
+			file:   "main.tf",
+			config: "terraform {\n  backend \"s3\" {}\n}\n",
+		},
+		{
+			name:   "override redirects local state",
+			file:   "override.tf.json",
+			config: `{"terraform":{"backend":{"local":{"path":"different.tfstate"}}}}`,
+		},
+		{
+			name:        "workspace CLI argument override",
+			environment: map[string]string{"TF_CLI_ARGS_plan": "-state=another.tfstate"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newTofuHarness(t, "run-managed-invocation")
+			if tt.file != "" {
+				h.api.artifacts.ConfigTarball = configFileTarball(t, tt.file, tt.config)
+			}
+			if tt.environment != nil {
+				h.api.artifacts.EnvironmentVars = tt.environment
+			}
+			if res := h.execute(t, "plan"); res.Status != "failed" {
+				t.Fatalf("planning with conflicting engine settings: %+v", res)
+			}
+			calls, err := os.ReadFile(filepath.Join(h.record, "calls"))
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(calls), "init") || strings.Contains(string(calls), "plan") {
+				t.Fatalf("the executor used conflicting engine settings: %q", calls)
+			}
+		})
 	}
 }
 

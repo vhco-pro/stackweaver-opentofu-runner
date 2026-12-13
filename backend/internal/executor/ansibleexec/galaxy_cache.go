@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -379,7 +378,7 @@ func (in GalaxyInstall) lsRemote(ctx context.Context, repo, ref string) (string,
 	if ref != "" {
 		want = []string{"refs/heads/" + ref, "refs/tags/" + ref + "^{}", "refs/tags/" + ref}
 	}
-	cmd := exec.CommandContext(ctx, "git", append([]string{"ls-remote", "--", repo}, want...)...) //nolint:gosec // G204: git ls-remote of the job's own requirement
+	cmd := executor.AuxiliaryCommand(ctx, "git", append([]string{"ls-remote", "--", repo}, want...)...)
 	cmd.Env = append(append(ansible.InheritedEnv(), in.Env...), "GIT_TERMINAL_PROMPT=0")
 	cmd.WaitDelay = galaxyKillGrace
 	out, err := cmd.Output()

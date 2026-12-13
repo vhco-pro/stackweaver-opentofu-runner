@@ -161,6 +161,8 @@ type hostConfig struct {
 	Mounts         []mountSpec       `json:",omitempty"`
 	Tmpfs          map[string]string `json:",omitempty"`
 	NetworkMode    string            `json:",omitempty"`
+	CgroupParent   string            `json:",omitempty"`
+	CgroupnsMode   string            `json:",omitempty"`
 	CapDrop        []string          `json:",omitempty"`
 	CapAdd         []string          `json:",omitempty"`
 	SecurityOpt    []string          `json:",omitempty"`
@@ -298,10 +300,12 @@ type containerState struct {
 		RW          bool
 	}
 	Config struct {
+		Image  string
 		Labels map[string]string
 	}
 	State struct {
 		Running   bool
+		Pid       int
 		ExitCode  int
 		OOMKilled bool
 		Error     string
@@ -311,6 +315,8 @@ type containerState struct {
 		SecurityOpt    []string
 		ReadonlyRootfs bool
 		Privileged     bool
+		CgroupParent   string
+		CgroupnsMode   string
 		NanoCPUs       int64
 		Memory         int64
 		NetworkMode    string

@@ -32,6 +32,10 @@ func (l *Launcher) reconcile(ctx context.Context) {
 			placements := slices.Clone(l.startupPlacements)
 			l.mu.Unlock()
 			for _, placement := range placements {
+				expected, known := placementClaim(placement)
+				if l.mutationRecoveryEnabled.Load() && (!known || expected.Phase == "apply") {
+					continue
+				}
 				l.removeRecovered(context.WithoutCancel(ctx), placement)
 			}
 		}
@@ -127,6 +131,9 @@ func (l *Launcher) startRecovered(parent context.Context, key, jobID string, pla
 		if unplaced != nil {
 			if validClaim(*unplaced) {
 				s.expected = claimRequest(*unplaced)
+				if l.recoverMutation(ctx, s, s.expected) {
+					return
+				}
 				l.deliverFailure(ctx, s, "the launcher restarted before the original claim had a placement")
 			} else {
 				<-ctx.Done()
@@ -196,6 +203,10 @@ func placementKindMatches(placement driver.Placement, claim runnercontract.Activ
 }
 
 func (l *Launcher) recoverPlacement(ctx context.Context, s *supervised) {
+	expected, known := placementClaim(s.placement)
+	if known && s.jobID != "" && l.recoverMutation(ctx, s, expected) {
+		return
+	}
 	watching := false
 	defer func() {
 		if !watching {
@@ -216,7 +227,6 @@ func (l *Launcher) recoverPlacement(ctx context.Context, s *supervised) {
 			}
 			continue
 		}
-		expected, known := placementClaim(s.placement)
 		if !known || s.jobID == "" {
 			if !l.waitRecovery(ctx) {
 				return

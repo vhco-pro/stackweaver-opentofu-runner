@@ -4,6 +4,9 @@ package executor
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -20,6 +23,44 @@ import (
 
 	"github.com/michielvha/stackweaver/core/runnercontract"
 )
+
+func TestCheckpointedStateRetriesIdenticalReportAfterLostAcknowledgement(t *testing.T) {
+	fastRetry(t)
+	state := []byte(`{"version":4,"serial":1}`)
+	proof := runnercontract.SignedStateCheckpoint{Evidence: []byte("checkpoint"), Signature: []byte("signature")}
+	signed, err := proof.HeaderValue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(state)
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != string(state) || r.Header.Get(runnercontract.StateCheckpointHeader) != signed {
+			t.Errorf("the attempt did not replay the exact state and checkpoint: %v", err)
+		}
+		if calls.Add(1) == 1 {
+			connection, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			_ = connection.Close()
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"meta": runnercontract.StatePublicationReceipt{
+			PublicationID: "381945d7-ec80-4dcb-a153-d0015de7daa7", VersionID: "sv-verifiable", Version: 1,
+			SHA256: hex.EncodeToString(digest[:]), SizeBytes: int64(len(state)),
+		}})
+	}))
+	t.Cleanup(server.Close)
+	if err := NewClient(server.URL, "job-token", "runner-1").UploadCheckpointedState(t.Context(), "run-1", state, proof); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("got %d state submissions after losing the first response, want 2", calls.Load())
+	}
+}
 
 // During a rolling upgrade the executor's requests reach API replicas of two releases (#933, D14,
 // AC72). A replica that predates job tokens answers a valid one 401, and a proxy whose replica is

@@ -70,7 +70,7 @@ func galaxyStopReason(ctx context.Context) string {
 
 // galaxyCommand builds one ansible-galaxy invocation for the install.
 func (in GalaxyInstall) galaxyCommand(ctx context.Context, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "ansible-galaxy", args...) //nolint:gosec // intentional: executing ansible command
+	cmd := executor.AuxiliaryCommand(ctx, "ansible-galaxy", args...)
 	cmd.Dir = in.PlaybookDir
 	cmd.WaitDelay = galaxyKillGrace
 	// Always set: a nil Env would hand ansible-galaxy, and the requirements it resolves, the

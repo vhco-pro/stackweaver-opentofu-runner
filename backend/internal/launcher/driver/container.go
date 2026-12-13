@@ -64,6 +64,7 @@ type Container struct {
 	// HostIdentity is the launcher's host-identity network mode (D5): jobs may reach the node's
 	// metadata service, so the jobs network leaves it open and the executor's guard is off.
 	HostIdentity bool
+	Recovery     ContainerRecovery
 
 	e *engine
 	// fw is what EnsureNetwork wrote to the host firewall; nil where it wrote nothing.
@@ -204,6 +205,16 @@ func (d *Container) Place(ctx context.Context, req Request) (Placement, error) {
 	for _, m := range req.Mounts {
 		cfg.HostConfig.Mounts = append(cfg.HostConfig.Mounts, mountSpec{Type: "bind", Source: m.Source, Target: m.Target, ReadOnly: m.ReadOnly})
 	}
+	var recoverySlot ContainerRecoverySlot
+	if d.Recovery != nil && isContainerMutation(req) {
+		recoverySlot, err = d.Recovery.Reserve(ctx, ContainerRecoveryRequest{JobID: req.JobID, Attempt: req.Attempt, Image: image, User: user})
+		if err != nil {
+			return Placement{}, err
+		}
+		if err := recoverySlot.apply(&cfg); err != nil {
+			return Placement{}, err
+		}
+	}
 	// The launcher's node-local cache, the job's organization's part only, read-only (decision 19).
 	if c := req.Cache; c != nil {
 		switch {
@@ -249,6 +260,13 @@ func (d *Container) Place(ctx context.Context, req Request) (Placement, error) {
 	if err := e.start(ctx, id); err != nil {
 		_ = e.remove(context.WithoutCancel(ctx), id)
 		return Placement{}, fmt.Errorf("starting the job container: %w", err)
+	}
+	if recoverySlot.ID != "" {
+		if err := d.Recovery.Attach(ctx, recoverySlot.ID, id, req.Attempt); err != nil {
+			// The guarded executor cannot start without the sealed placement
+			// record. Retain the original identity for the controller.
+			return Placement{ID: id, Labels: labels, Applied: applied}, nil
+		}
 	}
 	return Placement{ID: id, Labels: labels, Applied: applied}, nil
 }
@@ -556,6 +574,9 @@ func (d *Container) Remove(ctx context.Context, p Placement) error {
 	if isNotFound(err) {
 		return nil
 	}
+	if err != nil && d.Recovery != nil {
+		return ErrContainerRecoveryUnavailable
+	}
 	if err == nil && !p.Canceled && keepFailedFor(st.Config.Labels) > 0 && st.State.ExitCode != 0 {
 		return nil
 	}
@@ -563,6 +584,14 @@ func (d *Container) Remove(ctx context.Context, p Placement) error {
 }
 
 func (d *Container) removeContainer(ctx context.Context, id string, labels map[string]string) error {
+	if labels[LabelRecoveryPlacement] != "" {
+		if d.Recovery == nil {
+			return ErrContainerRecoveryUnavailable
+		}
+		if err := d.Recovery.CanRemove(ctx, Placement{ID: id, Labels: labels}); err != nil {
+			return err
+		}
+	}
 	e := d.engine()
 	if err := e.remove(ctx, id); err != nil && !isNotFound(err) {
 		return err

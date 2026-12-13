@@ -143,6 +143,7 @@ const (
 	artifactRequest
 	completionRequest
 	cacheRequest
+	checkpointRequest
 )
 
 // ControlRetryBudget bounds delivery of an idempotent control operation.
@@ -345,19 +346,23 @@ func controlWait(ctx context.Context, wait time.Duration, deadline time.Time) (t
 	}
 }
 
-// send retains the write policy and bounds every replay-safe control attempt separately.
+// send retains the write policy and bounds replay-safe control attempts separately.
+// Checkpoints keep the original reporting deadline for each upload, with a bounded retry window
+// beginning at the first uncertain result.
 func (c *Client) send(ctx context.Context, policy requestPolicy, method, path, contentType string, body []byte, header http.Header) ([]byte, error) {
 	if policy == readRequest || policy == artifactRequest {
 		return c.readContent(ctx, path, policy, header, -1)
 	}
 	deadline := time.Now().Add(retryFor)
-	if policy != writeRequest {
+	longWrite := policy == writeRequest || policy == checkpointRequest
+	if !longWrite {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, ControlRetryBudget)
 		defer cancel()
 		deadline, _ = ctx.Deadline()
 	}
 	wait := retryFirstWait
+	checkpointRetryStarted := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -368,7 +373,7 @@ func (c *Client) send(ctx context.Context, policy requestPolicy, method, path, c
 		}
 		requestCtx := ctx
 		cancel := func() {}
-		if policy != writeRequest {
+		if !longWrite {
 			requestCtx, cancel = context.WithTimeout(ctx, controlRequestTimeout)
 		}
 		req, err := c.newRequest(requestCtx, method, path, contentType, reader)
@@ -383,6 +388,10 @@ func (c *Client) send(ctx context.Context, policy requestPolicy, method, path, c
 		cancel()
 		if err == nil {
 			return out, nil
+		}
+		if policy == checkpointRequest && !checkpointRetryStarted {
+			deadline = time.Now().Add(retryFor)
+			checkpointRetryStarted = true
 		}
 		shouldRetry := retryable(err)
 		waitAgain := retryWait
@@ -462,7 +471,11 @@ func (c *Client) WatchCancellation(ctx context.Context, jobID string, interval t
 
 // Artifacts fetches the job's artifacts into out and checks their contract version.
 func (c *Client) Artifacts(ctx context.Context, jobID string, out any, version func() int) error {
-	body, err := c.send(ctx, artifactRequest, http.MethodGet, jobPath(jobID, "/artifacts"), "", nil, nil)
+	return c.artifacts(ctx, jobID, out, version, nil)
+}
+
+func (c *Client) artifacts(ctx context.Context, jobID string, out any, version func() int, header http.Header) error {
+	body, err := c.send(ctx, artifactRequest, http.MethodGet, jobPath(jobID, "/artifacts"), "", nil, header)
 	if err != nil {
 		return fmt.Errorf("fetching artifacts: %w", err)
 	}
@@ -531,7 +544,18 @@ func (c *Client) UploadState(ctx context.Context, jobID string, state []byte) er
 
 // UploadPlan uploads the plan phase's saved plan.
 func (c *Client) UploadPlan(ctx context.Context, jobID string, plan []byte) error {
-	return c.postBytes(ctx, jobPath(jobID, "/plan"), plan)
+	return c.UploadBoundPlan(ctx, jobID, plan, "", "")
+}
+
+// UploadBoundPlan carries the verified planner invocation with the saved plan.
+func (c *Client) UploadBoundPlan(ctx context.Context, jobID string, plan []byte, invocationSHA256, engineSHA256 string) error {
+	header := http.Header{}
+	if invocationSHA256 != "" {
+		header.Set(runnercontract.PlanInvocationHeader, invocationSHA256)
+		header.Set(runnercontract.PlanEngineHeader, engineSHA256)
+	}
+	_, err := c.send(ctx, writeRequest, http.MethodPost, jobPath(jobID, "/plan"), "application/octet-stream", plan, header)
+	return err
 }
 
 // UploadSnapshot uploads the snapshot a work item captured, with the commit it was captured at
