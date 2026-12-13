@@ -9,13 +9,16 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/michielvha/logger"
 	"github.com/michielvha/stackweaver/backend/internal/executor"
 	"github.com/michielvha/stackweaver/backend/internal/executor/ansibleexec"
+	"github.com/michielvha/stackweaver/backend/internal/executor/retention"
 	"github.com/michielvha/stackweaver/backend/internal/executor/syncexec"
 	"github.com/michielvha/stackweaver/backend/internal/executor/tofuexec"
 	"github.com/michielvha/stackweaver/backend/internal/launcher"
@@ -27,6 +30,27 @@ import (
 // -ldflags "-X main.version=<release>".
 var version string
 
+const (
+	installedRecoveryEnv = "STACKWEAVER_LINUX_RECOVERY_FILE"
+	recoverySocketEnv    = "STACKWEAVER_LINUX_RECOVERY_SOCKET"
+	ociRecoveryEnv       = "STACKWEAVER_OCI_RECOVERY_FILE"
+)
+
+type recoveryExecutor interface {
+	launcher.MutationRecoveryRuntime
+	Execute(context.Context, driver.Invocation) (int, error)
+}
+
+type ociSupervisor interface {
+	tofuexec.MutationSupervisor
+	launcher.MutationRecoveryRuntime
+}
+
+var (
+	installedMutationExecutor recoveryExecutor
+	ociMutationSupervisor     tofuexec.MutationSupervisor
+)
+
 func main() {
 	// Started by git as a sync's askpass helper (#933, D2): answer one prompt and exit, before
 	// anything else runs.
@@ -34,6 +58,109 @@ func main() {
 		os.Exit(syncexec.AskpassMain(os.Args[1:]))
 	}
 	logger.Init(os.Getenv("LOG_LEVEL"))
+
+	if len(os.Args) > 1 && os.Args[1] == "recovery-source-gate" {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+		err := runRecoverySourceGate(ctx, os.Args[2:])
+		stop()
+		if err != nil {
+			logger.Errorf("recovery source gate: %v", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "recovery-fingerprint" {
+		if err := writeRecoveryFingerprint(os.Args[2:], os.Stdout); err != nil {
+			logger.Errorf("recovery fingerprint: %v", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && (os.Args[1] == "recovery-catalog" || os.Args[1] == "recovery-copy") {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+		err := runRecoveryCatalog(ctx, os.Args[1:], os.Getenv("STACKWEAVER_RECOVERY_CATALOG_FILE"))
+		stop()
+		if err != nil {
+			logger.Errorf("recovery catalog: %v", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "recovery-csi-isolate" {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		err := reportInstalledCSIIsolation(ctx, os.Getenv("STACKWEAVER_CSI_RECOVERY_NODE_FILE"), os.Args[2:], os.Stdout)
+		cancel()
+		if err != nil {
+			logger.Errorf("CSI recovery isolation: %v", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "recovery-csi-release" {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		err := releaseInstalledCSIPlacement(ctx, os.Getenv("STACKWEAVER_CSI_RECOVERY_NODE_FILE"), os.Args[2:])
+		cancel()
+		if err != nil {
+			logger.Errorf("CSI recovery release: %v", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "recovery-csi-prepare" {
+		if len(os.Args) != 3 {
+			logger.Error("usage: recovery-csi-prepare POD")
+			os.Exit(1)
+		}
+		ctx, finish := context.WithTimeout(context.Background(), 45*time.Second)
+		err := sealInstalledCSIPlacement(ctx, os.Getenv("STACKWEAVER_CSI_RECOVERY_NODE_FILE"), os.Args[2])
+		finish()
+		if err != nil {
+			logger.Errorf("Kubernetes recovery placement: %v", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "recovery-aux-exec" {
+		if err := retention.ExecOCIAuxiliary(os.Args[2:]); err != nil {
+			logger.Errorf("recovery auxiliary workload: %v", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "recovery-scope-entry" {
+		if err := retention.EnterOCIScope(os.Args[2:]); err != nil {
+			logger.Errorf("recovery scope entry: %v", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "recovery-container-controller" {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+		err := runContainerRecoveryController(ctx, os.Getenv("STACKWEAVER_CONTAINER_RECOVERY_HOST_FILE"))
+		stop()
+		if err != nil {
+			logger.Errorf("container recovery controller: %v", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "recovery-policy-check" {
+		if err := measureInstalledRecovery(os.Getenv(installedRecoveryEnv)); err != nil {
+			logger.Errorf("recovery supervisor policy: %v", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "recovery-supervisor" {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+		err := serveInstalledRecovery(ctx, os.Getenv(installedRecoveryEnv))
+		stop()
+		if err != nil {
+			logger.Errorf("recovery supervisor: %v", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	// A job runs as this process's user; without this it could read the launcher's token from its
 	// /proc environ (#936).
@@ -53,10 +180,35 @@ func main() {
 		os.Exit(launcher.Healthcheck(context.Background(), os.Getenv))
 	}
 
-	os.Exit(launcher.Main(launcher.Binary{
-		Executors: map[string]driver.ExecutorFunc{launcher.EngineTofu: execute, launcher.EngineAnsible: execute},
-		Version:   launcherVersion(),
-	}))
+	os.Exit(runConfiguredLauncher())
+}
+
+func runConfiguredLauncher() int {
+	recovery, err := connectInstalledRecovery(os.Getenv(recoverySocketEnv))
+	if err != nil {
+		logger.Errorf("launcher: %v", err)
+		return 1
+	}
+	installedMutationExecutor = recovery
+	var runtime launcher.MutationRecoveryRuntime = recovery
+	if path := os.Getenv(ociRecoveryEnv); path != "" {
+		if recovery != nil {
+			logger.Error("Choose one installed recovery supervisor for this launcher")
+			return 1
+		}
+		supervisor, closeStore, err := waitForOCIRecovery(context.Background(), path)
+		if err != nil {
+			logger.Errorf("launcher: %v", err)
+			return 1
+		}
+		defer closeStore()
+		ociMutationSupervisor, runtime = supervisor, supervisor
+	}
+	return launcher.Main(launcher.Binary{
+		Executors:       map[string]driver.ExecutorFunc{launcher.EngineTofu: execute, launcher.EngineAnsible: execute},
+		Version:         launcherVersion(),
+		RecoveryRuntime: runtime,
+	})
 }
 
 // launcherVersion is the release this binary reports at registration: the stamped version, else
@@ -98,7 +250,42 @@ func runExecutor() int {
 	// SIGTERM from a driver stopping the placement cancels the job, which the executor reports.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+	if path := os.Getenv(ociRecoveryEnv); path != "" && (inv.RunType == "apply" || inv.RunType == "apply-destroy") {
+		return executeOCI(ctx, inv, path)
+	}
 	return execute(ctx, driver.Invocation{ServerURL: inv.ServerURL, JobID: inv.JobID, Token: inv.Token, RunType: inv.RunType, RunnerID: inv.RunnerID, CacheDir: inv.CacheDir, CacheRemoteExhausted: inv.CacheRemoteExhausted})
+}
+
+func executeOCI(ctx context.Context, inv executor.Invocation, path string) int {
+	supervisor, closeStore, err := waitForOCIRecovery(ctx, path)
+	if err != nil {
+		logger.Errorf("OCI recovery supervisor: %v", err)
+		return executor.ExitUnreported
+	}
+	defer closeStore()
+	ociMutationSupervisor = supervisor
+	return execute(ctx, driver.Invocation{
+		ServerURL: inv.ServerURL, JobID: inv.JobID, Token: inv.Token, RunType: inv.RunType, RunnerID: inv.RunnerID,
+		CacheDir: inv.CacheDir, CacheRemoteExhausted: inv.CacheRemoteExhausted,
+	})
+}
+
+func waitForOCIRecovery(ctx context.Context, path string) (ociSupervisor, func(), error) {
+	window, stop := context.WithTimeout(ctx, executor.ControlRetryBudget)
+	defer stop()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		supervisor, closeStore, err := loadOCIRecovery(window, path)
+		if !errors.Is(err, os.ErrNotExist) {
+			return supervisor, closeStore, err
+		}
+		select {
+		case <-window.Done():
+			return nil, nil, window.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
 // jobExecutor runs one job of its kind and returns the status it reported.
@@ -111,7 +298,9 @@ var executors = map[executor.Kind]jobExecutor{
 		return syncexec.Execute(ctx, client, inv.JobID, syncexec.Options{}).Status
 	},
 	executor.KindTofu: func(ctx context.Context, client *executor.Client, inv driver.Invocation) string {
-		return tofuexec.Execute(ctx, client, tofuexec.Job{ID: inv.JobID, RunType: inv.RunType}, tofuexec.Options{CacheDir: inv.CacheDir, CacheRemoteExhausted: inv.CacheRemoteExhausted}).Status
+		return tofuexec.Execute(ctx, client, tofuexec.Job{ID: inv.JobID, RunType: inv.RunType}, tofuexec.Options{
+			CacheDir: inv.CacheDir, CacheRemoteExhausted: inv.CacheRemoteExhausted, MutationSupervisor: ociMutationSupervisor,
+		}).Status
 	},
 	executor.KindAnsible: func(ctx context.Context, client *executor.Client, inv driver.Invocation) string {
 		return ansibleexec.Execute(ctx, client, ansibleexec.Job{ID: inv.JobID}, ansibleexec.Options{CacheDir: inv.CacheDir, CacheRemoteExhausted: inv.CacheRemoteExhausted}).Status
@@ -126,6 +315,14 @@ func execute(ctx context.Context, inv driver.Invocation) int {
 	client.SetLimitsReport(inv.LimitsReport)
 	if !client.Preflight(ctx, inv.JobID, executor.PreflightStream(inv.JobID, inv.RunType)) {
 		return client.ExitCode("failed")
+	}
+	if installedMutationExecutor != nil && (inv.RunType == "apply" || inv.RunType == "apply-destroy") {
+		code, err := installedMutationExecutor.Execute(ctx, inv)
+		if err != nil {
+			logger.Warnf("Recovery supervisor response unavailable for job %s: %v", inv.JobID, err)
+			return executor.ExitUnreported
+		}
+		return code
 	}
 	return client.ExitCode(executors[executor.KindOf(inv.JobID, inv.RunType)](ctx, client, inv))
 }

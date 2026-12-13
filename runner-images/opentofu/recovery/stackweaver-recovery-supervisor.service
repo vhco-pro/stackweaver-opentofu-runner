@@ -1,0 +1,24 @@
+[Unit]
+Description=Stackweaver OpenTofu recovery supervisor
+After=network-online.target apparmor.service
+Wants=network-online.target
+RequiresMountsFor=/var/lib/stackweaver-recovery
+
+[Service]
+Type=simple
+ExecStartPre=+/usr/local/bin/stackweaver-launcher recovery-policy-check
+ExecStart=/usr/local/bin/stackweaver-launcher recovery-supervisor
+Environment=STACKWEAVER_LINUX_RECOVERY_FILE=/etc/stackweaver/recovery-supervisor.json
+AppArmorProfile=stackweaver-recovery-supervisor
+Delegate=yes
+RuntimeDirectory=stackweaver-recovery
+RuntimeDirectoryMode=0755
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_SETGID CAP_SETUID
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ProtectHome=yes
+KillMode=control-group
+Restart=on-failure
+TimeoutStopSec=75
+
+[Install]
+WantedBy=multi-user.target

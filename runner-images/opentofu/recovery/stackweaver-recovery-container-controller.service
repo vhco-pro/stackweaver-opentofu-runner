@@ -1,0 +1,15 @@
+[Unit]
+Description=Stackweaver container state recovery controller
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/stackweaver-launcher recovery-container-controller
+Environment=STACKWEAVER_CONTAINER_RECOVERY_HOST_FILE=/etc/stackweaver/recovery-container-controller.json
+RuntimeDirectory=stackweaver-container-recovery
+RuntimeDirectoryMode=0755
+UMask=0077
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

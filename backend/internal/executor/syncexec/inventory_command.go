@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os/exec"
 	"slices"
 
 	"github.com/michielvha/stackweaver/backend/internal/executor"
@@ -50,7 +49,7 @@ func InventoryCommandEnv(base, credentials []string) []string {
 // This executor is the one place the engine is run (#885): the API ships no Ansible, and a scan
 // in core (TestNoEngineExecOutsideTheExecutor) keeps any other caller from appearing.
 func RunAnsibleInventory(ctx context.Context, args, env []string, diagnostics io.Writer) (inventory map[string]any, stderr string, err error) {
-	cmd := exec.CommandContext(ctx, "ansible-inventory", args...) //nolint:gosec // intentional: executing ansible command
+	cmd := executor.AuxiliaryCommand(ctx, "ansible-inventory", args...)
 	cmd.Env = env
 
 	var stdout, captured bytes.Buffer

@@ -4,12 +4,16 @@ package driver
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -54,6 +58,7 @@ type Kubernetes struct {
 	// PlacementTimeout is how long a job pod may fail to pull an image (ErrImagePull,
 	// ImagePullBackOff) before its job fails; zero means DefaultPlacementTimeout.
 	PlacementTimeout time.Duration
+	recovery         *kubernetesRecovery
 
 	mu sync.Mutex
 	// killed are the pods Kill deleted: once gone, Wait reports them stopped, not lost.
@@ -211,7 +216,11 @@ func (d *Kubernetes) Place(ctx context.Context, req Request) (Placement, error) 
 	for _, s := range pulls {
 		pr.PullSecrets = append(pr.PullSecrets, s.Name)
 	}
-	pod := k8s.RenderPod(pr, d.Template)
+	pod, err := d.preparePod(ctx, req, pr)
+	if err != nil {
+		undo()
+		return Placement{}, fmt.Errorf("qualifying retained storage for the job pod: %w", err)
+	}
 	gated := pod
 	gated.Spec.SchedulingGates = append(append([]k8s.PodSchedulingGate{}, pod.Spec.SchedulingGates...), k8s.PodSchedulingGate{Name: k8s.SchedulingGateJobObjects})
 	var placed k8s.Pod
@@ -606,6 +615,7 @@ type KubernetesOptions struct {
 	// TemplateConfigMap names the ConfigMap holding the pod template, if any.
 	TemplateConfigMap string
 	RuntimeClass      string
+	RecoveryFile      string
 	RunAsUser         int64
 	KeepFailedFor     time.Duration
 	// APIEndpoint is the API's address:port as job pods reach it, opened in the network policy.
@@ -636,6 +646,12 @@ func NewKubernetes(ctx context.Context, o KubernetesOptions) (*Kubernetes, error
 	d := &Kubernetes{
 		Client: client, Namespace: ns, JobImages: o.JobImages, ExecutorPath: o.ExecutorPath, JobImagePull: o.JobImagePull, Auth: o.Auth, PlacementTimeout: o.PlacementTimeout,
 		RuntimeClass: o.RuntimeClass, RunAsUser: o.RunAsUser, KeepFailedFor: o.KeepFailedFor,
+	}
+	if o.RecoveryFile != "" {
+		d.recovery, err = loadKubernetesRecovery(o.RecoveryFile, client, ns)
+		if err != nil {
+			return nil, fmt.Errorf("qualifying retained Kubernetes placement: %w", err)
+		}
 	}
 	if o.TemplateConfigMap != "" {
 		var cm k8s.ConfigMap
@@ -776,4 +792,142 @@ func endpointPeer(ep string) (k8s.Peer, bool) {
 		cidr = host + "/128"
 	}
 	return k8s.Peer{CIDR: cidr, Port: n}, true
+}
+
+type kubernetesRecovery struct {
+	pool      k8s.RetainedPool
+	inventory []k8s.RetainedCSIIdentity
+	attestor  k8s.CSIEncryptionTrust
+	policy    k8s.RecoveryPodPolicy
+}
+
+type RetainedPodIdentity = k8s.RetainedPodIdentity
+
+// RetainedPodObserver is the node supervisor's read-only Kubernetes view.
+type RetainedPodObserver interface {
+	ObserveRetainedPod(context.Context, runnercontract.CSIVolumeIdentity, runnercontract.CSIPodBinding, runnercontract.CSIEncryptionTrust) (RetainedPodIdentity, error)
+	VerifyIsolation(context.Context, RetainedPodIdentity, k8s.CSIPodAttestor) error
+}
+
+func NewRetainedPodObserver(server string, transport *http.Client, token func() (string, error)) RetainedPodObserver {
+	return &k8s.Client{Server: server, HTTP: transport, Token: token}
+}
+
+func VerifyRetainedPodIsolation(ctx context.Context, observer RetainedPodObserver, pod RetainedPodIdentity, verify func(context.Context, RetainedPodIdentity) error) error {
+	return observer.VerifyIsolation(ctx, pod, retainedPodIsolationVerifier(verify))
+}
+
+type retainedPodIsolationVerifier func(context.Context, RetainedPodIdentity) error
+
+func (f retainedPodIsolationVerifier) VerifyRetainedPodIsolation(ctx context.Context, pod RetainedPodIdentity) error {
+	if f == nil {
+		return k8s.ErrUnqualifiedRecovery
+	}
+	return f(ctx, pod)
+}
+
+type RetainedAllocation = k8s.RetainedAllocation
+
+type RetainedVolumePool struct {
+	ledger k8s.RetainedPool
+}
+
+func NewRetainedVolumePool(server string, transport *http.Client, token func() (string, error), namespace, name, uid string) RetainedVolumePool {
+	return RetainedVolumePool{ledger: k8s.RetainedPool{
+		Client: &k8s.Client{Server: server, HTTP: transport, Token: token}, Namespace: namespace, Name: name, UID: uid,
+	}}
+}
+
+func (p RetainedVolumePool) Reserve(ctx context.Context, run string, attempt int, inventory []runnercontract.CSIVolumeIdentity, trust runnercontract.CSIEncryptionTrust) (RetainedAllocation, error) {
+	return p.ledger.Reserve(ctx, run, attempt, inventory, trust)
+}
+
+func (p RetainedVolumePool) Allocation(ctx context.Context, run string, attempt int) (RetainedAllocation, error) {
+	return p.ledger.Allocation(ctx, run, attempt)
+}
+
+func (p RetainedVolumePool) Release(ctx context.Context, allocation RetainedAllocation, verify func(context.Context, RetainedAllocation) error) error {
+	return p.ledger.Release(ctx, allocation, retainedDisposalVerifier(verify))
+}
+
+type retainedDisposalVerifier func(context.Context, RetainedAllocation) error
+
+func (f retainedDisposalVerifier) VerifyRetainedDisposal(ctx context.Context, allocation RetainedAllocation) error {
+	if f == nil {
+		return k8s.ErrUnqualifiedRecovery
+	}
+	return f(ctx, allocation)
+}
+
+type kubernetesRecoveryConfig struct {
+	LedgerNamespace  string                            `json:"ledger_namespace"`
+	LedgerName       string                            `json:"ledger_name"`
+	LedgerUID        string                            `json:"ledger_uid"`
+	Volumes          []k8s.RetainedCSIIdentity         `json:"volumes"`
+	StorageAuthority ed25519.PublicKey                 `json:"storage_authority"`
+	EncryptionProofs []k8s.SignedCSIEncryptionEvidence `json:"encryption_proofs"`
+	AppArmorProfile  string                            `json:"apparmor_profile"`
+	RuntimeClass     string                            `json:"runtime_class"`
+	NodeLabels       map[string]string                 `json:"node_labels"`
+}
+
+func loadKubernetesRecovery(path string, client *k8s.Client, namespace string) (*kubernetesRecovery, error) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return nil, k8s.ErrUnqualifiedRecovery
+	}
+	in, err := os.Open(path) //nolint:gosec // the installer mounts this operator-owned declaration read-only
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = in.Close() }()
+	var config kubernetesRecoveryConfig
+	decoder := json.NewDecoder(io.LimitReader(in, 256<<10))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&config); err != nil {
+		return nil, err
+	}
+	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return nil, k8s.ErrUnqualifiedRecovery
+	}
+	if config.RuntimeClass == "" || config.AppArmorProfile == "" || len(config.NodeLabels) == 0 ||
+		config.LedgerNamespace == namespace || config.LedgerNamespace == "" || config.LedgerUID == "" || config.LedgerName == "" ||
+		len(config.StorageAuthority) != ed25519.PublicKeySize || len(config.Volumes) == 0 {
+		return nil, k8s.ErrUnqualifiedRecovery
+	}
+	for _, v := range config.Volumes {
+		if v.Namespace != namespace {
+			return nil, k8s.ErrUnqualifiedRecovery
+		}
+	}
+	return &kubernetesRecovery{
+		pool:      k8s.RetainedPool{Client: client, Namespace: config.LedgerNamespace, Name: config.LedgerName, UID: config.LedgerUID},
+		inventory: config.Volumes,
+		attestor:  k8s.CSIEncryptionTrust{Key: config.StorageAuthority, Proofs: config.EncryptionProofs},
+		policy:    k8s.RecoveryPodPolicy{AppArmorProfile: config.AppArmorProfile, RuntimeClass: config.RuntimeClass, NodeLabels: config.NodeLabels},
+	}, nil
+}
+
+func (d *Kubernetes) preparePod(ctx context.Context, req Request, pr k8s.PodRequest) (k8s.Pod, error) {
+	if d.recovery == nil || !isContainerMutation(req) {
+		return k8s.RenderPod(pr, d.Template), nil
+	}
+	recovery := d.recovery
+	if !pinnedOCIImage(pr.PlatformImage) || pr.RunAsUser <= 0 ||
+		(pr.Image != "" && pr.Image != pr.PlatformImage) ||
+		(pr.RuntimeClass != "" && pr.RuntimeClass != recovery.policy.RuntimeClass) {
+		return k8s.Pod{}, k8s.ErrUnqualifiedRecovery
+	}
+	for key, value := range recovery.policy.NodeLabels {
+		if selected, exists := d.Template.NodeSelector[key]; exists && selected != value {
+			return k8s.Pod{}, k8s.ErrUnqualifiedRecovery
+		}
+	}
+	reservation, err := recovery.pool.Reserve(ctx, req.JobID, req.Attempt, recovery.inventory, recovery.attestor)
+	if err != nil {
+		return k8s.Pod{}, err
+	}
+	policy := recovery.policy
+	policy.Volume = reservation.Volume
+	pr.Env = append(pr.Env, k8s.EnvVar{Name: "STACKWEAVER_OCI_RECOVERY_FILE", Value: "/run/stackweaver-recovery/control/placement.json"})
+	return d.Client.PrepareRecoveryPod(ctx, pr, d.Template, policy, recovery.attestor)
 }

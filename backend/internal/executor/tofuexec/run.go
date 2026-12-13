@@ -9,7 +9,9 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -47,6 +49,8 @@ type Options struct {
 	// CacheDir is the launcher's read-only copy of the organization's cache; empty for none.
 	CacheDir             string
 	CacheRemoteExhausted bool
+	// MutationSupervisor owns a qualified retained execution scope for guarded applies and destroys.
+	MutationSupervisor MutationSupervisor
 }
 
 // Result is the outcome of a phase.
@@ -57,19 +61,34 @@ type Result struct {
 	Output   string
 	Err      error
 	// Manifest is what a completed run installed beyond its cache descriptor.
-	Manifest *runnercontract.CacheManifest
+	Manifest           *runnercontract.CacheManifest
+	privateDiagnostics []byte
+	mutationProgress   *runnercontract.SignedMutationProgress
 }
 
 // Execute runs one phase of an OpenTofu run end to end: it fetches the artifacts, runs the engine
 // and reports the completion, and returns what it reported.
 func Execute(ctx context.Context, c *executor.Client, job Job, opts Options) Result {
 	var arts runnercontract.TofuArtifacts
-	if err := c.Artifacts(ctx, job.ID, &arts, func() int { return arts.ContractVersion }); err != nil {
+	_, isPlan, _ := phaseArgs(job.RunType, "", "")
+	guarded := !isPlan && opts.MutationSupervisor != nil
+	var err error
+	if guarded {
+		err = c.MutationArtifacts(ctx, job.ID, &arts)
+	} else {
+		err = c.Artifacts(ctx, job.ID, &arts, func() int { return arts.ContractVersion })
+	}
+	if err != nil {
 		if errors.Is(err, runnercontract.ErrUnknownVersion) {
 			_, _, phase := phaseArgs(job.RunType, "", "")
 			c.ReportRefusal(ctx, job.ID, phase, err)
 		}
 		res := Result{Status: "failed", ExitCode: 1, Err: err, Output: fmt.Sprintf("Failed to download artifacts: %v", err)}
+		complete(ctx, c, job, res, "")
+		return res
+	}
+	if guarded || arts.MutationClaim != nil {
+		res := runPreparedMutation(ctx, c, job, &arts, opts.MutationSupervisor)
 		complete(ctx, c, job, res, "")
 		return res
 	}
@@ -153,6 +172,13 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 			return failed("", fmt.Errorf("invalid working directory (escapes job root): %s", arts.WorkingDirectory))
 		}
 	}
+	if err := validateWorkspaceEngineEnvironment(arts.EnvironmentVars); err != nil {
+		return failed("", err)
+	}
+	dataDir, err := prepareManagedTofuDirectory(workDir, terraformDir)
+	if err != nil {
+		return failed("", err)
+	}
 
 	// The run's own variables, then what the executor adds: the per-run identities materialised into
 	// files, the deployment's mirror block and the job's registry tokens.
@@ -165,8 +191,6 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	if err != nil {
 		return failed("", err)
 	}
-	replaceRemoteBackend(terraformDir)
-
 	if err := restoreState(ctx, c, arts, terraformDir); err != nil {
 		return failed("", fmt.Errorf("restoring the workspace state: %w", err))
 	}
@@ -197,6 +221,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		return failed("", errors.New(strings.TrimSuffix(engine, "\n")))
 	}
 	tfEnv := tofu.RunEnv(vars)
+	tfEnv = append(tfEnv, "TF_DATA_DIR="+dataDir, "TF_WORKSPACE=default")
 
 	// The apply phase applies the plan phase's saved plan as it is (AC6): never a second plan,
 	// which would apply something nobody reviewed. OpenTofu refuses a saved plan the state moved
@@ -206,8 +231,17 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		if arts.Plan == nil {
 			return failed("", errors.New("the run has no saved plan from its plan phase to apply; start a new run to plan it"))
 		}
+		if arts.Plan.StateInput != nil && (arts.StateInput == nil || *arts.Plan.StateInput != *arts.StateInput) {
+			return failed("", errors.New("the assigned state differs from the saved plan input"))
+		}
 		dlCtx, cancelDL := context.WithTimeout(ctx, 10*time.Minute)
-		err := c.Download(dlCtx, arts.Plan.Path, planPath, maxSavedPlanBytes)
+		var err error
+		if arts.Plan.SHA256 != "" {
+			ref := runnercontract.BlobRef{Path: arts.Plan.Path, SizeBytes: arts.Plan.SizeBytes, SHA256: arts.Plan.SHA256}
+			err = c.DownloadVerified(dlCtx, ref, "\""+ref.SHA256+"\"", planPath, maxSavedPlanBytes)
+		} else {
+			err = c.Download(dlCtx, arts.Plan.Path, planPath, maxSavedPlanBytes)
+		}
 		cancelDL()
 		if err != nil {
 			return failed("", fmt.Errorf("downloading the saved plan: %w", err))
@@ -215,7 +249,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		restorePlanLockFile(planPath, terraformDir)
 	}
 
-	initCmd := exec.CommandContext(ctx, tfBinary, "init", "-no-color", "-input=false", "-reconfigure") //nolint:gosec // G204: intentional opentofu execution
+	initCmd := executor.AuxiliaryCommand(ctx, tfBinary, "init", "-no-color", "-input=false", "-reconfigure")
 	initCmd.Dir = terraformDir
 	// The run's environment never carries the executor's own (its job token, whatever the host
 	// holds): tofu.RunEnv admits only what OpenTofu needs and what the operator passes through.
@@ -223,11 +257,41 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	if out, err := executor.CombinedOutput(ctx, initCmd); err != nil {
 		return failed(string(out), fmt.Errorf("opentofu init failed: %s: %w", string(out), err))
 	}
+	if err := verifyInitializedBackend(dataDir); err != nil {
+		return failed("", err)
+	}
+	engineSHA, err := selectedEngineDigest(tfBinary)
+	if err != nil {
+		return failed("", err)
+	}
+	invocation := managedInvocationFingerprint(arts.TofuVersion)
+	if !isPlan && (arts.Plan.StateInput != nil || arts.Plan.InvocationSHA256 != "") && arts.Plan.InvocationSHA256 != invocation {
+		return failed("", errors.New("the saved plan's engine or backend binding differs from this job; start a new plan"))
+	}
 	cache.reportProviders(terraformDir)
 
 	var planned []logparser.PlannedResource
 	if !isPlan {
 		planned = plannedResources(ctx, tfBinary, terraformDir, tfEnv, planPath)
+	}
+
+	if err := verifyPlanningStateFile(arts.StateInput, terraformDir); err != nil {
+		return failed("", err)
+	}
+	if err := verifyInitializedBackend(dataDir); err != nil {
+		return failed("", err)
+	}
+	currentEngineSHA, err := selectedEngineDigest(tfBinary)
+	if err != nil {
+		return failed("", err)
+	}
+	if currentEngineSHA != engineSHA {
+		return failed("", errors.New("the OpenTofu executable changed before the operation could start"))
+	}
+	if !isPlan && arts.Plan.SHA256 != "" {
+		if err := verifyArtifactDigest(planPath, arts.Plan.SHA256, maxSavedPlanBytes); err != nil {
+			return failed("", fmt.Errorf("verifying the saved plan before apply: %w", err))
+		}
 	}
 
 	runCtx, cancelRun := context.WithCancelCause(ctx)
@@ -238,7 +302,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	}
 	go c.WatchCancellation(runCtx, job.ID, interval, cancelRun)
 
-	cmd := exec.CommandContext(runCtx, tfBinary, args...) //nolint:gosec // G204: intentional opentofu execution
+	cmd := executor.AuxiliaryCommand(runCtx, tfBinary, args...)
 	cmd.Dir = terraformDir
 	cmd.Env = tfEnv
 	// TFE-compatible: SIGINT on cancel, so OpenTofu saves state for resources it already changed.
@@ -285,7 +349,10 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		planJSON = extractPlanJSON(ctx, tfBinary, terraformDir, tfEnv, planPath)
 		// The saved plan waits in the API for the apply phase; a plan-only run is never applied.
 		if job.RunType != "plan-only" {
-			if err := uploadPlan(ctx, c, planPath, job.ID); err != nil {
+			if err := verifyInitializedBackend(dataDir); err != nil {
+				return failed(fullOutput.String(), err)
+			}
+			if err := uploadPlan(ctx, c, planPath, job.ID, invocation, engineSHA); err != nil {
 				return failed(fullOutput.String(), err)
 			}
 		}
@@ -389,6 +456,9 @@ func restoreState(ctx context.Context, c *executor.Client, arts *runnercontract.
 		}
 		data = b
 	default:
+		if arts.StateInput != nil && arts.StateInput.VersionID != "" {
+			return errors.New("the state assigned to this attempt was not delivered")
+		}
 		return nil
 	}
 	if len(data) == 0 {
@@ -397,12 +467,47 @@ func restoreState(ctx context.Context, c *executor.Client, arts *runnercontract.
 	return os.WriteFile(filepath.Join(dir, "terraform.tfstate"), data, 0o600)
 }
 
+func verifyPlanningStateFile(input *runnercontract.PlanStateDescriptor, dir string) error {
+	if input == nil {
+		return nil
+	}
+	path := filepath.Join(dir, "terraform.tfstate")
+	if input.VersionID == "" {
+		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return errors.New("a state file appeared in an attempt planned without state")
+	}
+	const maxRecoveryStateBytes = 512 << 20
+	if err := verifyArtifactDigest(path, input.SHA256, maxRecoveryStateBytes); err != nil {
+		return fmt.Errorf("verifying the restored state before execution: %w", err)
+	}
+	return nil
+}
+
+func verifyArtifactDigest(path, expected string, limit int64) error {
+	file, err := os.Open(path) //nolint:gosec // G304: the plan or state file is inside the run work directory
+	if err != nil {
+		return fmt.Errorf("opening the bound artifact: %w", err)
+	}
+	defer func() { _ = file.Close() }()
+	hash := sha256.New()
+	size, err := io.Copy(hash, io.LimitReader(file, limit+1))
+	if err != nil {
+		return fmt.Errorf("hashing the bound artifact: %w", err)
+	}
+	if size == 0 || size > limit || hex.EncodeToString(hash.Sum(nil)) != expected {
+		return errors.New("the local artifact differs from the assigned bytes")
+	}
+	return nil
+}
+
 // extractPlanJSON runs `tofu show -json` on the saved plan.
 func extractPlanJSON(ctx context.Context, tfBinary, dir string, env []string, planPath string) string {
 	if _, err := os.Stat(planPath); err != nil {
 		return ""
 	}
-	show := exec.CommandContext(ctx, tfBinary, "show", "-json", planPath) //nolint:gosec // G204: intentional opentofu execution
+	show := executor.AuxiliaryCommand(ctx, tfBinary, "show", "-json", planPath)
 	show.Dir = dir
 	show.Env = env
 	out, err := executor.CombinedOutput(ctx, show)
@@ -497,14 +602,14 @@ const maxSavedPlanBytes = 256 << 20
 
 // uploadPlan hands the plan phase's saved plan to the API for the apply phase. A plan that cannot
 // be stored fails the phase: the apply would otherwise have nothing to apply.
-func uploadPlan(ctx context.Context, c *executor.Client, planPath, jobID string) error {
+func uploadPlan(ctx context.Context, c *executor.Client, planPath, jobID, invocation, engineSHA string) error {
 	data, err := os.ReadFile(planPath) //nolint:gosec // G304: inside the job's own secret dir
 	if err != nil {
 		return fmt.Errorf("reading the saved plan: %w", err)
 	}
 	upCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 	defer cancel()
-	if err := c.UploadPlan(upCtx, jobID, data); err != nil {
+	if err := c.UploadBoundPlan(upCtx, jobID, data, invocation, engineSHA); err != nil {
 		return fmt.Errorf("uploading the saved plan: %w", err)
 	}
 	return nil

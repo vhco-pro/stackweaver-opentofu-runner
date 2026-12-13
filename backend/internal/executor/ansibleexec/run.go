@@ -328,7 +328,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	}
 	defer cancelRun()
 
-	cmd := exec.CommandContext(runCtx, "ansible-playbook", args...) //nolint:gosec // G204: arguments are built from the job's artifacts, not a shell string
+	cmd := executor.AuxiliaryCommand(runCtx, "ansible-playbook", args...)
 	cmd.Dir = ansibleWorkDir
 	cmd.Env = env
 	var stderr bytes.Buffer

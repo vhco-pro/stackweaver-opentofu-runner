@@ -6,9 +6,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
-	"os"
-	"path/filepath"
-	"strings"
 	"sync"
 
 	"github.com/michielvha/logger"
@@ -19,87 +16,6 @@ import (
 // bounded extraction: an entry over the per-file limit fails the run instead of being cut short.
 func ExtractTarGz(data []byte, destDir string) error {
 	return executor.ExtractTarGz(bytes.NewReader(data), destDir)
-}
-
-// replaceRemoteBackend replaces remote/cloud backend configs with local backend
-// to prevent the self-hosted runner from creating nested remote runs.
-// This uses brace-counting to properly remove the entire block (including body and closing brace).
-func replaceRemoteBackend(dir string) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".tf") {
-			continue
-		}
-		filePath := filepath.Join(dir, entry.Name())
-		content, err := os.ReadFile(filePath) //nolint:gosec // G304: filePath is constructed from trusted directory listing
-		if err != nil {
-			continue
-		}
-		contentStr := string(content)
-		modified := contentStr
-
-		// Remove cloud { ... } blocks (used by TFC/TFE)
-		modified = RemoveHCLBlock(modified, "cloud {")
-		// Remove backend "remote" { ... } blocks
-		modified = RemoveHCLBlock(modified, `backend "remote" {`)
-
-		if modified != contentStr {
-			_ = os.WriteFile(filePath, []byte(modified), 0o600) //nolint:gosec // G703: filePath is constructed from trusted directory listing via os.ReadDir
-			logger.Infof("Replaced remote backend in %s", entry.Name())
-		}
-	}
-}
-
-// RemoveHCLBlock finds a block starting with the given opener (e.g. "cloud {" or `backend "remote" {`)
-// and removes the entire block including all nested braces and the closing brace.
-// This handles nested blocks correctly via brace counting.
-func RemoveHCLBlock(content, opener string) string {
-	for {
-		idx := strings.Index(content, opener)
-		if idx == -1 {
-			return content
-		}
-
-		// Find the start of the block opening (include any leading whitespace on the same line)
-		blockStart := idx
-		for blockStart > 0 && content[blockStart-1] != '\n' {
-			blockStart--
-		}
-
-		// Count braces to find the matching closing brace
-		braceCount := 0
-		pos := idx
-		foundOpen := false
-		for pos < len(content) {
-			if content[pos] == '{' {
-				braceCount++
-				foundOpen = true
-			} else if content[pos] == '}' {
-				braceCount--
-				if foundOpen && braceCount == 0 {
-					// Found the matching closing brace
-					blockEnd := pos + 1
-					// Include trailing newline if present
-					if blockEnd < len(content) && content[blockEnd] == '\n' {
-						blockEnd++
-					}
-					// Replace block with a comment
-					replacement := "  # Backend removed by Stackweaver for this run\n  backend \"local\" {}\n"
-					content = content[:blockStart] + replacement + content[blockEnd:]
-					break
-				}
-			}
-			pos++
-		}
-
-		if !foundOpen || braceCount != 0 {
-			// Malformed block - bail to avoid infinite loop
-			return content
-		}
-	}
 }
 
 // lockedWriter serializes writes to an io.Writer that is not safe for concurrent use.

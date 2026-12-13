@@ -11,13 +11,15 @@ import (
 	"errors"
 	"io"
 	"time"
+
+	"github.com/michielvha/stackweaver/core/runnercontract"
 )
 
 // Driver names, the RUNNER_DRIVER values.
 const (
-	NameInProcess  = "inprocess"
-	NameContainer  = "container"
-	NameKubernetes = "kubernetes"
+	NameInProcess  = runnercontract.DriverInProcess
+	NameContainer  = runnercontract.DriverContainer
+	NameKubernetes = runnercontract.DriverKubernetes
 )
 
 // Labels every placement carries, so a restarted launcher finds its own placements and any

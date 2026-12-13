@@ -126,6 +126,8 @@ type Binary struct {
 	Executors map[string]driver.ExecutorFunc
 	// Version is reported at registration.
 	Version string
+	// RecoveryRuntime verifies the original guarded scope for this installation.
+	RecoveryRuntime MutationRecoveryRuntime
 }
 
 // ConfigFromEnv reads a launcher's configuration through getenv.
@@ -305,6 +307,16 @@ func DriverFromEnv(ctx context.Context, b Binary, cfg Config, getenv func(string
 			// Host-identity jobs reach the node's metadata service (D5); hosted.strict refuses the mode.
 			HostIdentity: cfg.NetworkMode == NetworkHostIdentity,
 		}
+		if socket := strings.TrimSpace(getenv("RUNNER_CONTAINER_RECOVERY_SOCKET")); socket != "" {
+			uid, err := strconv.ParseUint(firstOf(getenv("RUNNER_CONTAINER_RECOVERY_UID"), "0"), 10, 32)
+			if err != nil {
+				return nil, errors.New("invalid container recovery controller UID")
+			}
+			d.Recovery, err = driver.NewContainerRecoveryClient(socket, uint32(uid))
+			if err != nil {
+				return nil, err
+			}
+		}
 		for _, h := range strings.Split(getenv(EnvExtraHosts), ",") {
 			if h = strings.TrimSpace(h); h != "" {
 				d.ExtraHosts = append(d.ExtraHosts, h)
@@ -343,6 +355,7 @@ func DriverFromEnv(ctx context.Context, b Binary, cfg Config, getenv func(string
 			Namespace: strings.TrimSpace(getenv(EnvJobNamespace)), JobImages: cfg.JobImages, ExecutorPath: ExecutorPath, JobImagePull: cfg.JobImagePull, Auth: cfg.JobImageAuth,
 			PlacementTimeout:  cfg.PlacementTimeout,
 			TemplateConfigMap: strings.TrimSpace(getenv(EnvPodTemplate)), RuntimeClass: strings.TrimSpace(getenv(EnvRuntimeClass)),
+			RecoveryFile:       strings.TrimSpace(getenv("RUNNER_KUBERNETES_RECOVERY_FILE")),
 			HostIdentity:       cfg.NetworkMode == NetworkHostIdentity,
 			LeaveNetworkPolicy: strings.EqualFold(strings.TrimSpace(getenv(EnvManageNetPolicy)), "false"),
 			APIEndpoint:        firstOf(getenv(EnvAPIEndpointForJob), apiEndpoint(ctx, cfg.ServerURL)),
@@ -483,6 +496,11 @@ func buildLauncher(ctx context.Context, b Binary, getenv func(string) string, ar
 	}
 	l := New(cfg, d)
 	l.Client().Log = infof
+	runtime := b.RecoveryRuntime
+	if configured, ok := d.(*driver.Container); runtime == nil && ok && configured.Recovery != nil {
+		runtime = configured
+	}
+	l.SetMutationRecoveryRuntime(runtime)
 	return l, nil
 }
 

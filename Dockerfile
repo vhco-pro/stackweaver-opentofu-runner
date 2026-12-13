@@ -54,6 +54,12 @@ RUN apk add --no-cache git ca-certificates wget unzip iptables ip6tables nftable
     echo "$(grep "  ${ZIP}\$" /tmp/tofu.sums | cut -d' ' -f1)  /tmp/tofu.zip" | sha256sum -c - && \
     unzip -o /tmp/tofu.zip tofu -d /usr/local/bin && \
     mv /usr/local/bin/tofu /usr/local/bin/tofu-${TOFU_VERSION} && \
+    mkdir -p /usr/local/libexec/stackweaver-recovery && \
+    ln /usr/local/bin/tofu-${TOFU_VERSION} /usr/local/libexec/stackweaver-recovery/tofu && \
+    for number in $(seq -w 0 23); do \
+      slot="/usr/local/libexec/stackweaver-recovery/pool/slot-${number}"; \
+      mkdir -m 0755 -p "$slot" && ln /usr/local/libexec/stackweaver-recovery/tofu "$slot/tofu" || exit 1; \
+    done && \
     ln -sf /usr/local/bin/tofu-${TOFU_VERSION} /usr/local/bin/tofu && \
     rm -f /tmp/tofu.zip /tmp/tofu.sums && \
     apk del wget unzip && \
@@ -71,7 +77,9 @@ RUN mkdir -p /var/cache/stackweaver-launcher && chown stackweaver:stackweaver /v
 # The launcher binary at the constant executor path, and a link at the old path, so an older
 # launcher that runs `/usr/local/bin/runner executor` in this image still starts its executor.
 COPY --from=builder /app/stackweaver-launcher /usr/local/bin/stackweaver-launcher
-RUN ln -s stackweaver-launcher /usr/local/bin/runner
+COPY runner-images/opentofu/recovery/ /usr/share/stackweaver/recovery/
+RUN ln -s stackweaver-launcher /usr/local/bin/runner && \
+    ln /usr/local/bin/stackweaver-launcher /usr/local/libexec/stackweaver-recovery/aux
 
 USER stackweaver
 

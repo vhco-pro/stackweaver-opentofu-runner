@@ -47,7 +47,9 @@ const conformanceTofuVersion = "0.0.0-conformance"
 const conformanceTofu = `#!/bin/sh
 case "$1" in
 version) echo '{"terraform_version":"` + conformanceTofuVersion + `"}' ;;
-init) echo "OpenTofu has been successfully initialized!" ;;
+init)
+  printf '%s\n' '{"backend":{"type":"local","config":{"path":null,"workspace_dir":null}}}' > "$TF_DATA_DIR/terraform.tfstate"
+  echo "OpenTofu has been successfully initialized!" ;;
 plan)
   for a in "$@"; do case "$a" in -out=*) out="${a#-out=}" ;; esac; done
   echo "saved-plan-conformance" > "$out"
@@ -186,6 +188,7 @@ func runPlanAndApply(t *testing.T, d Driver, f *conformanceAPI, server string) c
 			// to the container's own streams, so the log above can be empty.
 			f.mu.Lock()
 			t.Logf("%s %s output reported to the API:\n%s", d.Name(), phase.kind, f.output.String())
+			t.Logf("%s %s completion reason: %s", d.Name(), phase.kind, f.completed[phase.kind].ErrorMessage)
 			f.mu.Unlock()
 			if c, ok := d.(*Container); ok && p.ID != "" {
 				var inspect map[string]any

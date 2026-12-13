@@ -1,0 +1,13 @@
+[Unit]
+Description=Stackweaver retained state catalog
+After=network-online.target local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/stackweaver-launcher recovery-catalog
+Environment=STACKWEAVER_RECOVERY_CATALOG_FILE=/etc/stackweaver/recovery-catalog.json
+UMask=0077
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

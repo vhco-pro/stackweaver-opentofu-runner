@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"strings"
 
 	"github.com/michielvha/stackweaver/backend/internal/executor"
@@ -117,7 +116,7 @@ func (c *cloner) clone(ctx context.Context, src *runnercontract.CloneSource, des
 	if c.observe != nil {
 		c.observe(args, cloneEnv)
 	}
-	cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // G204: the URL and branch are validated above; positionals after --
+	cmd := executor.AuxiliaryCommand(ctx, "git", args...)
 	cmd.Env, cmd.ExtraFiles = cloneEnv, extra
 	var stderr bytes.Buffer
 	cmd.Stdout = out
@@ -125,7 +124,7 @@ func (c *cloner) clone(ctx context.Context, src *runnercontract.CloneSource, des
 	if err := executor.Run(ctx, cmd); err != nil {
 		return "", fmt.Errorf("cloning %s: %w: %s", src.URL, err, strings.TrimSpace(stderr.String()))
 	}
-	rev := exec.CommandContext(ctx, "git", "rev-parse", "HEAD")
+	rev := executor.AuxiliaryCommand(ctx, "git", "rev-parse", "HEAD")
 	rev.Dir, rev.Env = dest, env
 	commit, err := executor.Output(ctx, rev)
 	if err != nil {
@@ -143,7 +142,7 @@ func (c *cloner) clone(ctx context.Context, src *runnercontract.CloneSource, des
 		}
 		defer release()
 		full := append([]string{"-c", "credential.helper="}, args...)
-		cmd := exec.CommandContext(ctx, "git", full...) //nolint:gosec // G204: the commit and refs are validated above
+		cmd := executor.AuxiliaryCommand(ctx, "git", full...)
 		cmd.Dir, cmd.Env, cmd.ExtraFiles = dest, cmdEnv, extra
 		var stderr bytes.Buffer
 		cmd.Stdout = out
