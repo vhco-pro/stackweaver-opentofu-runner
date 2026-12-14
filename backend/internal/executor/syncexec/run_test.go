@@ -91,6 +91,9 @@ func TestExecute_PlaybookSnapshot(t *testing.T) {
 	if api.complete == nil || api.complete.Status != "completed" || api.complete.WorkResult == nil || api.complete.WorkResult.Commit != commit {
 		t.Errorf("completion = %+v", api.complete)
 	}
+	if r := api.complete.WorkResult; r == nil || r.CommitSubject == "" || r.CommitAuthor != "t" {
+		t.Errorf("the capture reports subject %q and author %q, want the commit's subject and its author's name", r.CommitSubject, r.CommitAuthor)
+	}
 	if strings.Contains(api.output.String(), token) {
 		t.Error("the output carries the token")
 	}
