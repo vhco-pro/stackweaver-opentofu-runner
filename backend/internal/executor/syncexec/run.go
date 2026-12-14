@@ -165,6 +165,12 @@ func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runner
 		if err := cloneInto(); err != nil {
 			return err
 		}
+		// The subject and author only describe the commit: a capture without them still runs.
+		if subject, author, err := describeCommit(ctx, repo, env); err != nil {
+			_, _ = fmt.Fprintf(out, "%v\n", err)
+		} else {
+			result.CommitSubject, result.CommitAuthor = subject, author
+		}
 		playbook, err := within(repo, strings.TrimPrefix(arts.PlaybookPath, "/"))
 		if err != nil {
 			return err
