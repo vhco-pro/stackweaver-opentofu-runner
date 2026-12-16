@@ -13,7 +13,10 @@ package cache
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os/exec"
 	"strings"
 	"testing"
@@ -82,9 +85,14 @@ func TestRealSource_Provider(t *testing.T) {
 }
 
 func TestRealSource_GalaxyCollection(t *testing.T) {
-	reachable(t, DefaultGalaxyServer)
 	a, err := (&CollectionVerifier{}).Verify(t.Context(), runnercontract.CacheEntry{Kind: runnercontract.CacheKindCollection, Name: "ansible.posix", Version: "2.2.2"}, t.TempDir())
 	if err != nil {
+		var requestErr *url.Error
+		var networkErr net.Error
+		// The download can redirect to a host that closes the connection before responding.
+		if errors.As(err, &requestErr) && (errors.As(requestErr.Err, &networkErr) || errors.Is(requestErr.Err, io.EOF)) {
+			t.Skipf("Galaxy request unavailable: %v", requestErr.Err)
+		}
 		t.Fatal(err)
 	}
 	if a.SHA256 != "00a58c5d804c9adc99c3c3dc1b9f2246f4bb5f7337941440e0956f0e31c3b82b" {
