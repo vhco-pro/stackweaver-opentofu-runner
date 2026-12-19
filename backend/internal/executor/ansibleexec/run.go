@@ -268,7 +268,11 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	}
 
 	args := []string{"-i", inventoryPath}
-	args = append(args, jobConfigArgs(arts.JobConfig)...)
+	configArgs, msg := jobConfigArgs(arts.JobConfig)
+	if msg != "" {
+		return failed(msg)
+	}
+	args = append(args, configArgs...)
 	if extraVarsPath != "" {
 		args = append(args, "-e", "@"+extraVarsPath)
 	}
@@ -462,12 +466,23 @@ func resolvePlaybook(arts *runnercontract.AnsibleArtifacts, repoDir string) (str
 	return playbookPath, ""
 }
 
-// jobConfigArgs are the ansible-playbook flags for a job's launch options.
-func jobConfigArgs(cfg *runnercontract.AnsibleJobConfig) []string {
+// jobConfigArgs are the ansible-playbook flags for a job's launch options. A job type it does not
+// know answers a failure message instead: running such a job as a plain play could change hosts the
+// job only meant to check.
+func jobConfigArgs(cfg *runnercontract.AnsibleJobConfig) ([]string, string) {
 	if cfg == nil {
-		return nil
+		return nil, ""
 	}
 	var args []string
+	switch cfg.JobType {
+	case "", runnercontract.AnsibleJobTypeRun, runnercontract.AnsibleJobTypeAdHoc:
+	case runnercontract.AnsibleJobTypeCheck:
+		args = append(args, "--check")
+	case runnercontract.AnsibleJobTypeSyntax:
+		args = append(args, "--syntax-check")
+	default:
+		return nil, fmt.Sprintf("The job type %q is not one this launcher can run; update the launcher, then launch the job again", cfg.JobType)
+	}
 	if cfg.Limit != "" {
 		args = append(args, "-l", cfg.Limit)
 	}
@@ -489,7 +504,7 @@ func jobConfigArgs(cfg *runnercontract.AnsibleJobConfig) []string {
 	if cfg.DiffMode {
 		args = append(args, "-D")
 	}
-	return args
+	return args, ""
 }
 
 // logCredentialShape logs which parts of the job's inventory and credential are present, never
