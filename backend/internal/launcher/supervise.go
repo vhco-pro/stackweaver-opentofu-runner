@@ -201,12 +201,29 @@ func (l *Launcher) stopAll(_ context.Context) {
 
 // deliverFailure retains capacity and the exact payload until delivery, terminal refusal or the
 // worker's hard deadline. Each delivery window has a fresh budget after acquisition has ended.
+//
+// A report sent with the launcher key for an attempt the API already admitted is answered 409
+// job-admitted (#1276, D2): the launcher requests the attempt's job token again, whose decision
+// replays, and delivers the same failure with it, so only the job principal settles an admitted
+// attempt.
 func (l *Launcher) deliverFailure(ctx context.Context, s *supervised, reason string) {
 	for ctx.Err() == nil {
-		if err := l.client.FailWith(ctx, s.jobID, s.token, reason, s.expected); err == nil {
+		err := l.client.FailWith(ctx, s.jobID, s.token, reason, s.expected)
+		if err == nil {
 			return
-		} else {
-			l.client.logf("Reporting job %s failed: %v", s.jobID, err)
+		}
+		l.client.logf("Reporting job %s failed: %v", s.jobID, err)
+		if s.token == "" && jobAdmitted(err) {
+			tok, terr := l.client.JobToken(ctx, s.jobID, s.expected)
+			switch {
+			case terr == nil:
+				s.token = tok.Token
+				continue
+			case terminalRefusal(terr):
+				return
+			default:
+				l.client.logf("Reacquiring the job token of admitted job %s failed: %v", s.jobID, terr)
+			}
 		}
 		select {
 		case <-ctx.Done():

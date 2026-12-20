@@ -174,7 +174,7 @@ func (api *recoveryAPI) roundTrip(request *http.Request) (*http.Response, error)
 		}
 		return recoveryResponse(request, http.StatusOK, token)
 	}
-	if path == "/images/image-1/pull-credential" {
+	if path == "/jobs/run-recovery/pull-credential" && request.URL.Query().Get("attempt") == "3" {
 		api.mu.Lock()
 		api.pullCalls++
 		api.mu.Unlock()
@@ -519,12 +519,16 @@ func TestClaimRecovery_RetriesServerFailuresWithErrorCodes(t *testing.T) {
 				calls := 0
 				client.http.Transport = claimRecoveryRoundTrip(func(request *http.Request) (*http.Response, error) {
 					calls++
+					if request.URL.Path != "/api/v2/runner/jobs/run-recovery/pull-credential" || request.URL.Query().Get("attempt") != "3" ||
+						request.Header.Get("Authorization") != "Bearer runner-token" {
+						return recoveryResponse(request, http.StatusNotFound, map[string]string{"error": "unexpected request " + request.URL.String()})
+					}
 					if calls == 1 {
 						return recoveryResponse(request, status, map[string]any{"errors": []map[string]string{{"code": "database-unavailable"}}})
 					}
 					return recoveryResponse(request, http.StatusOK, runnercontract.PullCredential{Registry: "registry.example.test"})
 				})
-				credential, err := client.PullCredential(t.Context(), "image-1")
+				credential, err := client.PullCredential(t.Context(), "run-recovery", 3)
 				if err != nil || calls != 2 || credential.Registry == "" {
 					t.Errorf("server failure was not recovered, calls %d, credential %+v, error %v", calls, credential, err)
 				}

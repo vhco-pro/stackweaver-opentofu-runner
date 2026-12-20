@@ -59,6 +59,9 @@ func (b Backoff) next(n int) time.Duration {
 
 var defaultBackoff = Backoff{Initial: time.Second, Max: runnercontract.LauncherBackoffMax}
 
+// defaultControlBudget is how long a control call keeps retrying server failures (#1276, D2).
+const defaultControlBudget = 2 * time.Minute
+
 // Client speaks the runner control plane for a launcher. It authenticates its registration with
 // the registration token (a customer pool's agent token or the deployment's hosted secret) and
 // every later call with the runner token the registration returned.
@@ -67,6 +70,9 @@ type Client struct {
 	registrationToken string
 	http              *http.Client
 	backoff           Backoff
+	// controlBudget bounds each control call (a job token, a failure report, a pull credential)
+	// across its retries; a test shortens it with the backoff.
+	controlBudget time.Duration
 
 	// Log reports what the launcher does and every retried failure; nil discards it.
 	Log func(format string, args ...any)
@@ -89,6 +95,7 @@ func NewClient(serverURL, registrationToken string) *Client {
 		registrationToken: registrationToken,
 		http:              &http.Client{},
 		backoff:           defaultBackoff,
+		controlBudget:     defaultControlBudget,
 	}
 }
 
@@ -323,7 +330,11 @@ func (c *Client) FailWith(ctx context.Context, jobID, token, message string, exp
 
 // control bounds acquisition or delivery independently of a caller's earlier operation.
 func (c *Client) control(parent context.Context, operation string, call func(context.Context) error) error {
-	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
+	budget := c.controlBudget
+	if budget <= 0 {
+		budget = defaultControlBudget
+	}
+	ctx, cancel := context.WithTimeout(parent, budget)
 	defer cancel()
 	for failures := 0; ; failures++ {
 		attempt, stop := context.WithTimeout(ctx, 20*time.Second)
@@ -377,6 +388,13 @@ func terminalRefusal(err error) bool {
 		return status.ErrorCode == runnercontract.ErrorCodeJobDeleted
 	}
 	return false
+}
+
+// jobAdmitted reports a failed-start refusal for an attempt the API already admitted, which the
+// launcher must report with the attempt's job token instead of its launcher key (#1276, D2).
+func jobAdmitted(err error) bool {
+	var status *StatusError
+	return errors.As(err, &status) && status.Code == http.StatusConflict && status.ErrorCode == runnercontract.ErrorCodeJobAdmitted
 }
 
 // ReportPlacement reports what the launcher learnt of a placement after the claim, such as the image

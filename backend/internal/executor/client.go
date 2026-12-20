@@ -103,8 +103,8 @@ const EnvLimitsReport = "STACKWEAVER_LIMITS_REPORT"
 // driver, which hands it over in memory.
 func (c *Client) SetLimitsReport(report string) { c.limitsReport = report }
 
-// NewClient builds a client for serverURL authenticating with token (a job token, or the runner
-// token of an agent that predates job tokens).
+// NewClient builds a client for serverURL authenticating with token, the job token of the attempt
+// it executes.
 func NewClient(serverURL, token, runnerID string) *Client {
 	return &Client{
 		serverURL: strings.TrimRight(serverURL, "/"),

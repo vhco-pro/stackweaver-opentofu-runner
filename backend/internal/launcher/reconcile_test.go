@@ -55,6 +55,9 @@ func TestReconcileAfterARestart(t *testing.T) {
 	// launcher still holds, of the attempt that is running: the launcher reports a job's failure
 	// with the job's token (the API's JobData guard refuses the runner token there), and the token
 	// carries the timeout the supervision enforces.
+	// Each re-attached job's token request runs on its own supervision goroutine, so it can land
+	// after the counts above; wait for all three before comparing.
+	eventually(t, "a token for each active job", func() bool { _, tokens, _, _ := api.snapshot(); return len(tokens) >= 3 })
 	started, tokens, failed, _ := api.snapshot()
 	slices.Sort(tokens)
 	if len(started) != 0 || !slices.Equal(tokens, []string{"job-b", "run-a", "run-dead"}) {
