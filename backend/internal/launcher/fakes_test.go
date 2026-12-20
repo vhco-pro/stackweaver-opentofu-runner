@@ -39,7 +39,7 @@ type fakeAPI struct {
 	caches           map[string]*runnercontract.CacheDescriptor // a job's descriptor in its token
 	images           map[string]*runnercontract.JobImage        // a job's run image in its token
 	identities       map[string]*runnercontract.Identity        // a job's identity binding in its token
-	pullCreds        map[string]runnercontract.PullCredential   // GET /runner/images/:id/pull-credential
+	pullCreds        map[string]runnercontract.PullCredential   // by run image ID, served by GET /runner/jobs/:id/pull-credential
 	cacheObjects     map[string][]byte                          // GET /runner/cache: org/kind/sha -> body
 	cacheFetches     []string
 	promotions       []runnercontract.CachePromotion // handed out once, with the next heartbeat
@@ -137,12 +137,22 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			resp.Mirror = &runnercontract.Mirror{TofuReleasesURL: "https://releases.mirror.test"}
 		}
 		writeJSON(resp)
-	case strings.HasPrefix(path, "/images/") && strings.HasSuffix(path, "/pull-credential"):
+	case strings.HasPrefix(path, "/jobs/") && strings.HasSuffix(path, "/pull-credential"):
+		// The credential of the image the job's admitted attempt was given (#1276, D4).
 		if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer swj-") {
 			http.Error(w, "a job token may not use this endpoint", http.StatusForbidden)
 			return
 		}
-		cred, ok := f.pullCreds[strings.TrimSuffix(strings.TrimPrefix(path, "/images/"), "/pull-credential")]
+		if r.URL.Query().Get("attempt") == "" {
+			http.Error(w, "the attempt is required", http.StatusBadRequest)
+			return
+		}
+		img := f.images[strings.TrimSuffix(strings.TrimPrefix(path, "/jobs/"), "/pull-credential")]
+		if img == nil {
+			http.NotFound(w, r)
+			return
+		}
+		cred, ok := f.pullCreds[img.ID]
 		if !ok {
 			http.NotFound(w, r)
 			return

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/michielvha/stackweaver/backend/internal/launcher/cache"
@@ -181,13 +182,15 @@ func (l *Launcher) populate(ctx context.Context) {
 	}
 }
 
-// PullCredential reads a run image's registry credential under the runner token (GET
-// /runner/images/:id/pull-credential); the launcher pulls with it and never hands it to the job.
-func (c *Client) PullCredential(ctx context.Context, imageID string) (runnercontract.PullCredential, error) {
+// PullCredential reads, under the launcher key, the registry credential of the run image the job's
+// admitted attempt was given (GET /runner/jobs/:id/pull-credential, #1276 D4); the launcher pulls
+// with it and never hands it to the job.
+func (c *Client) PullCredential(ctx context.Context, jobID string, jobAttempt int) (runnercontract.PullCredential, error) {
 	var out runnercontract.PullCredential
+	path := "/api/v2/runner/jobs/" + url.PathEscape(jobID) + "/pull-credential?attempt=" + strconv.Itoa(jobAttempt)
 	err := c.control(ctx, "pull credential", func(attempt context.Context) error {
 		out = runnercontract.PullCredential{}
-		return c.call(attempt, http.MethodGet, "/api/v2/runner/images/"+url.PathEscape(imageID)+"/pull-credential", c.token(), nil, &out, 0)
+		return c.call(attempt, http.MethodGet, path, c.token(), nil, &out, 0)
 	})
 	return out, err
 }

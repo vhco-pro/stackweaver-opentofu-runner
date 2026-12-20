@@ -687,7 +687,7 @@ func (l *Launcher) acquire(ctx context.Context, offer runnercontract.PendingJob,
 			// launcher reads no credential (D8).
 			req.PullSecret = img.PullSecret
 		} else if img.PullCredential {
-			cred, err := l.client.PullCredential(ctx, img.ID)
+			cred, err := l.client.PullCredential(ctx, offer.JobID, tok.Attempt)
 			if err != nil {
 				l.client.logf("Job %s: reading the pull credential of its run image failed: %v", offer.JobID, err)
 				l.deliverFailure(ctx, s, "the launcher could not read the pull credential of the run image "+img.Ref+": "+err.Error())
