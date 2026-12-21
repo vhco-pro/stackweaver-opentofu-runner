@@ -1,0 +1,12 @@
+[project]
+name = "stackweaver-opentofu-runner-checkov"
+version = "0.1.0"
+# The Checkov variant of the OpenTofu job image runs Checkov on Wolfi's Python 3.12.
+requires-python = ">=3.12,<3.13"
+description = "Checkov for the Checkov variant of the Stackweaver OpenTofu job image"
+
+dependencies = [
+    # The version locked in uv.lock is the Checkov every plan scan of a Checkov workspace runs;
+    # Renovate proposes newer releases through the lock.
+    "checkov>=3.4.15",
+]

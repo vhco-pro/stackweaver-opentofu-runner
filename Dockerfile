@@ -9,6 +9,13 @@
 # fetch it. See docs/internal/plans/features/terraform/opentofu-migration-plan.md.
 #
 # Example: docker build -f runner-images/opentofu/Dockerfile -t stackweaver/runner-opentofu:latest .
+#
+# Two flavours come from this file. JOB_IMAGE_FLAVOR=opentofu (the default) is the job image; the
+# Checkov variant, JOB_IMAGE_FLAVOR=checkov, adds Checkov for plan security scans of workspaces that
+# select it, and only their plan jobs run in it. `--target checkov` builds the same stage.
+#   docker build -f runner-images/opentofu/Dockerfile --build-arg JOB_IMAGE_FLAVOR=checkov \
+#     -t stackweaver/runner-opentofu-checkov:latest .
+ARG JOB_IMAGE_FLAVOR=opentofu
 
 # Build stage
 FROM golang:1.27.5-alpine@sha256:373193bcdbf03ded14f4fce730caddd5fd877bebf719d7829c50a75589e45c8d AS builder
@@ -31,14 +38,28 @@ COPY backend/ .
 ARG VERSION=dev
 RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -ldflags "-X main.version=${VERSION}" -o stackweaver-launcher ./cmd/launcher
 
+# Checkov's Python environment, built from the hashed lock on the same Wolfi base and Python the
+# Checkov variant runs, so the virtual environment's interpreter path matches at run time.
+FROM cgr.dev/chainguard/wolfi-base@sha256:c2a4815b6ca49b9bbafd451b4bde690d567a86b2b6b54877faac8082a7bc4296 AS checkov-deps
+COPY --from=ghcr.io/astral-sh/uv:0.13.1@sha256:4a1f3666816dafadd20ceb71eac9a7d56d7ef30279f7d64048519ab901ada336 /uv /usr/local/bin/
+RUN apk add --no-cache python-3.12
+WORKDIR /opt/checkov
+COPY runner-images/opentofu/checkov/pyproject.toml runner-images/opentofu/checkov/uv.lock ./
+RUN UV_PYTHON=/usr/bin/python3.12 UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy \
+    uv sync --frozen --no-dev --no-install-project && \
+    /opt/checkov/.venv/bin/checkov --version
+
 # Runtime stage - Chainguard wolfi-base: zero-CVE target, has shell + apk, glibc-based
-FROM cgr.dev/chainguard/wolfi-base@sha256:c2a4815b6ca49b9bbafd451b4bde690d567a86b2b6b54877faac8082a7bc4296
+FROM cgr.dev/chainguard/wolfi-base@sha256:c2a4815b6ca49b9bbafd451b4bde690d567a86b2b6b54877faac8082a7bc4296 AS opentofu
 
 # Build arguments for the baked-in OpenTofu version and architecture.
 # Other catalogued versions are downloaded (and checksum-verified) on first use at run time
 # by core/tofu; this one ships in the image so the common path needs no network.
 ARG TARGETARCH
 ARG TOFU_VERSION=1.13.1
+# Trivy scans each plan's JSON for workspaces with plan security scanning (Trivy is the default
+# scanner). The launcher copies it beside the executor for custom run images.
+ARG TRIVY_VERSION=0.70.0
 
 # Install runtime dependencies, then remove build-only tools
 # Install OpenTofu, verifying the archive against the release's published SHA256SUMS before
@@ -62,8 +83,20 @@ RUN apk add --no-cache git ca-certificates wget unzip iptables ip6tables nftable
     done && \
     ln -sf /usr/local/bin/tofu-${TOFU_VERSION} /usr/local/bin/tofu && \
     rm -f /tmp/tofu.zip /tmp/tofu.sums && \
+    TRIVY_ARCH=$(case ${TARGETARCH:-amd64} in arm64) echo "ARM64" ;; *) echo "64bit" ;; esac) && \
+    TRIVY_BASE="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}" && \
+    TRIVY_TGZ="trivy_${TRIVY_VERSION}_Linux-${TRIVY_ARCH}.tar.gz" && \
+    wget -q "${TRIVY_BASE}/${TRIVY_TGZ}" -O /tmp/trivy.tgz && \
+    wget -q "${TRIVY_BASE}/trivy_${TRIVY_VERSION}_checksums.txt" -O /tmp/trivy.sums && \
+    echo "$(grep "  ${TRIVY_TGZ}\$" /tmp/trivy.sums | cut -d' ' -f1)  /tmp/trivy.tgz" | sha256sum -c - && \
+    mkdir -p /usr/local/libexec/stackweaver && \
+    tar -xzf /tmp/trivy.tgz -C /usr/local/libexec/stackweaver trivy && \
+    chmod 0555 /usr/local/libexec/stackweaver/trivy && \
+    ln -s /usr/local/libexec/stackweaver/trivy /usr/local/bin/trivy && \
+    rm -f /tmp/trivy.tgz /tmp/trivy.sums && \
     apk del wget unzip && \
-    tofu version
+    tofu version && \
+    trivy --version
 
 # Create non-root user with UID 1001 to match ansible runner. The UID, not the name, is what
 # matters for the shared workspaces volume - it stayed 1001 across the iac -> stackweaver rename.
@@ -94,3 +127,14 @@ ENV WORKSPACES_DIR=/home/stackweaver/workspaces
 
 # Start an in-process launcher for OpenTofu
 CMD ["/usr/local/bin/stackweaver-launcher"]
+
+# The Checkov variant: the job image plus Python and Checkov from checkov-deps.
+FROM opentofu AS checkov
+USER root
+RUN apk add --no-cache python-3.12
+COPY --from=checkov-deps /opt/checkov/.venv /opt/checkov/.venv
+RUN ln -s /opt/checkov/.venv/bin/checkov /usr/local/bin/checkov && checkov --version
+USER stackweaver
+
+# The flavour this build publishes; the default keeps `docker build` producing the job image.
+FROM ${JOB_IMAGE_FLAVOR}
