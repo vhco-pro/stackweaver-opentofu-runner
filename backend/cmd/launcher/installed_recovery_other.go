@@ -8,6 +8,8 @@ import (
 	"context"
 	"errors"
 	"io"
+
+	"github.com/michielvha/stackweaver/backend/internal/executor/retention"
 )
 
 func connectInstalledRecovery(path string) (recoveryExecutor, error) {

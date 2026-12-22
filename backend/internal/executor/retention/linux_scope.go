@@ -23,8 +23,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var ErrIsolationUnconfirmed = errors.New("retained execution scope isolation is unconfirmed")
-
 type LinuxPolicy struct {
 	RevisionFile     string `json:"-"`
 	Supervisor       string `json:"supervisor"`

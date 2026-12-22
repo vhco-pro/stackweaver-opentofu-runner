@@ -37,9 +37,12 @@ const (
 )
 
 var (
-	ErrScopeUnavailable   = errors.New("retained execution scope is unavailable")
-	ErrIncompleteSnapshot = errors.New("retained snapshot is incomplete")
-	ErrSnapshotConflict   = errors.New("retained snapshot already has different bytes")
+	ErrScopeUnavailable = errors.New("retained execution scope is unavailable")
+	// ErrIsolationUnconfirmed is declared here, not in a Linux-only file, because the non-Linux
+	// launcher stubs return it too.
+	ErrIsolationUnconfirmed = errors.New("retained execution scope isolation is unconfirmed")
+	ErrIncompleteSnapshot   = errors.New("retained snapshot is incomplete")
+	ErrSnapshotConflict     = errors.New("retained snapshot already has different bytes")
 )
 
 type Placement struct {
