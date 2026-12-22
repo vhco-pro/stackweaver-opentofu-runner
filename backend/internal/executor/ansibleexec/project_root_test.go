@@ -100,32 +100,80 @@ func TestExecute_InstallsRequirementsNextToTheNestedPlaybook(t *testing.T) {
 	}
 }
 
-func TestFindGalaxyRequirements(t *testing.T) {
+// A job installs every requirements file of the repository root in the order AWX does: roles/, then
+// collections/, then the root's own. Files next to a nested playbook count only when the root has none.
+func TestInstallGalaxyRequirements_EveryRequirementsFile(t *testing.T) {
 	tests := []struct {
 		name  string
 		files []string
-		want  string
+		want  []string
 	}{
-		{"root", []string{"requirements.yml", "playbooks/x/requirements.yml"}, "requirements.yml"},
-		{"any root location before the playbook's", []string{"roles/requirements.yml", "playbooks/x/requirements.yml"}, "roles/requirements.yml"},
-		{"next to the playbook", []string{"playbooks/x/requirements.yml"}, "playbooks/x/requirements.yml"},
-		{"playbook's collections directory", []string{"playbooks/x/collections/requirements.yml"}, "playbooks/x/collections/requirements.yml"},
-		{"playbook's roles directory", []string{"playbooks/x/roles/requirements.yml"}, "playbooks/x/roles/requirements.yml"},
-		{"a directory of that name is not a file", []string{"requirements.yml/keep", "playbooks/x/requirements.yml"}, "playbooks/x/requirements.yml"},
-		{"another directory's file is not the playbook's", []string{"playbooks/requirements.yml"}, ""},
+		{"all three locations", []string{"requirements.yml", "collections/requirements.yml", "roles/requirements.yml"}, []string{"roles/requirements.yml", "collections/requirements.yml", "requirements.yml"}},
+		{"both directories", []string{"collections/requirements.yml", "roles/requirements.yml"}, []string{"roles/requirements.yml", "collections/requirements.yml"}},
+		{"the other extension", []string{"requirements.yaml", "collections/requirements.yaml", "roles/requirements.yaml"}, []string{"roles/requirements.yaml", "collections/requirements.yaml", "requirements.yaml"}},
+		{"both extensions", []string{"requirements.yml", "requirements.yaml", "roles/requirements.yml", "roles/requirements.yaml"}, []string{"roles/requirements.yml", "requirements.yaml"}},
+		{"the root before the playbook's directory", []string{"roles/requirements.yml", "playbooks/x/requirements.yml"}, []string{"roles/requirements.yml"}},
+		{"next to the playbook", []string{"playbooks/x/requirements.yml", "playbooks/x/roles/requirements.yml"}, []string{"playbooks/x/roles/requirements.yml", "playbooks/x/requirements.yml"}},
+		{"a directory of that name is not a file", []string{"requirements.yml/keep", "playbooks/x/requirements.yml"}, []string{"playbooks/x/requirements.yml"}},
+		{"another directory's file is not the playbook's", []string{"playbooks/requirements.yml"}, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			stub := newGalaxyStub(t)
 			repo := t.TempDir()
 			for _, f := range tt.files {
 				writeFile(t, repo, f, "roles: []\n")
 			}
-			want := ""
-			if tt.want != "" {
-				want = filepath.Join(repo, filepath.FromSlash(tt.want))
+			in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: repo, PlaybookDir: filepath.Join(repo, "playbooks", "x")}
+			if _, _, err := InstallGalaxyRequirements(t.Context(), &recordingSink{}, in); err != nil {
+				t.Fatal(err)
 			}
-			if got := findGalaxyRequirements(repo, filepath.Join(repo, "playbooks", "x")); got != want {
-				t.Errorf("findGalaxyRequirements() = %q, want %q", got, want)
+			var want []string
+			for _, f := range tt.want {
+				path := filepath.Join(repo, filepath.FromSlash(f))
+				want = append(want,
+					"collection "+path+" "+filepath.Join(in.JobDir, "galaxy", "collections"),
+					"role "+path+" "+filepath.Join(in.JobDir, "galaxy", "roles"))
+			}
+			if got := stub.lines(t, "calls.log"); !slices.Equal(got, want) {
+				t.Errorf("ansible-galaxy installs = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// ansible-galaxy refuses a file that holds only comments. It asks for nothing, so it is passed over
+// rather than failing every job of the repository.
+func TestInstallGalaxyRequirements_SkipsAnEmptyFile(t *testing.T) {
+	for _, content := range []string{"", "# nothing yet\n", "---\n# nothing yet\n"} {
+		stub := newGalaxyStub(t)
+		repo := t.TempDir()
+		writeFile(t, repo, "requirements.yml", content)
+		sink := &recordingSink{}
+		collections, _, err := InstallGalaxyRequirements(t.Context(), sink, GalaxyInstall{JobDir: t.TempDir(), RepoDir: repo})
+		if err != nil || collections != "" || len(sink.events) != 0 || stub.lines(t, "calls.log") != nil {
+			t.Errorf("%q: collections = %q, events = %v, calls = %v, err = %v, want nothing installed", content, collections, sink.names(), stub.lines(t, "calls.log"), err)
+		}
+	}
+}
+
+// A failed install fails the job before the play: running it without its content would stop at the
+// first missing module, after earlier tasks changed hosts, or use another version of a collection.
+func TestExecute_AFailedGalaxyInstallFailsTheJob(t *testing.T) {
+	for _, tt := range []struct{ name, fail, content, want string }{
+		{"collections", "fail", "collections:\n  - name: acme.tools\n", "ansible-galaxy collection install of requirements.yml"},
+		{"roles", "fail_roles", "roles:\n  - name: acme.base\n", "ansible-galaxy role install of requirements.yml"},
+		{"roles beside collections", "fail_roles", "collections:\n  - name: acme.tools\nroles:\n  - name: acme.base\n", "ansible-galaxy role install of requirements.yml"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			stubs := newJobStubs(t)
+			writeFile(t, newGalaxyStub(t).dir, tt.fail, "")
+			run := runJob(t, nestedPlaybookJob(t, nil, map[string]string{"requirements.yml": tt.content}), Options{})
+			if run.result.Status != "failed" || !strings.Contains(run.result.ErrorMessage, tt.want) {
+				t.Errorf("result = %+v, want a failure naming %q", run.result, tt.want)
+			}
+			if ran := stubs.read(t, "cwd"); ran != "" {
+				t.Errorf("ansible-playbook ran in %q, want the job to stop before the play", ran)
 			}
 		})
 	}
@@ -200,9 +248,9 @@ func TestInstallGalaxyRequirements_RolesOnly(t *testing.T) {
 	}
 }
 
-// When the file names roles alone, a role install that fails is the failure of the whole install.
+// A role install that fails is the failure of the whole install, whatever else the file names.
 func TestInstallGalaxyRequirements_ReportsAFailedRoleInstall(t *testing.T) {
-	for _, content := range []string{"- src: geerlingguy.pip\n", "roles:\n  - name: geerlingguy.pip\n"} {
+	for _, content := range []string{"- src: geerlingguy.pip\n", "roles:\n  - name: geerlingguy.pip\n", "collections: [ansible.posix]\nroles:\n  - name: geerlingguy.pip\n"} {
 		stub := newGalaxyStub(t)
 		writeFile(t, stub.dir, "fail_roles", "")
 		repo := t.TempDir()

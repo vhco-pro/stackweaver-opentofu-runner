@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/michielvha/logger"
@@ -24,7 +25,7 @@ type GalaxyInstall struct {
 	JobDir string
 	// RepoDir is the root of the prepared playbook repository, where ansible-galaxy runs.
 	RepoDir string
-	// PlaybookDir is the directory the job's playbook is in. Its requirements file is used when
+	// PlaybookDir is the directory the job's playbook is in. Its requirements files are used when
 	// the repository root has none; empty means the root.
 	PlaybookDir string
 	// Env is extra environment for the ansible-galaxy commands, added to what
@@ -83,24 +84,47 @@ func (in GalaxyInstall) galaxyCommand(ctx context.Context, args ...string) *exec
 	return cmd
 }
 
-// findGalaxyRequirements returns the requirements file a playbook repository carries, or "" when
-// it has none. It looks where the job's cache descriptor looks (cachedesc.RequirementsFiles).
-func findGalaxyRequirements(repoDir, playbookDir string) string {
-	playbook := ""
-	if rel, err := filepath.Rel(repoDir, playbookDir); err == nil && playbookDir != "" {
-		playbook = filepath.ToSlash(filepath.Join(rel, "playbook.yml"))
-	}
-	for _, name := range cachedesc.RequirementsFiles(playbook) {
-		path := filepath.Join(repoDir, filepath.FromSlash(name))
-		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
-			return path
-		}
-	}
-	return ""
+// requirementsFile is one requirements file a job installs.
+type requirementsFile struct {
+	// name is its path in the repository, path the file itself.
+	name, path string
+	// roleList is whether it is the older bare list of roles.
+	roleList bool
+	// roles is whether it names any roles.
+	roles bool
 }
 
-// InstallGalaxyRequirements checks for requirements.yml in the playbook repository
-// and installs any Galaxy collections/roles defined there.
+// requirements returns the requirements files the job installs, in order, and what they name
+// together. It looks where the job's cache descriptor looks (cachedesc.InstalledRequirements). A file
+// that declares nothing is left out: ansible-galaxy refuses one.
+func (in GalaxyInstall) requirements() ([]requirementsFile, cachedesc.Requirements) {
+	playbook := ""
+	if rel, err := filepath.Rel(in.RepoDir, in.PlaybookDir); err == nil && in.PlaybookDir != "" {
+		playbook = filepath.ToSlash(filepath.Join(rel, "playbook.yml"))
+	}
+	path := func(name string) string { return filepath.Join(in.RepoDir, filepath.FromSlash(name)) }
+	names := cachedesc.InstalledRequirements(playbook, func(name string) bool {
+		info, err := os.Stat(path(name))
+		return err == nil && info.Mode().IsRegular()
+	})
+	var files []requirementsFile
+	var all cachedesc.Requirements
+	for _, name := range names {
+		// One that does not parse still goes to ansible-galaxy, whose error is the one to report.
+		reqs, err := readRequirements(path(name))
+		if err == nil && reqs.Empty {
+			logger.Infof("The Galaxy requirements file %s declares nothing", name)
+			continue
+		}
+		files = append(files, requirementsFile{name: name, path: path(name), roleList: reqs.RoleList, roles: len(reqs.Roles) > 0})
+		all.Collections = append(all.Collections, reqs.Collections...)
+		all.Roles = append(all.Roles, reqs.Roles...)
+	}
+	return files, all
+}
+
+// InstallGalaxyRequirements installs the collections and roles that the playbook repository's
+// requirements files name.
 //
 // Collections and roles are staged inside the per-job workspace, which is private to the job
 // and works under a read-only root filesystem. What the job's organization's verified cache holds
@@ -111,15 +135,18 @@ func findGalaxyRequirements(repoDir, playbookDir string) string {
 // It returns the staged collections and roles directories when the repository's
 // requirements installed, and empty strings otherwise: a repository without a
 // requirements file stages nothing (and that is not an error), and a failed install
-// returns the error. A non-empty collections directory is therefore how a caller knows
-// there is a staged install to put on the job's search paths.
+// returns the error, whose diagnostics are in the job output. A non-empty collections directory is
+// therefore how a caller knows there is a staged install to put on the job's search paths.
 func InstallGalaxyRequirements(ctx context.Context, sink EventSink, in GalaxyInstall) (collectionsDir, rolesDir string, err error) {
-	foundPath := findGalaxyRequirements(in.RepoDir, in.PlaybookDir)
-	if foundPath == "" {
+	files, reqs := in.requirements()
+	if len(files) == 0 {
 		return "", "", nil
 	}
-
-	logger.Infof("Found Galaxy requirements at: %s", foundPath)
+	var names []string
+	for _, f := range files {
+		names = append(names, f.name)
+	}
+	logger.Infof("Found Galaxy requirements: %s", strings.Join(names, ", "))
 
 	stageCollections := filepath.Join(in.JobDir, "galaxy", "collections")
 	stageRoles := filepath.Join(in.JobDir, "galaxy", "roles")
@@ -135,9 +162,8 @@ func InstallGalaxyRequirements(ctx context.Context, sink EventSink, in GalaxyIns
 	ctx, cancel := context.WithTimeout(ctx, galaxyInstallTimeout)
 	defer cancel()
 
-	reqs, reqsErr := readRequirements(foundPath)
 	commits := in.gitCommits(ctx, reqs)
-	seeded := in.seedFromCache(ctx, foundPath, reqs, commits, stageCollections, stageRoles)
+	seeded := in.seedFromCache(ctx, files, reqs, commits, stageCollections, stageRoles)
 	if summary := seeded.summary(); summary != "" {
 		EmitEvent(eventCtx, sink, Event{
 			Event:  "galaxy_cache_seeded",
@@ -149,54 +175,56 @@ func InstallGalaxyRequirements(ctx context.Context, sink EventSink, in GalaxyIns
 	EmitEvent(eventCtx, sink, Event{
 		Event:  "galaxy_install",
 		Task:   "Installing Galaxy Requirements",
-		Stdout: fmt.Sprintf("Installing collections/roles from %s\n", filepath.Base(foundPath)),
+		Stdout: fmt.Sprintf("Installing collections/roles from %s\n", strings.Join(names, ", ")),
 	})
 
-	requirements := foundPath
-	if seeded.rewritten != "" {
-		requirements = seeded.rewritten
+	var outputs []string
+	install := func(kind string, f requirementsFile, stage string) error {
+		requirements := f.path
+		if rewritten := seeded.rewritten[f.path]; rewritten != "" {
+			requirements = rewritten
+		}
+		output, err := in.galaxyCommand(ctx, kind, "install", "-r", requirements, "-p", stage).CombinedOutput()
+		if err != nil {
+			stop := galaxyStopReason(ctx)
+			EmitEvent(eventCtx, sink, Event{
+				Event:  "galaxy_install_failed",
+				Task:   "Galaxy Installation Failed",
+				Stderr: string(output) + stop,
+				Failed: true,
+			})
+			logger.Warnf("ansible-galaxy %s install of %s failed: %v: %s", kind, f.name, err, output)
+			if stop != "" {
+				err = errors.New(strings.TrimSuffix(stop, ".\n"))
+			}
+			return fmt.Errorf("running ansible-galaxy %s install of %s: %w", kind, f.name, err)
+		}
+		if len(output) > 0 {
+			outputs = append(outputs, string(output))
+		}
+		return nil
 	}
-	// Run ansible-galaxy collection install into the staged directory. It refuses the older format, a
-	// bare list of roles, which goes to the role install alone. It reads any mapping itself, because
-	// one may name its collections in a way reqs does not show, such as a YAML merge.
-	rolesOnly := reqsErr == nil && len(reqs.Collections) == 0 && len(reqs.Roles) > 0
-	var output []byte
-	if !reqs.RoleList {
-		output, err = in.galaxyCommand(ctx, "collection", "install", "-r", requirements, "-p", stageCollections).CombinedOutput()
-	}
-	if err != nil {
-		EmitEvent(eventCtx, sink, Event{
-			Event:  "galaxy_install_failed",
-			Task:   "Galaxy Installation Failed",
-			Stderr: string(output) + galaxyStopReason(ctx),
-			Failed: true,
-		})
-		return "", "", fmt.Errorf("running ansible-galaxy collection install: %w: %s", err, string(output))
-	}
-
-	// Also install roles if the requirements file contains roles. Beside collections a failure here is
-	// ignored: its error only decides whether the output joins the success event. For a file of roles
-	// alone it is the failure of the whole install.
-	rolesOutput, rolesErr := in.galaxyCommand(ctx, "role", "install", "-r", requirements, "-p", stageRoles).CombinedOutput()
-	if rolesOnly && rolesErr != nil {
-		EmitEvent(eventCtx, sink, Event{
-			Event:  "galaxy_install_failed",
-			Task:   "Galaxy Installation Failed",
-			Stderr: string(rolesOutput) + galaxyStopReason(ctx),
-			Failed: true,
-		})
-		return "", "", fmt.Errorf("running ansible-galaxy role install: %w: %s", rolesErr, string(rolesOutput))
-	}
-
-	resultStdout := string(output)
-	if rolesErr == nil && len(rolesOutput) > 0 {
-		resultStdout += "\n" + string(rolesOutput)
+	for _, f := range files {
+		// Every file goes to both installs. AWX installs only roles from roles/ and only collections
+		// from collections/, but a job here has always taken both kinds from either.
+		//
+		// The collection install refuses the older format, a bare list of roles. It gets any mapping,
+		// because one may name its collections in a way reqs does not show, such as a YAML merge. The
+		// role install accepts a file without roles.
+		if !f.roleList {
+			if err := install("collection", f, stageCollections); err != nil {
+				return "", "", err
+			}
+		}
+		if err := install("role", f, stageRoles); err != nil {
+			return "", "", err
+		}
 	}
 
 	EmitEvent(eventCtx, sink, Event{
 		Event:  "galaxy_install_complete",
 		Task:   "Galaxy Requirements Installed",
-		Stdout: resultStdout,
+		Stdout: strings.Join(outputs, "\n"),
 	})
 
 	if in.Cache != nil {

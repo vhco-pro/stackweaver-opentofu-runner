@@ -218,8 +218,8 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		toolEnv = append(toolEnv, "ANSIBLE_GALAXY_SERVER_LIST="+list)
 	}
 
-	// The repository's Galaxy requirements, if it has any. A failed install is reported in the job
-	// output and the play still runs.
+	// The repository's Galaxy requirements, if it has any. A failed install fails the job, as AWX's
+	// project update does: the play would run without its content, or with another version of it.
 	galaxyCache := &GalaxyCache{Reader: executor.NewCache(c, opts.CacheDir, opts.CacheRemoteExhausted)}
 	if arts.Cache != nil {
 		galaxyCache.Entries = arts.Cache.Entries
@@ -231,15 +231,14 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		Env:         slices.Concat(toolEnv, executor.GalaxyTokenEnv(arts.Mirror)),
 		Cache:       galaxyCache,
 	})
-	if galaxyErr != nil {
-		logger.Warnf("Failed to install Galaxy requirements: %v", galaxyErr)
-	}
-	// Staged means the repository has a requirements file and its install succeeded: the helper
-	// returns directories only then.
-	galaxyStaged := galaxyCollections != ""
 	if stopped() {
 		return Result{Status: "canceled"}
 	}
+	if galaxyErr != nil {
+		return failed("Failed to install the Galaxy requirements: " + galaxyErr.Error())
+	}
+	// Staged means the repository has requirements: the helper returns directories only then.
+	galaxyStaged := galaxyCollections != ""
 
 	// The inventory is written as .json so Ansible parses it as JSON and picks up host vars such as
 	// ansible_password.

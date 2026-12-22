@@ -14,7 +14,6 @@ import (
 	"io"
 	"path"
 	"regexp"
-	"slices"
 	"strings"
 
 	"github.com/hashicorp/hcl/v2/hclparse"
@@ -26,17 +25,57 @@ import (
 // LockFileName is the dependency lock file OpenTofu writes beside a configuration.
 const LockFileName = ".terraform.lock.hcl"
 
-// RequirementsFiles are the repository paths where a playbook's Galaxy requirements may be, in the
-// order a job looks: the repository root first, where AWX looks, then the playbook's own directory.
-func RequirementsFiles(playbookPath string) []string {
-	names := []string{"requirements.yml", "collections/requirements.yml", "roles/requirements.yml"}
-	out := slices.Clone(names)
+// requirementsLocations are the places Ansible requirements may be in a directory, in the order AWX
+// installs them. Each holds one file: the first of its names that exists.
+var requirementsLocations = [][]string{
+	{"roles/requirements.yml", "roles/requirements.yaml"},
+	{"collections/requirements.yml", "collections/requirements.yaml"},
+	{"requirements.yaml", "requirements.yml"},
+}
+
+// requirementsDirs are the directories whose requirements a job can install: the repository root,
+// where AWX looks, then the playbook's own directory.
+func requirementsDirs(playbookPath string) []string {
+	dirs := []string{"."}
 	if dir := path.Dir(clean(playbookPath)); dir != "." {
-		for _, n := range names {
-			out = append(out, path.Join(dir, n))
+		dirs = append(dirs, dir)
+	}
+	return dirs
+}
+
+// RequirementsFiles are the repository paths where a playbook's Galaxy requirements may be. A job
+// installs those InstalledRequirements picks.
+func RequirementsFiles(playbookPath string) []string {
+	var out []string
+	for _, dir := range requirementsDirs(playbookPath) {
+		for _, names := range requirementsLocations {
+			for _, n := range names {
+				out = append(out, path.Join(dir, n))
+			}
 		}
 	}
 	return out
+}
+
+// InstalledRequirements are the requirements files a job installs, in order, of the RequirementsFiles
+// that exist: every location of the root, or of the playbook's own directory when the root has
+// none.
+func InstalledRequirements(playbookPath string, exists func(name string) bool) []string {
+	for _, dir := range requirementsDirs(playbookPath) {
+		var out []string
+		for _, names := range requirementsLocations {
+			for _, n := range names {
+				if name := path.Join(dir, n); exists(name) {
+					out = append(out, name)
+					break
+				}
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return nil
 }
 
 // LockedProvider is one provider block of a lock file.
@@ -128,6 +167,9 @@ type Requirements struct {
 	Roles       []Requirement
 	// RoleList is whether the file is the older bare list of roles rather than a mapping.
 	RoleList bool
+	// Empty is whether the file declares nothing at all, not even an empty list; ansible-galaxy
+	// refuses such a file.
+	Empty bool
 }
 
 // ParseRequirements reads a requirements file in either form ansible-galaxy accepts: a mapping
@@ -138,7 +180,8 @@ func ParseRequirements(data []byte) (Requirements, error) {
 		return Requirements{}, fmt.Errorf("parsing the requirements: %w", err)
 	}
 	var out Requirements
-	if len(node.Content) == 0 {
+	if len(node.Content) == 0 || node.Content[0].Tag == "!!null" {
+		out.Empty = true
 		return out, nil
 	}
 	root := node.Content[0]
@@ -207,50 +250,44 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-// FindInTarGz reads the first of names (relative paths, in priority order) that a gzipped tar
-// carries, up to maxBytes; nil and no error when it carries none of them.
-func FindInTarGz(r io.Reader, names []string, maxBytes int64) ([]byte, string, error) {
-	want := map[string]int{}
-	for i, n := range names {
-		want[clean(n)] = i
+// ReadFromTarGz reads the files of names (relative paths) that a gzipped tar carries, up to maxBytes
+// each, keyed by the name as given.
+func ReadFromTarGz(r io.Reader, names []string, maxBytes int64) (map[string][]byte, error) {
+	want := map[string]string{}
+	for _, n := range names {
+		want[clean(n)] = n
 	}
 	gz, err := gzip.NewReader(r)
 	if err != nil {
-		return nil, "", fmt.Errorf("reading the archive: %w", err)
+		return nil, fmt.Errorf("reading the archive: %w", err)
 	}
 	defer func() { _ = gz.Close() }()
 	tr := tar.NewReader(gz)
-	found := map[int][]byte{}
+	found := map[string][]byte{}
 	for {
 		h, err := tr.Next()
 		if errors.Is(err, io.EOF) {
-			break
+			return found, nil
 		}
 		if err != nil {
-			return nil, "", fmt.Errorf("reading the archive: %w", err)
+			return nil, fmt.Errorf("reading the archive: %w", err)
 		}
 		if h.Typeflag != tar.TypeReg {
 			continue
 		}
-		i, ok := want[clean(h.Name)]
+		name, ok := want[clean(h.Name)]
 		if !ok {
 			continue
 		}
 		if h.Size > maxBytes {
-			return nil, "", fmt.Errorf("%s is larger than %d bytes", h.Name, maxBytes)
+			return nil, fmt.Errorf("%s is larger than %d bytes", h.Name, maxBytes)
 		}
 		b, err := io.ReadAll(io.LimitReader(tr, maxBytes))
 		if err != nil {
-			return nil, "", fmt.Errorf("reading %s: %w", h.Name, err)
+			return nil, fmt.Errorf("reading %s: %w", h.Name, err)
 		}
-		found[i] = b
+		found[name] = b
 	}
-	for i, n := range names {
-		if b, ok := found[i]; ok {
-			return b, clean(n), nil
-		}
-	}
-	return nil, "", nil
 }
 
 func clean(p string) string { return strings.TrimPrefix(path.Clean("/"+p), "/") }
