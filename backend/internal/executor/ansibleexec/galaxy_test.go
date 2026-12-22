@@ -158,45 +158,6 @@ func writeRequirements(t *testing.T, playbookDir string, rel ...string) {
 	}
 }
 
-func TestInstallGalaxyRequirements_SearchOrder(t *testing.T) {
-	tests := []struct {
-		name    string
-		present []string
-		want    string
-	}{
-		{"root wins over collections and roles", []string{"requirements.yml", "collections/requirements.yml", "roles/requirements.yml"}, "requirements.yml"},
-		{"collections wins over roles", []string{"collections/requirements.yml", "roles/requirements.yml"}, "collections/requirements.yml"},
-		{"roles alone", []string{"roles/requirements.yml"}, "roles/requirements.yml"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			stub := newGalaxyStub(t)
-			playbookDir := t.TempDir()
-			writeRequirements(t, playbookDir, tt.present...)
-			in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: playbookDir}
-
-			if _, _, err := InstallGalaxyRequirements(t.Context(), &recordingSink{}, in); err != nil {
-				t.Fatalf("InstallGalaxyRequirements() error = %v", err)
-			}
-
-			calls := stub.lines(t, "calls.log")
-			if len(calls) != 2 {
-				t.Fatalf("ansible-galaxy invocations = %v, want one collection and one role install", calls)
-			}
-			wantReq := filepath.Join(playbookDir, tt.want)
-			wantCalls := []string{
-				"collection " + wantReq + " " + filepath.Join(in.JobDir, "galaxy", "collections"),
-				"role " + wantReq + " " + filepath.Join(in.JobDir, "galaxy", "roles"),
-			}
-			for i, want := range wantCalls {
-				if calls[i] != want {
-					t.Errorf("invocation %d = %q, want %q", i, calls[i], want)
-				}
-			}
-		})
-	}
-}
-
 // A repository without a requirements file stages nothing, and the helper says so with
 // empty directories. This test asserted the project's warm cache paths before: with one
 // search path rule for both runners, nothing reads the warm cache for a job that declared
@@ -508,7 +469,7 @@ func shortGalaxyDeadline(t *testing.T, d time.Duration) {
 }
 
 // A requirement that never finishes must not hold a runner slot for ever: the install
-// is stopped at its deadline, reported as failed with the reason, and the job goes on.
+// is stopped at its deadline and reported as failed with the reason.
 func TestInstallGalaxyRequirements_HungInstallIsStoppedAtTheDeadline(t *testing.T) {
 	stub := newGalaxyStub(t)
 	stub.hang(t)
@@ -520,8 +481,8 @@ func TestInstallGalaxyRequirements_HungInstallIsStoppedAtTheDeadline(t *testing.
 
 	start := time.Now()
 	_, _, err := InstallGalaxyRequirements(t.Context(), sink, in)
-	if err == nil {
-		t.Fatal("InstallGalaxyRequirements() error = nil, want the deadline failure")
+	if err == nil || !strings.Contains(err.Error(), "did not finish within") {
+		t.Fatalf("InstallGalaxyRequirements() error = %v, want one naming the deadline", err)
 	}
 	if elapsed := time.Since(start); elapsed > 10*time.Second {
 		t.Errorf("the hung install held on for %s, want it stopped at the 300ms deadline", elapsed)
@@ -546,8 +507,8 @@ func TestInstallGalaxyRequirements_CancellationStopsTheInstall(t *testing.T) {
 	time.AfterFunc(200*time.Millisecond, cancel)
 	start := time.Now()
 	_, _, err := InstallGalaxyRequirements(ctx, sink, in)
-	if err == nil {
-		t.Fatal("InstallGalaxyRequirements() error = nil, want the cancellation")
+	if err == nil || !strings.Contains(err.Error(), "cancelled") {
+		t.Fatalf("InstallGalaxyRequirements() error = %v, want the cancellation", err)
 	}
 	if elapsed := time.Since(start); elapsed > 10*time.Second {
 		t.Errorf("the cancelled install held on for %s", elapsed)
@@ -827,5 +788,102 @@ func TestInstallGalaxyRequirements_ACollectionFromAGitSourceIsNotReportedAsAGala
 	}
 	if !manifestIs(in.Cache.Manifest, want) {
 		t.Errorf("manifest = %+v, want %+v", in.Cache.Manifest, want)
+	}
+}
+
+// Which version runs may not depend on what the cache holds. ansible-galaxy keeps the first file's
+// role and the last file's collection, so content the files name at different versions is left to its
+// source, and so are the roles when several files name some. Other collections still come from the cache.
+func TestInstallGalaxyRequirements_VersionsTheFilesDisagreeOnAreNotSeeded(t *testing.T) {
+	stub := newGalaxyStub(t)
+	repo := t.TempDir()
+	writeFile(t, repo, "roles/requirements.yml", "- name: acme.base\n  version: 1.0.0\n- name: acme.same\n  version: 1.0.0\n")
+	writeFile(t, repo, "collections/requirements.yml", "collections:\n  - name: acme.tools\n    version: 1.0.0\n  - name: acme.other\n    version: 1.0.0\n")
+	writeFile(t, repo, "requirements.yml", "collections:\n  - name: acme.tools\n    version: 2.0.0\nroles:\n  - acme.base\n  - name: acme.same\n    version: 1.0.0\n")
+	const commit = "@0123456789abcdef0123456789abcdef01234567"
+	blobs := map[string][]byte{}
+	var entries []runnercontract.CacheEntryRef
+	for _, e := range []struct {
+		kind          runnercontract.CacheKind
+		name, version string
+	}{
+		{runnercontract.CacheKindRole, "acme.base", "1.0.0" + commit},
+		{runnercontract.CacheKindRole, "acme.base", "2.0.0" + commit},
+		{runnercontract.CacheKindRole, "acme.same", "1.0.0" + commit},
+		{runnercontract.CacheKindCollection, "acme.tools", "1.0.0"},
+		{runnercontract.CacheKindCollection, "acme.tools", "2.0.0"},
+		{runnercontract.CacheKindCollection, "acme.other", "1.0.0"},
+	} {
+		body := []byte(e.name + e.version)
+		entry := cachedEntry(e.kind, e.name, e.version, body)
+		entries, blobs[entry.Path] = append(entries, entry), body
+	}
+	reader, served := cacheReader(t, blobs)
+	in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: repo, Cache: &GalaxyCache{Reader: reader, Entries: entries}}
+	if _, _, err := InstallGalaxyRequirements(t.Context(), &recordingSink{}, in); err != nil {
+		t.Fatal(err)
+	}
+	cached := strings.Join(stub.lines(t, "cached.log"), "\n")
+	if *served != 1 || !strings.Contains(cached, "acme-other-1.0.0") || strings.Contains(cached, "acme-tools") {
+		t.Errorf("seeded %d entries, collections %q; want acme.other alone", *served, cached)
+	}
+}
+
+// A git source installs from the cache whichever of the requirements files names it.
+func TestInstallGalaxyRequirements_CachedGitSourcesOfEveryFile(t *testing.T) {
+	stub := newGalaxyStub(t)
+	repo := t.TempDir()
+	archive := gitSourceArchive(t, map[string]string{"source/galaxy.yml": "name: c\n"})
+	const commit = "0123456789abcdef0123456789abcdef01234567"
+	blobs := map[string][]byte{}
+	var entries []runnercontract.CacheEntryRef
+	for file, url := range map[string]string{"collections/requirements.yml": "https://github.com/example/a.git", "requirements.yml": "https://github.com/example/b.git"} {
+		writeFile(t, repo, file, "collections:\n  - name: "+url+"\n    type: git\n    version: "+commit+"\n")
+		entry := cachedEntry(runnercontract.CacheKindGit, url, commit, archive)
+		entries, blobs[entry.Path] = append(entries, entry), archive
+	}
+	reader, _ := cacheReader(t, blobs)
+	in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: repo, Cache: &GalaxyCache{Reader: reader, Entries: entries}}
+	if _, _, err := InstallGalaxyRequirements(t.Context(), &recordingSink{}, in); err != nil {
+		t.Fatal(err)
+	}
+	for _, call := range stub.lines(t, "calls.log") {
+		if strings.HasPrefix(call, "collection ") && !strings.Contains(call, ".stackweaver-requirements.yml") {
+			t.Errorf("%q installs from the source, want the cached archive", call)
+		}
+	}
+	if len(in.Cache.Manifest) != 0 {
+		t.Errorf("sources from the cache were reported: %+v", in.Cache.Manifest)
+	}
+}
+
+// A role from one file can be another file's role under the same name: a fork, the name,version form,
+// or a dependency of a cached role. Roles that more than one file names all come from their sources.
+func TestInstallGalaxyRequirements_RolesOfSeveralFilesAreNotSeeded(t *testing.T) {
+	const upstream = "roles:\n  - name: acme.base\n    version: 1.0.0\n"
+	for _, tt := range []struct {
+		name, first string
+		wantServed  int
+	}{
+		{"a fork under the same name", "- src: https://github.com/example/fork.git\n  scm: git\n  name: acme.base\n  version: 1.0.0\n", 0},
+		{"the name and version in one string", "- acme.base,0.9.0\n", 0},
+		{"a role that may be a dependency", "- acme.other\n", 0},
+		{"a file without roles", "collections: []\n", 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			newGalaxyStub(t)
+			repo := t.TempDir()
+			writeFile(t, repo, "roles/requirements.yml", tt.first)
+			writeFile(t, repo, "requirements.yml", upstream)
+			role := cachedEntry(runnercontract.CacheKindRole, "acme.base", "1.0.0@0123456789abcdef0123456789abcdef01234567", []byte("role"))
+			reader, served := cacheReader(t, map[string][]byte{role.Path: []byte("role")})
+			in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: repo, Cache: &GalaxyCache{Reader: reader, Entries: []runnercontract.CacheEntryRef{role}}}
+			if _, _, err := InstallGalaxyRequirements(t.Context(), &recordingSink{}, in); err != nil {
+				t.Fatal(err)
+			}
+			if *served != tt.wantServed {
+				t.Errorf("seeded %d roles from the cache, want %d", *served, tt.wantServed)
+			}
+		})
 	}
 }

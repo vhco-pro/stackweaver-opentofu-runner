@@ -115,8 +115,9 @@ func TestBuildPlaybookSnapshot_RoundTrip(t *testing.T) {
 	}
 }
 
-// Galaxy requirements are looked up in three places (findGalaxyRequirements). A lean snapshot
-// must carry all three, or a cached run skips an install a fresh run performs.
+// Galaxy requirements are looked up in three places, under either extension
+// (cachedesc.RequirementsFiles). A lean snapshot must carry them all, or a cached run skips an
+// install a fresh run performs.
 func TestResolveSnapshotPaths_CarriesEveryGalaxyRequirementsLocation(t *testing.T) {
 	repo := t.TempDir()
 	writeFile(t, repo, "site.yml", "- hosts: all\n  roles:\n    - web\n")
@@ -125,6 +126,8 @@ func TestResolveSnapshotPaths_CarriesEveryGalaxyRequirementsLocation(t *testing.
 	writeFile(t, repo, "requirements.yml", "collections: []\n")
 	writeFile(t, repo, "collections/requirements.yml", "collections: []\n")
 	writeFile(t, repo, "roles/requirements.yml", "roles: []\n")
+	writeFile(t, repo, "requirements.yaml", "collections: []\n")
+	writeFile(t, repo, "roles/requirements.yaml", "roles: []\n")
 	writeFile(t, repo, "playbooks/deploy.yml", "- hosts: all\n  roles:\n    - web\n")
 	writeFile(t, repo, "playbooks/roles/requirements.yml", "roles: []\n")
 
@@ -136,7 +139,7 @@ func TestResolveSnapshotPaths_CarriesEveryGalaxyRequirementsLocation(t *testing.
 	for _, p := range paths {
 		got[p] = true
 	}
-	for _, want := range []string{"requirements.yml", "collections", "roles/requirements.yml"} {
+	for _, want := range []string{"requirements.yml", "requirements.yaml", "collections", "roles/requirements.yml", "roles/requirements.yaml"} {
 		if !got[want] {
 			t.Errorf("expected %q in snapshot paths, got %v", want, paths)
 		}

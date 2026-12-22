@@ -34,9 +34,9 @@ type seeded struct {
 	collections map[string]bool // "ns.name version"
 	roles       map[string]bool // "ns.name"
 	git         map[string]bool // "url commit"
-	// rewritten is a copy of the requirements that installs cached git sources from their
-	// verified archives; empty when there are none.
-	rewritten string
+	// rewritten are the copies of requirements files that install cached git sources from their
+	// verified archives, keyed by the file each replaces.
+	rewritten map[string]string
 }
 
 func (s seeded) summary() string {
@@ -69,11 +69,15 @@ func readRequirements(path string) (cachedesc.Requirements, error) {
 
 // seedFromCache installs what the descriptor names from the verified cache into the staging
 // directories before the requirements run: collections from their tarballs, roles from their
-// archives, and git sources through a rewritten copy of the requirements that points each source
-// whose commit the cache holds at its verified archive. An entry that cannot be read or installed
-// is simply left to its source.
-func (in GalaxyInstall) seedFromCache(ctx context.Context, requirementsPath string, reqs cachedesc.Requirements, commits map[string]string, stageCollections, stageRoles string) seeded {
-	out := seeded{collections: map[string]bool{}, roles: map[string]bool{}, git: map[string]bool{}}
+// archives, and git sources through a rewritten copy of each requirements file that points a source
+// whose commit the cache holds at its verified archive. reqs is what files name together. An entry
+// that cannot be read or installed is simply left to its source, and so is content that the files
+// name at more than one version: which of them the job ends up with is ansible-galaxy's to decide,
+// and may not depend on what the cache holds. Roles are left to their sources altogether when several
+// files name some: ansible-galaxy keeps the first role installed under a name, which can also be a
+// fork or another role's dependency.
+func (in GalaxyInstall) seedFromCache(ctx context.Context, files []requirementsFile, reqs cachedesc.Requirements, commits map[string]string, stageCollections, stageRoles string) seeded {
+	out := seeded{collections: map[string]bool{}, roles: map[string]bool{}, git: map[string]bool{}, rewritten: map[string]string{}}
 	if in.Cache == nil || in.Cache.Reader == nil || len(in.Cache.Entries) == 0 {
 		return out
 	}
@@ -106,10 +110,17 @@ func (in GalaxyInstall) seedFromCache(ctx context.Context, requirementsPath stri
 		}
 	}
 	archives := map[string]string{}
+	collections, roles := severalVersions(reqs.Collections), severalVersions(reqs.Roles)
+	withRoles := 0
+	for _, f := range files {
+		if f.roles {
+			withRoles++
+		}
+	}
 	for _, e := range in.Cache.Entries {
 		switch e.Kind {
 		case runnercontract.CacheKindCollection:
-			if !galaxyFQCN.MatchString(e.Name) || !validSegment(e.Version) {
+			if !galaxyFQCN.MatchString(e.Name) || !validSegment(e.Version) || collections[e.Name] {
 				continue
 			}
 			if p := fetch(e, strings.ReplaceAll(e.Name, ".", "-")+"-"+e.Version+".tar.gz"); p != "" {
@@ -117,7 +128,7 @@ func (in GalaxyInstall) seedFromCache(ctx context.Context, requirementsPath stri
 				tarballFor[p] = e.Name + " " + e.Version
 			}
 		case runnercontract.CacheKindRole:
-			if !galaxyFQCN.MatchString(e.Name) {
+			if !galaxyFQCN.MatchString(e.Name) || roles[e.Name] || withRoles > 1 {
 				continue
 			}
 			if p := fetch(e, "role-"+e.Name+".tar.gz"); p != "" {
@@ -153,9 +164,9 @@ func (in GalaxyInstall) seedFromCache(ctx context.Context, requirementsPath stri
 		}
 	}
 	if len(roleLines) > 0 {
-		roles := filepath.Join(dir, "cached-roles.yml")
-		if err := os.WriteFile(roles, []byte(strings.Join(roleLines, "")), 0o600); err == nil {
-			if output, err := in.galaxyCommand(ctx, "role", "install", "-r", roles, "-p", stageRoles).CombinedOutput(); err != nil {
+		list := filepath.Join(dir, "cached-roles.yml")
+		if err := os.WriteFile(list, []byte(strings.Join(roleLines, "")), 0o600); err == nil {
+			if output, err := in.galaxyCommand(ctx, "role", "install", "-r", list, "-p", stageRoles).CombinedOutput(); err != nil {
 				logger.Warnf("Installing the cached roles failed, installing from the sources: %v: %s", err, output)
 				out.roles = map[string]bool{}
 			}
@@ -177,14 +188,31 @@ func (in GalaxyInstall) seedFromCache(ctx context.Context, requirementsPath stri
 		gitDirs[key] = dir
 	}
 	if len(gitDirs) > 0 {
-		if path, used := rewriteGitRequirements(requirementsPath, gitDirs); path != "" {
-			out.rewritten = path
+		for _, file := range files {
+			path, used := rewriteGitRequirements(file.path, gitDirs)
+			if path == "" {
+				continue
+			}
+			out.rewritten[file.path] = path
 			for k := range used {
 				out.git[k] = true
 			}
 		}
 	}
 	return out
+}
+
+// severalVersions are the names that reqs asks for at more than one version.
+func severalVersions(reqs []cachedesc.Requirement) map[string]bool {
+	versions := map[string]string{}
+	several := map[string]bool{}
+	for _, r := range reqs {
+		if v, seen := versions[r.Name]; seen && v != r.Version {
+			several[r.Name] = true
+		}
+		versions[r.Name] = r.Version
+	}
+	return several
 }
 
 // rewriteGitRequirements writes a copy of the requirements beside them in which every git source

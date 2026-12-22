@@ -133,24 +133,17 @@ func tarGz(t *testing.T, files map[string]string) []byte {
 	return buf.Bytes()
 }
 
-func TestFindInTarGz(t *testing.T) {
+func TestReadFromTarGz(t *testing.T) {
 	archive := tarGz(t, map[string]string{
 		"./main.tf":                       "resource {}",
 		"./envs/prod/.terraform.lock.hcl": "lock",
 		"roles/requirements.yml":          "roles: []",
 	})
-	got, name, err := FindInTarGz(bytes.NewReader(archive), []string{"envs/prod/.terraform.lock.hcl"}, 1<<20)
-	if err != nil || string(got) != "lock" || name != "envs/prod/.terraform.lock.hcl" {
-		t.Errorf("FindInTarGz() = %q %q %v", got, name, err)
+	got, err := ReadFromTarGz(bytes.NewReader(archive), []string{"envs/prod/.terraform.lock.hcl", "./main.tf", "absent"}, 1<<20)
+	if err != nil || len(got) != 2 || string(got["envs/prod/.terraform.lock.hcl"]) != "lock" || string(got["./main.tf"]) != "resource {}" {
+		t.Errorf("ReadFromTarGz() = %q %v, want the two files it carries", got, err)
 	}
-	got, name, err = FindInTarGz(bytes.NewReader(archive), []string{"requirements.yml", "collections/requirements.yml", "roles/requirements.yml"}, 1<<20)
-	if err != nil || string(got) != "roles: []" || name != "roles/requirements.yml" {
-		t.Errorf("FindInTarGz() = %q %q %v", got, name, err)
-	}
-	if got, _, err := FindInTarGz(bytes.NewReader(archive), []string{"absent"}, 1<<20); err != nil || got != nil {
-		t.Errorf("an absent file: %q %v", got, err)
-	}
-	if _, _, err := FindInTarGz(bytes.NewReader(archive), []string{"./main.tf"}, 3); err == nil {
+	if _, err := ReadFromTarGz(bytes.NewReader(archive), []string{"./main.tf"}, 3); err == nil {
 		t.Error("a file over the cap was read")
 	}
 }
