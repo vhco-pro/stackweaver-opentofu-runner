@@ -56,6 +56,7 @@ init)
   [ -f .terraform.lock.hcl ] && cp .terraform.lock.hcl "$rec/init_lock"
   echo "OpenTofu has been successfully initialized!" ;;
 plan)
+  [ -f "$rec/leave" ] && sleep "$(cat "$rec/leave")" >/dev/null 2>&1 &
   for a in "$@"; do case "$a" in -out=*) out="${a#-out=}" ;; -var-file=*) cp "${a#-var-file=}" "$rec/varfile" ;; esac; done
   echo "saved-plan-for-$STUB_RUN" > "$out"
   echo "  # null_resource.a will be created"

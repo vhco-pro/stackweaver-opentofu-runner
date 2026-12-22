@@ -499,6 +499,13 @@ func (l *Launcher) running() int {
 	return len(known)
 }
 
+// driverAccepting reports whether the driver takes new jobs now; a driver that never holds jobs
+// back does not implement driver.AcceptGate.
+func (l *Launcher) driverAccepting() bool {
+	g, ok := l.driver.(driver.AcceptGate)
+	return !ok || g.Accepting()
+}
+
 // loop heartbeats and claims until ctx ends.
 func (l *Launcher) loop(ctx context.Context) {
 	for ctx.Err() == nil {
@@ -513,7 +520,7 @@ func (l *Launcher) loop(ctx context.Context) {
 				free = 0
 			}
 		}
-		if !l.apiReady.Load() || !l.startupReady.Load() {
+		if !l.apiReady.Load() || !l.startupReady.Load() || !l.driverAccepting() {
 			free = 0
 		}
 		state := runnercontract.HeartbeatRequest{Status: "online", CurrentJobs: current, AvailableCapacity: free}
@@ -554,7 +561,7 @@ func (l *Launcher) loop(ctx context.Context) {
 			l.ensureObjects(ctx, resp.Ensure)
 			l.queuePromotions(resp.CachePromotions, resp.Mirror)
 			for _, offer := range resp.PendingJobs {
-				if free <= 0 || ctx.Err() != nil || !l.apiReady.Load() || !l.startupReady.Load() {
+				if free <= 0 || ctx.Err() != nil || !l.apiReady.Load() || !l.startupReady.Load() || !l.driverAccepting() {
 					break
 				}
 				if l.claim(ctx, offer) {

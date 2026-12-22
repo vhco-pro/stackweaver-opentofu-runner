@@ -290,7 +290,7 @@ func DriverFromEnv(ctx context.Context, b Binary, cfg Config, getenv func(string
 		for _, e := range cfg.Engines {
 			executors[e] = b.Executors[e]
 		}
-		return &driver.InProcess{JobImages: cfg.JobImages, Executors: executors}, nil
+		return &driver.InProcess{JobImages: cfg.JobImages, Executors: executors, ReapLeftovers: true, Logf: logger.Warnf}, nil
 	case driver.NameContainer:
 		if cfg.Strict && truthy(getenv(EnvAllowRoot)) {
 			return nil, errors.New(EnvAllowRoot + " is refused under strict hosted isolation (STACKWEAVER_HOSTED_STRICT): a hosted job never runs as root")

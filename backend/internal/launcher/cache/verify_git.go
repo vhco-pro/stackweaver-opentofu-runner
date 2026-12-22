@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/michielvha/stackweaver/backend/internal/launcher/jobproc"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 	"github.com/michielvha/stackweaver/core/security/gitargs"
 )
@@ -59,7 +60,7 @@ func (g execGit) run(ctx context.Context, dir string, args ...string) (string, e
 	cmd.Env = gitEnv()
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
-	if err := cmd.Run(); err != nil {
+	if err := jobproc.RunHelper(cmd); err != nil {
 		return "", fmt.Errorf("git %s: %w: %s", args[0], err, strings.TrimSpace(errb.String()))
 	}
 	return out.String(), nil

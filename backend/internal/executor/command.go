@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"sync"
 	"time"
+
+	"github.com/michielvha/stackweaver/backend/internal/launcher/jobproc"
 )
 
 // orphanPipeWait is how long a stopped command waits for its output pipes to close.
@@ -22,7 +24,11 @@ var orphanPipeWait = 10 * time.Second
 // returns keeps its launcher from deregistering. A command that exits on its own is never cut
 // short: its output is delivered whole however long its writers take, so a slow log stream cannot
 // turn a successful job into a failed one. cmd must have been made with exec.CommandContext(ctx).
+//
+// cmd runs in a process group of its own unless the caller set its process attributes, and what is
+// left in that group when the command exits is killed (#1426).
 func Run(ctx context.Context, cmd *exec.Cmd) error {
+	jobproc.Isolate(cmd)
 	var pipes outputPipes
 	if err := pipes.attach(cmd); err != nil {
 		return err
@@ -32,6 +38,7 @@ func Run(ctx context.Context, cmd *exec.Cmd) error {
 		return err
 	}
 	pipes.start()
+	jobproc.Settle(cmd)
 	err := cmd.Wait()
 	if copyErr := pipes.wait(ctx); err == nil {
 		err = copyErr

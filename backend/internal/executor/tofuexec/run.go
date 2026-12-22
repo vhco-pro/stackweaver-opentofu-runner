@@ -322,7 +322,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		_, _ = cmd.Stdout.Write([]byte(line))
 	}
 
-	runErr := cmd.Run()
+	runErr := executor.Run(runCtx, cmd)
 	streamer.final = true
 	streamer.flush() //nolint:contextcheck // the writer carries the run's context
 

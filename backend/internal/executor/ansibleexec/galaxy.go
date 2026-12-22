@@ -184,7 +184,7 @@ func InstallGalaxyRequirements(ctx context.Context, sink EventSink, in GalaxyIns
 		if rewritten := seeded.rewritten[f.path]; rewritten != "" {
 			requirements = rewritten
 		}
-		output, err := in.galaxyCommand(ctx, kind, "install", "-r", requirements, "-p", stage).CombinedOutput()
+		output, err := executor.CombinedOutput(ctx, in.galaxyCommand(ctx, kind, "install", "-r", requirements, "-p", stage))
 		if err != nil {
 			stop := galaxyStopReason(ctx)
 			EmitEvent(eventCtx, sink, Event{
