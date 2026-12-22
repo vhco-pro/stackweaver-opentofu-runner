@@ -14,6 +14,7 @@ import (
 	"io"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/hashicorp/hcl/v2/hclparse"
@@ -25,9 +26,18 @@ import (
 // LockFileName is the dependency lock file OpenTofu writes beside a configuration.
 const LockFileName = ".terraform.lock.hcl"
 
-// RequirementsFiles are where a playbook repository carries its Galaxy requirements, in the order
-// ansible-galaxy's callers look.
-var RequirementsFiles = []string{"requirements.yml", "collections/requirements.yml", "roles/requirements.yml"}
+// RequirementsFiles are the repository paths where a playbook's Galaxy requirements may be, in the
+// order a job looks: the repository root first, where AWX looks, then the playbook's own directory.
+func RequirementsFiles(playbookPath string) []string {
+	names := []string{"requirements.yml", "collections/requirements.yml", "roles/requirements.yml"}
+	out := slices.Clone(names)
+	if dir := path.Dir(clean(playbookPath)); dir != "." {
+		for _, n := range names {
+			out = append(out, path.Join(dir, n))
+		}
+	}
+	return out
+}
 
 // LockedProvider is one provider block of a lock file.
 type LockedProvider struct {
@@ -116,6 +126,8 @@ func GitSource(name string) (repo, subdir string) {
 type Requirements struct {
 	Collections []Requirement
 	Roles       []Requirement
+	// RoleList is whether the file is the older bare list of roles rather than a mapping.
+	RoleList bool
 }
 
 // ParseRequirements reads a requirements file in either form ansible-galaxy accepts: a mapping
@@ -132,7 +144,7 @@ func ParseRequirements(data []byte) (Requirements, error) {
 	root := node.Content[0]
 	switch root.Kind {
 	case yaml.SequenceNode:
-		out.Roles = requirementList(root)
+		out.Roles, out.RoleList = requirementList(root), true
 	case yaml.MappingNode:
 		for i := 0; i+1 < len(root.Content); i += 2 {
 			switch root.Content[i].Value {

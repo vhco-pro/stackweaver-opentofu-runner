@@ -47,8 +47,14 @@ func TestMirrorEnv(t *testing.T) {
 			t.Errorf("MirrorEnv carries the Galaxy token %s", name)
 		}
 	}
-	if got := GalaxyTokenEnv(m); !slices.Equal(got, []string{"ANSIBLE_GALAXY_SERVER_HUB_TOKEN=tok"}) {
-		t.Errorf("GalaxyTokenEnv = %v, want only the hub token", got)
+	// The token goes with the settings that decide where and how it is sent, so an ansible.cfg that
+	// has a section for the same server cannot change them.
+	if got, want := GalaxyTokenEnv(m), []string{
+		"ANSIBLE_GALAXY_SERVER_HUB_TOKEN=tok",
+		"ANSIBLE_GALAXY_SERVER_HUB_AUTH_URL=",
+		"ANSIBLE_GALAXY_SERVER_HUB_VALIDATE_CERTS=true",
+	}; !slices.Equal(got, want) {
+		t.Errorf("GalaxyTokenEnv = %v, want %v", got, want)
 	}
 	if got := GalaxyTokenEnv(nil); len(got) != 0 {
 		t.Errorf("GalaxyTokenEnv(nil) = %v, want nothing", got)

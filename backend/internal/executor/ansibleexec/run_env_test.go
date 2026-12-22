@@ -60,8 +60,8 @@ func assertNoRunnerSecrets(t *testing.T, site string, env []string) {
 func TestGalaxyCommand_LeavesRunnerSecretsBehind(t *testing.T) {
 	setRunnerSecrets(t)
 	for _, in := range []GalaxyInstall{
-		{PlaybookDir: t.TempDir()},
-		{PlaybookDir: t.TempDir(), Env: []string{"ANSIBLE_CONFIG=/job/ansible.cfg"}}, // pointed at the job's ansible.cfg
+		{RepoDir: t.TempDir()},
+		{RepoDir: t.TempDir(), Env: []string{"ANSIBLE_CONFIG=/job/ansible.cfg"}}, // pointed at the job's ansible.cfg
 	} {
 		cmd := in.galaxyCommand(t.Context(), "collection", "install", "-r", "requirements.yml")
 		assertNoRunnerSecrets(t, "ansible-galaxy", cmd.Env)

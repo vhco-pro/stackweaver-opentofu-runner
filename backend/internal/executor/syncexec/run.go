@@ -171,16 +171,20 @@ func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runner
 		} else {
 			result.CommitSubject, result.CommitAuthor = subject, author
 		}
-		playbook, err := within(repo, strings.TrimPrefix(arts.PlaybookPath, "/"))
+		playbook, err := executor.RepositoryPath(arts.PlaybookPath)
 		if err != nil {
 			return err
 		}
-		if _, err := os.Stat(playbook); err != nil {
-			return fmt.Errorf("playbook file not found at path: %s", arts.PlaybookPath)
+		linkedDir, err := checkPlaybookFile(repo, playbook)
+		if err != nil {
+			return err
 		}
-		data, whole, err := BuildPlaybookSnapshot(repo, arts.PlaybookPath)
+		data, whole, err := BuildPlaybookSnapshot(repo, playbook)
 		if err != nil {
 			return fmt.Errorf("building the playbook snapshot: %w", err)
+		}
+		if whole && linkedDir {
+			return fmt.Errorf("the playbook path goes through a symbolic link, which a snapshot of the whole repository leaves out: %s", playbook)
 		}
 		if whole {
 			_, _ = fmt.Fprintln(out, "The playbook's dependencies could not be scoped statically: the snapshot holds the whole repository.")

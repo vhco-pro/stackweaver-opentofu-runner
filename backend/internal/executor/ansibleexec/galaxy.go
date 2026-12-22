@@ -13,6 +13,7 @@ import (
 
 	"github.com/michielvha/logger"
 	"github.com/michielvha/stackweaver/backend/internal/executor"
+	"github.com/michielvha/stackweaver/backend/internal/executor/cachedesc"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 	"github.com/michielvha/stackweaver/core/services/ansible"
 )
@@ -21,7 +22,10 @@ import (
 type GalaxyInstall struct {
 	// JobDir is the job's private workspace; the install is staged under it.
 	JobDir string
-	// PlaybookDir is the root of the prepared playbook repository.
+	// RepoDir is the root of the prepared playbook repository, where ansible-galaxy runs.
+	RepoDir string
+	// PlaybookDir is the directory the job's playbook is in. Its requirements file is used when
+	// the repository root has none; empty means the root.
 	PlaybookDir string
 	// Env is extra environment for the ansible-galaxy commands, added to what
 	// ansible.InheritedEnv admits of the runner's environment. The executor uses it to point
@@ -71,7 +75,7 @@ func galaxyStopReason(ctx context.Context) string {
 // galaxyCommand builds one ansible-galaxy invocation for the install.
 func (in GalaxyInstall) galaxyCommand(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := executor.AuxiliaryCommand(ctx, "ansible-galaxy", args...)
-	cmd.Dir = in.PlaybookDir
+	cmd.Dir = in.RepoDir
 	cmd.WaitDelay = galaxyKillGrace
 	// Always set: a nil Env would hand ansible-galaxy, and the requirements it resolves, the
 	// runner's whole environment.
@@ -79,22 +83,23 @@ func (in GalaxyInstall) galaxyCommand(ctx context.Context, args ...string) *exec
 	return cmd
 }
 
-// findGalaxyRequirements returns the requirements file a playbook repository carries,
-// looking in the common locations in order, or "" when it has none.
-func findGalaxyRequirements(playbookDir string) string {
-	for _, path := range []string{
-		filepath.Join(playbookDir, "requirements.yml"),
-		filepath.Join(playbookDir, "collections", "requirements.yml"),
-		filepath.Join(playbookDir, "roles", "requirements.yml"),
-	} {
-		if _, err := os.Stat(path); err == nil {
+// findGalaxyRequirements returns the requirements file a playbook repository carries, or "" when
+// it has none. It looks where the job's cache descriptor looks (cachedesc.RequirementsFiles).
+func findGalaxyRequirements(repoDir, playbookDir string) string {
+	playbook := ""
+	if rel, err := filepath.Rel(repoDir, playbookDir); err == nil && playbookDir != "" {
+		playbook = filepath.ToSlash(filepath.Join(rel, "playbook.yml"))
+	}
+	for _, name := range cachedesc.RequirementsFiles(playbook) {
+		path := filepath.Join(repoDir, filepath.FromSlash(name))
+		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
 			return path
 		}
 	}
 	return ""
 }
 
-// InstallGalaxyRequirements checks for requirements.yml in the playbook directory
+// InstallGalaxyRequirements checks for requirements.yml in the playbook repository
 // and installs any Galaxy collections/roles defined there.
 //
 // Collections and roles are staged inside the per-job workspace, which is private to the job
@@ -109,7 +114,7 @@ func findGalaxyRequirements(playbookDir string) string {
 // returns the error. A non-empty collections directory is therefore how a caller knows
 // there is a staged install to put on the job's search paths.
 func InstallGalaxyRequirements(ctx context.Context, sink EventSink, in GalaxyInstall) (collectionsDir, rolesDir string, err error) {
-	foundPath := findGalaxyRequirements(in.PlaybookDir)
+	foundPath := findGalaxyRequirements(in.RepoDir, in.PlaybookDir)
 	if foundPath == "" {
 		return "", "", nil
 	}
@@ -130,7 +135,7 @@ func InstallGalaxyRequirements(ctx context.Context, sink EventSink, in GalaxyIns
 	ctx, cancel := context.WithTimeout(ctx, galaxyInstallTimeout)
 	defer cancel()
 
-	reqs, _ := readRequirements(foundPath)
+	reqs, reqsErr := readRequirements(foundPath)
 	commits := in.gitCommits(ctx, reqs)
 	seeded := in.seedFromCache(ctx, foundPath, reqs, commits, stageCollections, stageRoles)
 	if summary := seeded.summary(); summary != "" {
@@ -151,8 +156,14 @@ func InstallGalaxyRequirements(ctx context.Context, sink EventSink, in GalaxyIns
 	if seeded.rewritten != "" {
 		requirements = seeded.rewritten
 	}
-	// Run ansible-galaxy collection install into the staged directory.
-	output, err := in.galaxyCommand(ctx, "collection", "install", "-r", requirements, "-p", stageCollections).CombinedOutput()
+	// Run ansible-galaxy collection install into the staged directory. It refuses the older format, a
+	// bare list of roles, which goes to the role install alone. It reads any mapping itself, because
+	// one may name its collections in a way reqs does not show, such as a YAML merge.
+	rolesOnly := reqsErr == nil && len(reqs.Collections) == 0 && len(reqs.Roles) > 0
+	var output []byte
+	if !reqs.RoleList {
+		output, err = in.galaxyCommand(ctx, "collection", "install", "-r", requirements, "-p", stageCollections).CombinedOutput()
+	}
 	if err != nil {
 		EmitEvent(eventCtx, sink, Event{
 			Event:  "galaxy_install_failed",
@@ -163,9 +174,19 @@ func InstallGalaxyRequirements(ctx context.Context, sink EventSink, in GalaxyIns
 		return "", "", fmt.Errorf("running ansible-galaxy collection install: %w: %s", err, string(output))
 	}
 
-	// Also install roles if the requirements file contains roles. A failure here is
-	// ignored: its error only decides whether the output joins the success event.
+	// Also install roles if the requirements file contains roles. Beside collections a failure here is
+	// ignored: its error only decides whether the output joins the success event. For a file of roles
+	// alone it is the failure of the whole install.
 	rolesOutput, rolesErr := in.galaxyCommand(ctx, "role", "install", "-r", requirements, "-p", stageRoles).CombinedOutput()
+	if rolesOnly && rolesErr != nil {
+		EmitEvent(eventCtx, sink, Event{
+			Event:  "galaxy_install_failed",
+			Task:   "Galaxy Installation Failed",
+			Stderr: string(rolesOutput) + galaxyStopReason(ctx),
+			Failed: true,
+		})
+		return "", "", fmt.Errorf("running ansible-galaxy role install: %w: %s", rolesErr, string(rolesOutput))
+	}
 
 	resultStdout := string(output)
 	if rolesErr == nil && len(rolesOutput) > 0 {

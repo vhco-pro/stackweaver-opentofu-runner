@@ -108,7 +108,9 @@ func writeCABundle(extra, dir string) (string, error) {
 
 // GalaxyTokenEnv is the deployment's Galaxy server tokens, for the ansible-galaxy commands alone.
 // MirrorEnv leaves them out, because its environment reaches the play, the run or the sync, where
-// the job's own code could read the deployment's credential.
+// the job's own code could read the deployment's credential. Each token comes with the settings that
+// decide where it is sent: a job's ansible.cfg may have a section for the same server, and Ansible
+// takes from it whatever the environment leaves unset. MirrorEnv sets the URL the same way.
 func GalaxyTokenEnv(m *runnercontract.Mirror) []string {
 	if m == nil {
 		return nil
@@ -116,7 +118,8 @@ func GalaxyTokenEnv(m *runnercontract.Mirror) []string {
 	var env []string
 	for _, s := range m.GalaxyServers {
 		if galaxyServerName.MatchString(s.Name) && s.URL != "" && s.Token != "" {
-			env = append(env, "ANSIBLE_GALAXY_SERVER_"+strings.ToUpper(s.Name)+"_TOKEN="+s.Token)
+			server := "ANSIBLE_GALAXY_SERVER_" + strings.ToUpper(s.Name)
+			env = append(env, server+"_TOKEN="+s.Token, server+"_AUTH_URL=", server+"_VALIDATE_CERTS=true")
 		}
 	}
 	return env

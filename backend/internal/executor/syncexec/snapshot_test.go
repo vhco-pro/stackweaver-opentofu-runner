@@ -3,9 +3,15 @@
 package syncexec
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/michielvha/stackweaver/backend/internal/executor"
@@ -152,5 +158,289 @@ func TestResolveSnapshotPaths_CarriesEveryGalaxyRequirementsLocation(t *testing.
 	}
 	if !found {
 		t.Errorf("expected playbooks/roles/requirements.yml next to the playbook, got %v", nested)
+	}
+}
+
+// Ansible accepts its own actions by their short name and by ansible.builtin and ansible.legacy
+// names alike, so the scan must treat the three the same.
+func TestResolveSnapshotPaths_FullyQualifiedActions(t *testing.T) {
+	for _, prefix := range []string{"", "ansible.builtin.", "ansible.legacy."} {
+		for _, action := range []string{"include_tasks", "import_tasks", "include", "include_vars"} {
+			t.Run(prefix+action, func(t *testing.T) {
+				repo := t.TempDir()
+				writeFile(t, repo, "playbooks/site.yml", "- hosts: all\n  tasks:\n    - block:\n        - "+prefix+action+": ../shared/tasks.yml\n")
+				writeFile(t, repo, "shared/tasks.yml", "- debug: msg=shared\n")
+				if _, whole := resolvePlaybookSnapshotPaths(repo, "playbooks/site.yml"); !whole {
+					t.Error("want the whole repository captured for a loose include")
+				}
+			})
+		}
+		for _, action := range []string{"include_role", "import_role"} {
+			for _, key := range []string{"name", "role"} {
+				t.Run(prefix+action+" "+key, func(t *testing.T) {
+					repo := t.TempDir()
+					writeFile(t, repo, "site.yml", "- hosts: all\n  tasks:\n    - "+prefix+action+":\n        "+key+": web\n")
+					writeFile(t, repo, "roles/web/tasks/main.yml", "- debug: msg=web\n")
+					paths, whole := resolvePlaybookSnapshotPaths(repo, "site.yml")
+					if whole || !slices.Contains(paths, "roles/web") {
+						t.Errorf("paths = %v, whole = %v, want a lean capture with roles/web", paths, whole)
+					}
+				})
+			}
+		}
+		t.Run(prefix+"import_playbook", func(t *testing.T) {
+			repo := t.TempDir()
+			writeFile(t, repo, "site.yml", "- "+prefix+"import_playbook: other/play.yml\n")
+			writeFile(t, repo, "other/play.yml", "- hosts: all\n")
+			paths, whole := resolvePlaybookSnapshotPaths(repo, "site.yml")
+			if whole || !slices.Contains(paths, "other/play.yml") {
+				t.Errorf("paths = %v, whole = %v, want a lean capture with other/play.yml", paths, whole)
+			}
+		})
+	}
+}
+
+// The play reads the repository's ansible.cfg, so a lean snapshot carries the repository content
+// that file points at: a role found through roles_path is otherwise missing from the job.
+func TestResolveSnapshotPaths_CarriesWhatAnsibleCfgPointsAt(t *testing.T) {
+	repo := t.TempDir()
+	writeFile(t, repo, "ansible.cfg", "[defaults]\ngathering = smart\nroles_path = ./shared/roles:/opt/roles:~/roles\nfilter_plugins: plugins/filter ; site filters\n# library = docs\n")
+	writeFile(t, repo, "playbooks/x/site.yml", "- hosts: all\n  roles:\n    - web\n")
+	writeFile(t, repo, "shared/roles/web/tasks/main.yml", "- debug: msg=web\n")
+	writeFile(t, repo, "plugins/filter/f.py", "\n")
+	writeFile(t, repo, "docs/README.md", "unrelated\n")
+
+	paths, whole := resolvePlaybookSnapshotPaths(repo, "playbooks/x/site.yml")
+	if whole {
+		t.Fatal("want a lean capture")
+	}
+	for _, want := range []string{"ansible.cfg", "shared/roles", "plugins/filter"} {
+		if !slices.Contains(paths, want) {
+			t.Errorf("paths = %v, want %q in it", paths, want)
+		}
+	}
+	if slices.Contains(paths, "docs") {
+		t.Errorf("paths = %v, want nothing for a commented-out setting", paths)
+	}
+}
+
+// archived returns the regular files of a playbook's snapshot by name.
+func archived(t *testing.T, repo, playbook string) (files map[string]string, whole bool) {
+	t.Helper()
+	data, whole, err := BuildPlaybookSnapshot(repo, playbook)
+	if err != nil {
+		t.Fatalf("BuildPlaybookSnapshot: %v", err)
+	}
+	return extracted(t, data), whole
+}
+
+// extracted returns the files a snapshot holds, by name.
+func extracted(t *testing.T, data []byte) map[string]string {
+	t.Helper()
+	gz, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{}
+	for tr := tar.NewReader(gz); ; {
+		h, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return files
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Typeflag == tar.TypeReg {
+			b, err := io.ReadAll(tr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			files[h.Name] = string(b)
+		}
+	}
+}
+
+// The repository's author controls the paths it names, and the capture runs on the platform's
+// host: nothing outside the repository, and nothing of its Git metadata, may enter a snapshot,
+// whichever part of the repository names it.
+func TestBuildPlaybookSnapshot_HoldsOnlyRepositoryContent(t *testing.T) {
+	const marker = "must-not-be-captured"
+	tests := []struct {
+		name  string
+		files map[string]string
+		// whole is whether the case exercises the whole-repository capture.
+		whole bool
+	}{
+		{"configured paths", map[string]string{
+			"ansible.cfg": "[defaults]\nroles_path = ../outside:up/outside:meta:meta/hooks:sub/.git\nlibrary = meta/config\n",
+			"site.yml":    "- hosts: all\n  roles: [web]\n",
+		}, false},
+		{"roles", map[string]string{
+			"site.yml": "- hosts: all\n  roles: [../up/outside, ../meta/hooks, ../meta, ../.git]\n",
+		}, false},
+		{"imported playbooks", map[string]string{
+			"site.yml": "- import_playbook: ../outside/secret.yml\n- import_playbook: up/outside/secret.yml\n- import_playbook: meta/config\n",
+		}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parent := t.TempDir()
+			repo := filepath.Join(parent, "repo")
+			writeFile(t, parent, "outside/secret.yml", "# "+marker+"\n")
+			writeFile(t, repo, ".git/config", marker)
+			writeFile(t, repo, ".git/hooks/hook", marker)
+			writeFile(t, repo, "sub/.git/config", marker)
+			writeFile(t, repo, "roles/web/tasks/main.yml", "[]\n")
+			for name, content := range tt.files {
+				writeFile(t, repo, name, content)
+			}
+			for link, target := range map[string]string{"up": "..", "meta": ".git"} {
+				if err := os.Symlink(target, filepath.Join(repo, link)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			files, whole := archived(t, repo, "site.yml")
+			if whole != tt.whole {
+				t.Errorf("whole repository = %v, want %v", whole, tt.whole)
+			}
+			if _, ok := files["site.yml"]; !ok {
+				t.Errorf("snapshot = %v, want the playbook in it", files)
+			}
+			for name, content := range files {
+				if strings.Contains(content, marker) {
+					t.Errorf("the snapshot holds %s with content from outside the repository's own files", name)
+				}
+			}
+		})
+	}
+}
+
+// Ansible finds a role under any configured roles_path, the repository root included, and beside
+// the playbook. A snapshot holds it wherever it is.
+func TestBuildPlaybookSnapshot_HoldsRolesOutsideRolesDirectories(t *testing.T) {
+	tests := []struct{ name, cfg, playbook, role string }{
+		{"roles_path is the root", "[defaults]\nroles_path = .\n", "site.yml", "web"},
+		{"roles_path lists the root", "[defaults]\nroles_path = shared:./ ; both\n", "plays/site.yml", "web"},
+		{"roles_path through the working directory", "[defaults]\nroles_path = {{CWD}}/shared\n", "plays/site.yml", "shared/web"},
+		{"beside the playbook", "", "plays/site.yml", "plays/web"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := t.TempDir()
+			if tt.cfg != "" {
+				writeFile(t, repo, "ansible.cfg", tt.cfg)
+			}
+			writeFile(t, repo, tt.playbook, "- hosts: all\n  roles: [web]\n")
+			writeFile(t, repo, tt.role+"/tasks/main.yml", "[]\n")
+			files, _ := archived(t, repo, tt.playbook)
+			if _, ok := files[tt.role+"/tasks/main.yml"]; !ok {
+				t.Errorf("snapshot = %v, want the role %s in it", files, tt.role)
+			}
+		})
+	}
+}
+
+// An imported playbook finds its roles and files beside itself, not beside the playbook that
+// imports it, so both places are captured. A role of the same name in each is a different role.
+func TestBuildPlaybookSnapshot_HoldsWhatAnImportedPlaybookFindsBesideIt(t *testing.T) {
+	repo := t.TempDir()
+	writeFile(t, repo, "site.yml", "- ansible.builtin.import_playbook: deploy/web.yml\n- hosts: all\n  roles:\n    - web\n")
+	writeFile(t, repo, "roles/web/tasks/main.yml", "- debug: msg=root\n")
+	writeFile(t, repo, "deploy/web.yml", "- hosts: all\n  roles:\n    - web\n")
+	writeFile(t, repo, "deploy/roles/web/tasks/main.yml", "- debug: msg=deploy\n")
+	writeFile(t, repo, "deploy/roles/web/meta/main.yml", "dependencies:\n  - common\n")
+	writeFile(t, repo, "deploy/roles/common/tasks/main.yml", "- debug: msg=common\n")
+	writeFile(t, repo, "deploy/group_vars/all.yml", "k: v\n")
+	writeFile(t, repo, "docs/README.md", "unrelated\n")
+
+	files, whole := archived(t, repo, "site.yml")
+	if whole {
+		t.Fatal("want a lean capture")
+	}
+	for _, want := range []string{
+		"roles/web/tasks/main.yml", "deploy/web.yml", "deploy/roles/web/tasks/main.yml",
+		"deploy/roles/common/tasks/main.yml", "deploy/group_vars/all.yml",
+	} {
+		if _, ok := files[want]; !ok {
+			t.Errorf("the snapshot lacks %s", want)
+		}
+	}
+	if _, ok := files["docs/README.md"]; ok {
+		t.Error("the snapshot holds unrelated content")
+	}
+}
+
+// Only the ansible.cfg the play reads decides what is captured: the root's, when there is one.
+func TestResolveSnapshotPaths_IgnoresAnAnsibleCfgThePlayDoesNotRead(t *testing.T) {
+	repo := t.TempDir()
+	writeFile(t, repo, "playbooks/x/site.yml", "- hosts: all\n")
+	writeFile(t, repo, "playbooks/x/ansible.cfg", "[defaults]\nroles_path = {{CWD}}\n")
+	if _, whole := resolvePlaybookSnapshotPaths(repo, "playbooks/x/site.yml"); !whole {
+		t.Error("without a root file, the playbook's own names the repository root: want the whole repository")
+	}
+	writeFile(t, repo, "ansible.cfg", "[defaults]\ngathering = smart\n")
+	if paths, whole := resolvePlaybookSnapshotPaths(repo, "playbooks/x/site.yml"); whole {
+		t.Error("the unused ansible.cfg forced a capture of the whole repository")
+	} else if !slices.Contains(paths, "ansible.cfg") {
+		t.Errorf("paths = %v, want the root ansible.cfg", paths)
+	}
+}
+
+// A role is looked for beside the playbook that asks for it. A folder of the same name beside another
+// playbook is not that role, and one too large for a snapshot would stop the job.
+func TestResolveSnapshotPaths_LooksForARoleOnlyBesideThePlaybookThatAsksForIt(t *testing.T) {
+	repo := t.TempDir()
+	writeFile(t, repo, "site.yml", "- import_playbook: deploy/preflight.yml\n- hosts: all\n  roles: [web]\n")
+	writeFile(t, repo, "roles/web/meta/main.yml", "dependencies: [common]\n")
+	writeFile(t, repo, "roles/common/tasks/main.yml", "[]\n")
+	writeFile(t, repo, "deploy/preflight.yml", "- hosts: all\n  roles: [check]\n")
+	for _, role := range []string{"check", "web", "common"} {
+		writeFile(t, repo, "deploy/roles/"+role+"/tasks/main.yml", "[]\n")
+	}
+	paths, whole := resolvePlaybookSnapshotPaths(repo, "site.yml")
+	if whole {
+		t.Fatal("want a lean capture")
+	}
+	for role, want := range map[string]bool{
+		"roles/web": true, "roles/common": true, "deploy/roles/check": true,
+		"deploy/roles/web": false, "deploy/roles/common": false,
+	} {
+		if got := slices.Contains(paths, role); got != want {
+			t.Errorf("%s captured = %v, want %v (paths %v)", role, got, want, paths)
+		}
+	}
+}
+
+// The snapshot leaves out an ansible.cfg that is a symbolic link, so what it names does not count.
+func TestResolveSnapshotPaths_IgnoresALinkedAnsibleCfg(t *testing.T) {
+	repo := t.TempDir()
+	writeFile(t, repo, "playbooks/x/site.yml", "- hosts: all\n")
+	writeFile(t, repo, "shared/ansible.cfg", "[defaults]\nroles_path = {{CWD}}\n")
+	if err := os.Symlink("../../shared/ansible.cfg", filepath.Join(repo, "playbooks/x/ansible.cfg")); err != nil {
+		t.Fatal(err)
+	}
+	if _, whole := resolvePlaybookSnapshotPaths(repo, "playbooks/x/site.yml"); whole {
+		t.Error("an ansible.cfg the job does not get forced a capture of the whole repository")
+	}
+}
+
+// A job that installs Galaxy content searches the roles directory of the playbook it runs for every
+// play, so an imported playbook in another directory finds a role there too.
+func TestResolveSnapshotPaths_FindsAnImportedPlaybooksRoleBesideTheOneThatRuns(t *testing.T) {
+	repo := t.TempDir()
+	writeFile(t, repo, "plays/site.yml", "- import_playbook: deploy/web.yml\n")
+	writeFile(t, repo, "plays/requirements.yml", "roles:\n  - name: acme.base\n")
+	writeFile(t, repo, "plays/deploy/web.yml", "- hosts: all\n  roles: [web]\n")
+	writeFile(t, repo, "plays/roles/web/meta/main.yml", "dependencies: [common]\n")
+	writeFile(t, repo, "plays/roles/common/tasks/main.yml", "[]\n")
+	writeFile(t, repo, "plays/roles/unused/tasks/main.yml", "[]\n")
+	paths, whole := resolvePlaybookSnapshotPaths(repo, "plays/site.yml")
+	if whole {
+		t.Fatal("want a lean capture")
+	}
+	for role, want := range map[string]bool{"plays/roles/web": true, "plays/roles/common": true, "plays/roles/unused": false} {
+		if got := slices.Contains(paths, role); got != want {
+			t.Errorf("%s captured = %v, want %v (paths %v)", role, got, want, paths)
+		}
 	}
 }
