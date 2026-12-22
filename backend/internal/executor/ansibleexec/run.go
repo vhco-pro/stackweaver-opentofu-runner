@@ -176,15 +176,42 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		logger.Warnf("Job %s carries no playbook snapshot - its playbook files are not available", job.ID)
 	}
 
-	cfgPath := secrets.Path("ansible.cfg")
+	// Ad hoc jobs ship the generated transient playbook as content instead of a repository; it is
+	// written into the work directory, which is repoDir when no repository was prepared.
+	if arts.PlaybookContent != "" {
+		contentName := "adhoc.yml"
+		if arts.PlaybookPath != "" {
+			if contentName, err = executor.RepositoryPath(arts.PlaybookPath); err != nil {
+				return failed("Failed to write playbook content: " + err.Error())
+			}
+		}
+		if err := os.WriteFile(filepath.Join(workDir, filepath.FromSlash(contentName)), []byte(arts.PlaybookContent), 0o600); err != nil {
+			return failed("Failed to write playbook content: " + err.Error())
+		}
+	}
+
+	playbookPath, msg := resolvePlaybook(arts, repoDir)
+	if msg != "" {
+		return failed(msg)
+	}
+
+	playbookDir := filepath.Dir(playbookPath)
+
+	// The organization's or project's ansible.cfg comes first, then the repository's.
+	cfgPath := repositoryAnsibleCfg(repoDir, playbookDir)
 	if arts.AnsibleCfg != "" {
+		cfgPath = secrets.Path("ansible.cfg")
 		if err := os.WriteFile(cfgPath, []byte(arts.AnsibleCfg), 0o600); err != nil {
 			return failed("Failed to write ansible.cfg: " + err.Error())
 		}
-		// ansible-galaxy reads its server list from ansible.cfg, so the Galaxy install below must
-		// see the job's config too: that is how a private hub is reached.
-		toolEnv = append(toolEnv, "ANSIBLE_CONFIG="+cfgPath)
 	}
+	if cfgPath == "" {
+		// A file that does not exist, so that no ANSIBLE_CONFIG of the launcher's applies instead.
+		cfgPath = secrets.Path("ansible.cfg")
+	}
+	// ansible-galaxy reads its server list from ansible.cfg, so the Galaxy install below must see
+	// the job's config too: that is how a private hub is reached.
+	toolEnv = append(toolEnv, "ANSIBLE_CONFIG="+cfgPath)
 	// The deployment's Galaxy servers are the default list: a job whose ansible.cfg names its own
 	// server_list keeps it.
 	if list := executor.GalaxyServerList(arts.Mirror); list != "" && !galaxyServerListConfigured(ansibleCfgCandidates(cfgPath, repoDir, "")) {
@@ -199,7 +226,8 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	}
 	galaxyCollections, galaxyRoles, galaxyErr := InstallGalaxyRequirements(jobCtx, events, GalaxyInstall{
 		JobDir:      workDir,
-		PlaybookDir: repoDir,
+		RepoDir:     repoDir,
+		PlaybookDir: playbookDir,
 		Env:         slices.Concat(toolEnv, executor.GalaxyTokenEnv(arts.Mirror)),
 		Cache:       galaxyCache,
 	})
@@ -250,23 +278,6 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		}
 	}
 
-	// Ad hoc jobs ship the generated transient playbook as content instead of a repository; it is
-	// written into the work directory, which is repoDir when no repository was prepared.
-	if arts.PlaybookContent != "" {
-		contentName := arts.PlaybookPath
-		if contentName == "" {
-			contentName = "adhoc.yml"
-		}
-		if err := os.WriteFile(filepath.Join(workDir, contentName), []byte(arts.PlaybookContent), 0o600); err != nil {
-			return failed("Failed to write playbook content: " + err.Error())
-		}
-	}
-
-	playbookPath, msg := resolvePlaybook(arts, repoDir)
-	if msg != "" {
-		return failed(msg)
-	}
-
 	args := []string{"-i", inventoryPath}
 	configArgs, msg := jobConfigArgs(arts.JobConfig)
 	if msg != "" {
@@ -312,18 +323,15 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	}
 	args = append(args, playbookPath)
 
-	// The play runs in the playbook's directory, so relative paths (roles/, group_vars/) resolve.
-	ansibleWorkDir := filepath.Dir(playbookPath)
-
 	env, msg := playEnv(jobCtx, arts, secrets.Dir(), unlabeledVaultFile, toolEnv)
 	if msg != "" {
 		return failed(msg)
 	}
 	if galaxyStaged {
-		env = WithJobSearchPaths(env, ansibleWorkDir, galaxyCollections, galaxyRoles)
+		env = WithJobSearchPaths(env, repoDir, playbookDir, galaxyCollections, galaxyRoles)
 	}
 
-	logger.Infof("Running: ansible-playbook %v (workdir: %s)", args, ansibleWorkDir)
+	logger.Infof("Running: ansible-playbook %v (workdir: %s)", args, repoDir)
 
 	// The template's job timeout, when set, is the play's deadline; it covers the play only.
 	runCtx, cancelRun := jobCtx, context.CancelFunc(func() {})
@@ -333,7 +341,9 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	defer cancelRun()
 
 	cmd := executor.AuxiliaryCommand(runCtx, "ansible-playbook", args...)
-	cmd.Dir = ansibleWorkDir
+	// The play runs from the repository root, as AWX runs it. Ansible still resolves what belongs to
+	// the playbook (roles/, group_vars/, files/) from the playbook's own directory.
+	cmd.Dir = repoDir
 	cmd.Env = env
 	var stderr bytes.Buffer
 	stdoutW := &streamWriter{client: c, jobID: job.ID, stream: "stdout"}
@@ -373,9 +383,6 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 func playEnv(ctx context.Context, arts *runnercontract.AnsibleArtifacts, secretDir, unlabeledVaultFile string, toolEnv []string) ([]string, string) {
 	env := ansible.InheritedEnv()
 	env = append(env, toolEnv...)
-	if arts.AnsibleCfg == "" {
-		env = append(env, "ANSIBLE_CONFIG="+filepath.Join(secretDir, "ansible.cfg"))
-	}
 	// The credential's user, so Ansible does not fall back to the process's user.
 	if arts.Credential != nil && arts.Credential.Username != "" {
 		env = append(env, "ANSIBLE_REMOTE_USER="+arts.Credential.Username)
@@ -451,12 +458,11 @@ func resolvePlaybook(arts *runnercontract.AnsibleArtifacts, repoDir string) (str
 	if playbookPath == "" {
 		playbookPath = "site.yml"
 	}
-	// Playbook paths are relative to the repository root. Azure DevOps lists files with a leading
-	// "/", which filepath.IsAbs would take for an absolute system path.
-	playbookPath = strings.TrimPrefix(playbookPath, "/")
-	if !filepath.IsAbs(playbookPath) {
-		playbookPath = filepath.Join(repoDir, playbookPath)
+	rel, err := executor.RepositoryPath(playbookPath)
+	if err != nil {
+		return "", "The playbook cannot run: " + err.Error()
 	}
+	playbookPath = filepath.Join(repoDir, filepath.FromSlash(rel))
 	if _, err := os.Stat(playbookPath); os.IsNotExist(err) {
 		if arts.PlaybookSource.HasSnapshot() {
 			return "", fmt.Sprintf("Playbook file not found at %s - check that the playbook path is correct relative to the repository root", playbookPath)

@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/michielvha/stackweaver/backend/internal/executor"
 )
 
 // ansibleCfgSearchPath returns a search path (roles_path, collections_path) as the
@@ -18,7 +20,8 @@ import (
 // keys are the names the setting goes by in the [defaults] section. Ansible resolves a
 // relative entry against the directory of the file that set it, while an environment
 // variable is resolved against the working directory, so relative entries are made
-// absolute here to keep their meaning.
+// absolute here to keep their meaning. An entry that starts with "~", an environment
+// variable or {{CWD}} stays as it is: Ansible resolves those the same way in both places.
 func ansibleCfgSearchPath(candidates []string, keys ...string) string {
 	for _, candidate := range candidates {
 		f, err := os.Open(candidate) //nolint:gosec // G304: candidates are ansible.cfg locations chosen by the caller
@@ -34,7 +37,7 @@ func ansibleCfgSearchPath(candidates []string, keys ...string) string {
 		entries := strings.Split(value, string(os.PathListSeparator))
 		for i, entry := range entries {
 			entry = strings.TrimSpace(entry)
-			if entry != "" && !filepath.IsAbs(entry) && !strings.HasPrefix(entry, "~") {
+			if entry != "" && !filepath.IsAbs(entry) && !resolvedByAnsible(entry) {
 				entry = filepath.Join(base, entry)
 			}
 			entries[i] = entry
@@ -44,9 +47,15 @@ func ansibleCfgSearchPath(candidates []string, keys ...string) string {
 	return ""
 }
 
+// resolvedByAnsible reports whether a search path entry starts with something Ansible replaces.
+func resolvedByAnsible(entry string) bool {
+	return strings.HasPrefix(entry, "~") || strings.HasPrefix(entry, "$") || strings.HasPrefix(entry, "{{CWD}}")
+}
+
 // readIniValue returns the value of the first of keys found in the given section of an
 // INI file, in the order of keys. It understands what ansible.cfg uses: [section]
-// headers, "key = value" and "key: value", and # or ; comment lines.
+// headers, "key = value" and "key: value" with keys in any case, # or ; comment lines, and a
+// comment after a value.
 func readIniValue(f *os.File, section string, keys []string) string {
 	found := map[string]string{}
 	inSection := false
@@ -68,7 +77,7 @@ func readIniValue(f *os.File, section string, keys []string) string {
 			key, value, ok = colonKey, colonValue, true
 		}
 		if ok {
-			found[strings.TrimSpace(key)] = strings.TrimSpace(value)
+			found[strings.ToLower(strings.TrimSpace(key))] = executor.INIValue(value)
 		}
 	}
 	for _, key := range keys {
@@ -79,13 +88,26 @@ func readIniValue(f *os.File, section string, keys []string) string {
 	return ""
 }
 
+// repositoryAnsibleCfg returns the ansible.cfg a playbook repository brings, or "" when it has none:
+// the file at the repository root, where AWX reads it, else the one next to the playbook. Ansible
+// reads one file and does not merge, so the two are never combined.
+func repositoryAnsibleCfg(repoDir, playbookDir string) string {
+	for _, dir := range []string{repoDir, playbookDir} {
+		path := filepath.Join(dir, "ansible.cfg")
+		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+			return path
+		}
+	}
+	return ""
+}
+
 // ansibleCfgCandidates lists where ansible-playbook will look for its configuration for
-// a job, in Ansible's order: the job's own file (what ANSIBLE_CONFIG points at), the
-// playbook's directory, the home directory the job runs with, then the system-wide file.
+// a job, in Ansible's order: the job's file (what ANSIBLE_CONFIG points at), the directory
+// the play runs in, which is the repository root, the home directory the job runs with, then the system-wide file.
 // home is the job's HOME, which is not necessarily this process's: an empty home leaves
 // that entry out.
-func ansibleCfgCandidates(jobCfg, playbookDir, home string) []string {
-	candidates := []string{jobCfg, filepath.Join(playbookDir, "ansible.cfg")}
+func ansibleCfgCandidates(jobCfg, repoDir, home string) []string {
+	candidates := []string{jobCfg, filepath.Join(repoDir, "ansible.cfg")}
 	if home != "" {
 		candidates = append(candidates, filepath.Join(home, ".ansible.cfg"))
 	}
@@ -113,12 +135,13 @@ func envLookup(env []string, name string) string {
 // default. Prepended, not substituted, so collections an operator added to the runner
 // and paths a repository configures in ansible.cfg stay visible.
 //
-// workDir is the playbook's directory, which is also the directory the play runs in.
+// repoDir is the repository root, the directory the play runs in; playbookDir is the
+// playbook's own directory, which Ansible searches wherever it runs.
 // galaxyCollections and galaxyRoles are what InstallGalaxyRequirements returned. Both
 // runner modes call this, and only for a job whose Galaxy install was staged: a job
 // without one keeps both variables as it found them, because an environment variable
 // beats ansible.cfg and would override the paths configured there.
-func WithJobSearchPaths(env []string, workDir, galaxyCollections, galaxyRoles string) []string {
+func WithJobSearchPaths(env []string, repoDir, playbookDir, galaxyCollections, galaxyRoles string) []string {
 	// The configuration consulted is the one Ansible will read for this job, so both the
 	// file ANSIBLE_CONFIG names and the home directory come from the job's environment.
 	// The platform runner gives each job its own HOME; only a job that inherits this
@@ -127,13 +150,13 @@ func WithJobSearchPaths(env []string, workDir, galaxyCollections, galaxyRoles st
 	if home == "" {
 		home, _ = os.UserHomeDir() // no home at all leaves the home entry out
 	}
-	cfgFiles := ansibleCfgCandidates(envLookup(env, "ANSIBLE_CONFIG"), workDir, home)
+	cfgFiles := ansibleCfgCandidates(envLookup(env, "ANSIBLE_CONFIG"), repoDir, home)
 	env = prependAnsiblePath(
 		withConfiguredAnsiblePath(env, "ANSIBLE_COLLECTIONS_PATH", ansibleCfgSearchPath(cfgFiles, "collections_path", "collections_paths")),
-		"ANSIBLE_COLLECTIONS_PATH", galaxyCollections, filepath.Join(workDir, "collections"))
+		"ANSIBLE_COLLECTIONS_PATH", galaxyCollections, filepath.Join(playbookDir, "collections"))
 	return prependAnsiblePath(
 		withConfiguredAnsiblePath(env, "ANSIBLE_ROLES_PATH", ansibleCfgSearchPath(cfgFiles, "roles_path")),
-		"ANSIBLE_ROLES_PATH", galaxyRoles, filepath.Join(workDir, "roles"))
+		"ANSIBLE_ROLES_PATH", galaxyRoles, filepath.Join(playbookDir, "roles"))
 }
 
 // ansibleDefaultPaths are Ansible's own defaults for the search paths a job with a

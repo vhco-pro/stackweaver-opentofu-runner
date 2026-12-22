@@ -270,7 +270,7 @@ func TestWithJobSearchPaths(t *testing.T) {
 				env = append(env, "ANSIBLE_CONFIG="+filepath.Join(jobDir, "ansible.cfg"))
 			}
 
-			got := WithJobSearchPaths(env, workDir, tt.collections, tt.roles)
+			got := WithJobSearchPaths(env, workDir, workDir, tt.collections, tt.roles)
 
 			for name, want := range map[string]string{
 				"ANSIBLE_COLLECTIONS_PATH": tt.wantCollections(workDir),

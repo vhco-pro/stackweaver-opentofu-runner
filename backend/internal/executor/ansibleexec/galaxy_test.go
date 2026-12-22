@@ -50,7 +50,8 @@ func (s *recordingSink) names() []string {
 // ANSIBLE_GALAXY_SERVER_LIST to server_list.<kind>. An install from the organization's cache
 // (collection tarballs, or the cached-roles.yml list) appends "<kind> <files> <install dir>" to
 // cached.log instead and lays the content out as ansible-galaxy would. A file named "fail" in the
-// stub dir makes the collection requirements step exit non-zero, "fail_cached" the cached step;
+// stub dir makes the collection requirements step exit non-zero, "fail_roles" the role requirements
+// step, "fail_cached" the cached step;
 // "installs" lists "namespace name version [git]" lines the requirements step installs with a
 // MANIFEST.json and, unless marked git, the source metadata ansible-galaxy writes for a collection
 // from a Galaxy server, and "roles" lists "name version" lines it installs with their install info.
@@ -89,6 +90,10 @@ if [ -f "$dir/hang" ]; then
 fi
 if [ "$kind" = "collection" ] && [ -f "$dir/fail" ]; then
   echo "ERROR! stub collection install failed"
+  exit 1
+fi
+if [ "$kind" = "role" ] && [ -f "$dir/fail_roles" ]; then
+  echo "ERROR! stub role install failed"
   exit 1
 fi
 if [ "$kind" = "collection" ] && [ -f "$dir/installs" ]; then
@@ -168,7 +173,7 @@ func TestInstallGalaxyRequirements_SearchOrder(t *testing.T) {
 			stub := newGalaxyStub(t)
 			playbookDir := t.TempDir()
 			writeRequirements(t, playbookDir, tt.present...)
-			in := GalaxyInstall{JobDir: t.TempDir(), PlaybookDir: playbookDir}
+			in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: playbookDir}
 
 			if _, _, err := InstallGalaxyRequirements(t.Context(), &recordingSink{}, in); err != nil {
 				t.Fatalf("InstallGalaxyRequirements() error = %v", err)
@@ -200,7 +205,7 @@ func TestInstallGalaxyRequirements_SearchOrder(t *testing.T) {
 func TestInstallGalaxyRequirements_NoFile(t *testing.T) {
 	stub := newGalaxyStub(t)
 	sink := &recordingSink{}
-	in := GalaxyInstall{JobDir: t.TempDir(), PlaybookDir: t.TempDir()}
+	in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: t.TempDir()}
 
 	collections, roles, err := InstallGalaxyRequirements(t.Context(), sink, in)
 	if err != nil {
@@ -225,7 +230,7 @@ func TestInstallGalaxyRequirements_Success(t *testing.T) {
 	sink := &recordingSink{}
 	playbookDir := t.TempDir()
 	writeRequirements(t, playbookDir, "requirements.yml")
-	in := GalaxyInstall{JobDir: t.TempDir(), PlaybookDir: playbookDir}
+	in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: playbookDir}
 
 	collections, roles, err := InstallGalaxyRequirements(t.Context(), sink, in)
 	if err != nil {
@@ -267,7 +272,7 @@ func TestInstallGalaxyRequirements_CollectionInstallFails(t *testing.T) {
 	sink := &recordingSink{}
 	playbookDir := t.TempDir()
 	writeRequirements(t, playbookDir, "requirements.yml")
-	in := GalaxyInstall{JobDir: t.TempDir(), PlaybookDir: playbookDir, Cache: &GalaxyCache{}}
+	in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: playbookDir, Cache: &GalaxyCache{}}
 
 	_, _, err := InstallGalaxyRequirements(t.Context(), sink, in)
 	if err == nil {
@@ -307,7 +312,7 @@ func TestInstallGalaxyRequirements_SecondInstallStartsEmpty(t *testing.T) {
 	writeRequirements(t, playbookDir, "requirements.yml")
 
 	for range 2 {
-		in := GalaxyInstall{JobDir: t.TempDir(), PlaybookDir: playbookDir}
+		in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: playbookDir}
 		if _, _, err := InstallGalaxyRequirements(t.Context(), &recordingSink{}, in); err != nil {
 			t.Fatalf("InstallGalaxyRequirements() error = %v", err)
 		}
@@ -333,7 +338,7 @@ func TestInstallGalaxyRequirements_SinkErrorDoesNotFailInstall(t *testing.T) {
 	sink := &recordingSink{err: errors.New("event store unavailable")}
 	playbookDir := t.TempDir()
 	writeRequirements(t, playbookDir, "requirements.yml")
-	in := GalaxyInstall{JobDir: t.TempDir(), PlaybookDir: playbookDir}
+	in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: playbookDir}
 
 	if _, _, err := InstallGalaxyRequirements(t.Context(), sink, in); err != nil {
 		t.Fatalf("InstallGalaxyRequirements() error = %v, want an event failure to be logged and ignored", err)
@@ -379,7 +384,7 @@ func TestInstallGalaxyRequirements_InstallsFromTheVerifiedCacheFirst(t *testing.
 	posix := cachedEntry(runnercontract.CacheKindCollection, "ansible.posix", "2.2.2", []byte("posix tarball"))
 	role := cachedEntry(runnercontract.CacheKindRole, "geerlingguy.pip", "3.0.3@0123456789abcdef0123456789abcdef01234567", []byte("pip role archive"))
 	reader, served := cacheReader(t, map[string][]byte{posix.Path: []byte("posix tarball"), role.Path: []byte("pip role archive")})
-	in := GalaxyInstall{JobDir: t.TempDir(), PlaybookDir: playbookDir, Cache: &GalaxyCache{Reader: reader, Entries: []runnercontract.CacheEntryRef{posix, role}}}
+	in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: playbookDir, Cache: &GalaxyCache{Reader: reader, Entries: []runnercontract.CacheEntryRef{posix, role}}}
 	sink := &recordingSink{}
 
 	if _, _, err := InstallGalaxyRequirements(t.Context(), sink, in); err != nil {
@@ -409,7 +414,7 @@ func TestInstallGalaxyRequirements_AnAlteredEntryIsLeftToItsSource(t *testing.T)
 	posix := cachedEntry(runnercontract.CacheKindCollection, "ansible.posix", "2.2.2", []byte("the verified tarball"))
 	reader, _ := cacheReader(t, map[string][]byte{posix.Path: []byte("a substituted tarball")})
 	sink := &recordingSink{}
-	in := GalaxyInstall{JobDir: t.TempDir(), PlaybookDir: playbookDir, Cache: &GalaxyCache{Reader: reader, Entries: []runnercontract.CacheEntryRef{posix}}}
+	in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: playbookDir, Cache: &GalaxyCache{Reader: reader, Entries: []runnercontract.CacheEntryRef{posix}}}
 	if _, _, err := InstallGalaxyRequirements(t.Context(), sink, in); err != nil {
 		t.Fatal(err)
 	}
@@ -433,7 +438,7 @@ func TestInstallGalaxyRequirements_ReportsWhatItInstalledBeyondTheCache(t *testi
 	writeFile(t, playbookDir, "requirements.yml", "collections:\n  - name: ansible.posix\n    version: 2.2.2\n  - community.general\n  - name: https://github.com/example/c.git\n    type: git\n    version: "+commit+"\nroles:\n  - geerlingguy.docker\n")
 	posix := cachedEntry(runnercontract.CacheKindCollection, "ansible.posix", "2.2.2", []byte("posix"))
 	reader, _ := cacheReader(t, map[string][]byte{posix.Path: []byte("posix")})
-	in := GalaxyInstall{JobDir: t.TempDir(), PlaybookDir: playbookDir, Cache: &GalaxyCache{Reader: reader, Entries: []runnercontract.CacheEntryRef{posix}}}
+	in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: playbookDir, Cache: &GalaxyCache{Reader: reader, Entries: []runnercontract.CacheEntryRef{posix}}}
 	if _, _, err := InstallGalaxyRequirements(t.Context(), &recordingSink{}, in); err != nil {
 		t.Fatal(err)
 	}
@@ -472,7 +477,7 @@ func TestInstallGalaxyRequirements_CachedGitSourceInstallsFromItsArchive(t *test
 	_ = gz.Close()
 	git := cachedEntry(runnercontract.CacheKindGit, "https://github.com/example/c.git", commit, archive.Bytes())
 	reader, _ := cacheReader(t, map[string][]byte{git.Path: archive.Bytes()})
-	in := GalaxyInstall{JobDir: t.TempDir(), PlaybookDir: playbookDir, Cache: &GalaxyCache{Reader: reader, Entries: []runnercontract.CacheEntryRef{git}}}
+	in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: playbookDir, Cache: &GalaxyCache{Reader: reader, Entries: []runnercontract.CacheEntryRef{git}}}
 	if _, _, err := InstallGalaxyRequirements(t.Context(), &recordingSink{}, in); err != nil {
 		t.Fatal(err)
 	}
@@ -511,7 +516,7 @@ func TestInstallGalaxyRequirements_HungInstallIsStoppedAtTheDeadline(t *testing.
 	sink := &recordingSink{}
 	playbookDir := t.TempDir()
 	writeRequirements(t, playbookDir, "requirements.yml")
-	in := GalaxyInstall{JobDir: t.TempDir(), PlaybookDir: playbookDir}
+	in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: playbookDir}
 
 	start := time.Now()
 	_, _, err := InstallGalaxyRequirements(t.Context(), sink, in)
@@ -535,7 +540,7 @@ func TestInstallGalaxyRequirements_CancellationStopsTheInstall(t *testing.T) {
 	sink := &recordingSink{}
 	playbookDir := t.TempDir()
 	writeRequirements(t, playbookDir, "requirements.yml")
-	in := GalaxyInstall{JobDir: t.TempDir(), PlaybookDir: playbookDir}
+	in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: playbookDir}
 
 	ctx, cancel := context.WithCancel(t.Context())
 	time.AfterFunc(200*time.Millisecond, cancel)
@@ -569,7 +574,7 @@ func TestInstallGalaxyRequirements_ExtraEnvReachesAnsibleGalaxy(t *testing.T) {
 			stub := newGalaxyStub(t)
 			playbookDir := t.TempDir()
 			writeRequirements(t, playbookDir, "requirements.yml")
-			in := GalaxyInstall{JobDir: t.TempDir(), PlaybookDir: playbookDir, Env: tt.env}
+			in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: playbookDir, Env: tt.env}
 
 			if _, _, err := InstallGalaxyRequirements(t.Context(), &recordingSink{}, in); err != nil {
 				t.Fatalf("InstallGalaxyRequirements() error = %v", err)
@@ -595,7 +600,7 @@ func TestInstallGalaxyRequirements_FailedCachedInstallStartsFromAnEmptyStagingDi
 	posix := cachedEntry(runnercontract.CacheKindCollection, "ansible.posix", "2.2.2", []byte("posix"))
 	reader, _ := cacheReader(t, map[string][]byte{posix.Path: []byte("posix")})
 	sink := &recordingSink{}
-	in := GalaxyInstall{JobDir: t.TempDir(), PlaybookDir: playbookDir, Cache: &GalaxyCache{Reader: reader, Entries: []runnercontract.CacheEntryRef{posix}}}
+	in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: playbookDir, Cache: &GalaxyCache{Reader: reader, Entries: []runnercontract.CacheEntryRef{posix}}}
 	if _, _, err := InstallGalaxyRequirements(t.Context(), sink, in); err != nil {
 		t.Fatalf("InstallGalaxyRequirements() error = %v", err)
 	}
@@ -644,7 +649,7 @@ func TestInstallGalaxyRequirements_ABranchSourceIsReportedAtItsResolvedCommit(t 
 	const commit = "89abcdef0123456789abcdef0123456789abcdef"
 	writeFile(t, playbookDir, "requirements.yml", "collections:\n  - name: https://github.com/example/c.git#/collections/c/\n    type: git\n    version: galaxy\n")
 	var asked []string
-	in := GalaxyInstall{JobDir: t.TempDir(), PlaybookDir: playbookDir, Cache: &GalaxyCache{}, ResolveRef: resolvesTo("https://github.com/example/c.git", commit, &asked)}
+	in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: playbookDir, Cache: &GalaxyCache{}, ResolveRef: resolvesTo("https://github.com/example/c.git", commit, &asked)}
 	if _, _, err := InstallGalaxyRequirements(t.Context(), &recordingSink{}, in); err != nil {
 		t.Fatal(err)
 	}
@@ -670,7 +675,7 @@ func TestInstallGalaxyRequirements_ABranchSourceInstallsFromTheCachedCommit(t *t
 	var asked []string
 	sink := &recordingSink{}
 	in := GalaxyInstall{
-		JobDir: t.TempDir(), PlaybookDir: playbookDir,
+		JobDir: t.TempDir(), RepoDir: playbookDir,
 		Cache:      &GalaxyCache{Reader: reader, Entries: []runnercontract.CacheEntryRef{git}},
 		ResolveRef: resolvesTo("https://github.com/example/c.git", commit, &asked),
 	}
@@ -703,7 +708,7 @@ func TestInstallGalaxyRequirements_ABranchThatMovedInstallsFromItsSource(t *test
 	reader, _ := cacheReader(t, map[string][]byte{git.Path: archive})
 	var asked []string
 	in := GalaxyInstall{
-		JobDir: t.TempDir(), PlaybookDir: playbookDir,
+		JobDir: t.TempDir(), RepoDir: playbookDir,
 		Cache:      &GalaxyCache{Reader: reader, Entries: []runnercontract.CacheEntryRef{git}},
 		ResolveRef: resolvesTo("https://github.com/example/c.git", current, &asked),
 	}
@@ -725,7 +730,7 @@ func TestInstallGalaxyRequirements_AnUnresolvedRefIsNotCached(t *testing.T) {
 	playbookDir := t.TempDir()
 	writeFile(t, playbookDir, "requirements.yml", "collections:\n  - name: https://github.com/example/c.git\n    type: git\n    version: main\n")
 	in := GalaxyInstall{
-		JobDir: t.TempDir(), PlaybookDir: playbookDir, Cache: &GalaxyCache{},
+		JobDir: t.TempDir(), RepoDir: playbookDir, Cache: &GalaxyCache{},
 		ResolveRef: func(context.Context, string, string) (string, error) { return "", errors.New("unreachable") },
 	}
 	if _, _, err := InstallGalaxyRequirements(t.Context(), &recordingSink{}, in); err != nil {
@@ -748,7 +753,7 @@ func TestInstallGalaxyRequirements_ASubdirectoryCannotLeaveTheArchive(t *testing
 	archive := gitSourceArchive(t, map[string]string{"galaxy.yml": "name: c\n"})
 	git := cachedEntry(runnercontract.CacheKindGit, "https://github.com/example/c.git", commit, archive)
 	reader, _ := cacheReader(t, map[string][]byte{git.Path: archive})
-	in := GalaxyInstall{JobDir: t.TempDir(), PlaybookDir: playbookDir, Cache: &GalaxyCache{Reader: reader, Entries: []runnercontract.CacheEntryRef{git}}}
+	in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: playbookDir, Cache: &GalaxyCache{Reader: reader, Entries: []runnercontract.CacheEntryRef{git}}}
 	if _, _, err := InstallGalaxyRequirements(t.Context(), &recordingSink{}, in); err != nil {
 		t.Fatal(err)
 	}
@@ -812,7 +817,7 @@ func TestInstallGalaxyRequirements_ACollectionFromAGitSourceIsNotReportedAsAGala
 	const commit = "89abcdef0123456789abcdef0123456789abcdef"
 	writeFile(t, playbookDir, "requirements.yml", "collections:\n  - name: https://github.com/example/c.git#/e2e/\n    type: git\n    version: galaxy\n  - ansible.posix\n")
 	var asked []string
-	in := GalaxyInstall{JobDir: t.TempDir(), PlaybookDir: playbookDir, Cache: &GalaxyCache{}, ResolveRef: resolvesTo("https://github.com/example/c.git", commit, &asked)}
+	in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: playbookDir, Cache: &GalaxyCache{}, ResolveRef: resolvesTo("https://github.com/example/c.git", commit, &asked)}
 	if _, _, err := InstallGalaxyRequirements(t.Context(), &recordingSink{}, in); err != nil {
 		t.Fatal(err)
 	}

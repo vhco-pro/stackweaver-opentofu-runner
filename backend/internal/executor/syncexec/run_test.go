@@ -102,6 +102,60 @@ func TestExecute_PlaybookSnapshot(t *testing.T) {
 	}
 }
 
+// A playbook path the snapshot would not hold as a file is refused at the capture, not when a job
+// runs it.
+func TestExecute_PlaybookSnapshotRefusesAPathItCannotHold(t *testing.T) {
+	const token = "tok-snapshot-0123456789" //nolint:gosec // G101: a test value
+	url, ca, _, root := gitServerAt(t, "x-access-token", token)
+	work := filepath.Join(root, "work")
+	writeFile(t, work, "playbooks/web.yml", "- hosts: all\n")
+	writeFile(t, work, "playbooks/loose.yml", "- hosts: all\n  vars_files: [vars.yml]\n")
+	for link, target := range map[string]string{"link.yml": "playbooks/web.yml", "linked": "playbooks"} {
+		if err := os.Symlink(target, filepath.Join(work, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gitIn(t, work, "add", "playbooks", "link.yml", "linked")
+	gitIn(t, work, "commit", "-q", "-m", "paths")
+	gitIn(t, work, "push", "-q", filepath.Join(root, "repo.git"), "main")
+	caPEM, err := os.ReadFile(ca) //nolint:gosec // G304: the test server's CA
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct{ name, playbook, refusal string }{
+		{"a directory", "playbooks", "is not a file: playbooks"},
+		{"a missing file", "playbooks/none.yml", "not found at path: playbooks/none.yml"},
+		{"a link", "link.yml", "symbolic link"},
+		{"a file under a linked directory, in a capture of the whole repository", "linked/loose.yml", "symbolic link"},
+		{"a file under a linked directory, in a scoped capture", "linked/web.yml", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			api := &fakeAPI{arts: runnercontract.WorkItemArtifacts{
+				ContractVersion: runnercontract.Version, JobID: "wi-path", Kind: "playbook_snapshot", PlaybookPath: tt.playbook,
+				Clone:  &runnercontract.CloneSource{URL: url, Branch: "main", Username: "x-access-token", Token: token},
+				Mirror: &runnercontract.Mirror{CACertificates: string(caPEM)},
+			}}
+			srv := api.serve(t)
+			res := Execute(t.Context(), executor.NewClient(srv.URL, "job-token", "runner"), "wi-path", Options{WorkRoot: t.TempDir()})
+			if tt.refusal == "" {
+				if res.Status != "completed" {
+					t.Fatalf("work item ended %q: %s, want a snapshot", res.Status, res.ErrorMessage)
+				}
+				if files := extracted(t, api.snapshot); files[tt.playbook] == "" {
+					t.Errorf("the snapshot holds %v, want the playbook at %s", files, tt.playbook)
+				}
+				return
+			}
+			if res.Status != "failed" || !strings.Contains(res.ErrorMessage, tt.refusal) {
+				t.Errorf("work item ended %q: %s, want a failure that says %q", res.Status, res.ErrorMessage, tt.refusal)
+			}
+			if len(api.snapshot) != 0 {
+				t.Error("a snapshot was uploaded")
+			}
+		})
+	}
+}
+
 func TestExecute_ConstructedRebuildRunsItsCommand(t *testing.T) {
 	if _, err := exec.LookPath("ansible-inventory"); err != nil {
 		t.Skip("ansible-inventory is not installed")
