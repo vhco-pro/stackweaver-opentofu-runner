@@ -161,6 +161,21 @@ func TestJobImagePull(t *testing.T) {
 	})
 }
 
+// The in-process driver a launcher builds always stops what a finished job left running (#1426).
+func TestInProcessDriverFromEnvReapsLeftovers(t *testing.T) {
+	d, err := DriverFromEnv(t.Context(), bothExecutors(), Config{Engines: []string{"tofu"}, JobImages: map[string]string{"tofu": "platform:1"}}, envOf(map[string]string{EnvDriver: driver.NameInProcess}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip, ok := d.(*driver.InProcess)
+	if !ok {
+		t.Fatalf("driver = %T, want *driver.InProcess", d)
+	}
+	if !ip.ReapLeftovers {
+		t.Error("the in-process driver does not stop what finished jobs left running")
+	}
+}
+
 // The container driver gets the pull policy the launcher's environment implies, so
 // RUNNER_JOB_IMAGE_PULL and its defaults reach it (A3, OD18, OD29).
 func TestContainerDriverFromEnvCarriesPullPolicy(t *testing.T) {

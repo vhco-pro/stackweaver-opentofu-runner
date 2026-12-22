@@ -113,12 +113,18 @@ func awaitExit(t *testing.T, out *slowWriter) {
 
 // A command that exits on its own is not cut short while a descendant still writes to its pipe;
 // once its context is done, the bound applies. The cancel comes after the command has exited, however
-// long it took to start: before that it would kill the command.
+// long it took to start: before that it would kill the command. The descendant leaves the command's
+// process group, which Run kills when the command exits; the in-process driver's sweep stops it at
+// the job's end.
 func TestRunBoundsTheWaitOnlyAfterCancellation(t *testing.T) {
 	shortOrphanPipeWait(t)
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("needs setsid")
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "sh", "-c", "echo $$; sleep 30 &")
+	// The pause lets the descendant leave the group before the command exits.
+	cmd := exec.CommandContext(ctx, "sh", "-c", "echo $$; setsid sleep 30 & sleep 0.5")
 	out := &slowWriter{}
 	cmd.Stdout = out
 	done := runAsync(ctx, cmd)

@@ -3,6 +3,7 @@
 package launcher
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/michielvha/stackweaver/backend/internal/launcher/driver"
+	"github.com/michielvha/stackweaver/backend/internal/launcher/jobproc"
 )
 
 // EnvEngines restricts a launcher to the named engines: "tofu", "ansible" or "tofu,ansible".
@@ -40,7 +42,11 @@ func probeToolchain(engine string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	argv := toolchainProbes[engine]
-	out, err := exec.CommandContext(ctx, argv[0], argv[1:]...).Output() //nolint:gosec // G204: the probes are package constants
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...) //nolint:gosec // G204: the probes are package constants
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	err := jobproc.RunHelper(cmd)
+	out := stdout.Bytes()
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", probeName(engine), err)
 	}

@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
+	"github.com/michielvha/stackweaver/backend/internal/launcher/jobproc"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 )
 
@@ -138,7 +139,7 @@ func (v *TofuVerifier) cosign(ctx context.Context, sums, majorMinor string) erro
 		sums)
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
-	if err := cmd.Run(); err != nil {
+	if err := jobproc.RunHelper(cmd); err != nil {
 		return fmt.Errorf("%w: %s", err, strings.TrimSpace(out.String()))
 	}
 	return nil

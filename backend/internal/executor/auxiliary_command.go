@@ -5,6 +5,8 @@ package executor
 import (
 	"context"
 	"os/exec"
+
+	"github.com/michielvha/stackweaver/backend/internal/launcher/jobproc"
 )
 
 var auxiliaryCommandEntry string
@@ -17,11 +19,14 @@ func SetAuxiliaryCommandEntry(path string) {
 
 // AuxiliaryCommand starts an ordinary job's subprocess outside the recovery
 // supervisor's policy while preserving its existing args, context and streams.
+// The command runs in a session and process group of its own, and its context's
+// end kills the whole group (#1426); a caller may still set another cmd.Cancel.
 func AuxiliaryCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // the executor supplies the tool and arguments without a shell
-	if auxiliaryCommandEntry == "" || cmd.Err != nil {
-		return cmd
+	if auxiliaryCommandEntry != "" && cmd.Err == nil {
+		cmd = exec.CommandContext(ctx, auxiliaryCommandEntry, //nolint:gosec // the installation pins the auxiliary entry point
+			append([]string{"recovery-aux-exec", cmd.Path}, args...)...)
 	}
-	return exec.CommandContext(ctx, auxiliaryCommandEntry, //nolint:gosec // the installation pins the auxiliary entry point
-		append([]string{"recovery-aux-exec", cmd.Path}, args...)...)
+	jobproc.Isolate(cmd)
+	return cmd
 }

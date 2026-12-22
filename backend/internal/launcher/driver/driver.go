@@ -200,6 +200,14 @@ type ImageDigester interface {
 	ImageDigest(ctx context.Context, p Placement) (string, error)
 }
 
+// AcceptGate is implemented by a driver that can hold new jobs back: while Accepting reports false
+// the launcher offers no capacity. The in-process driver does while processes an ended job left
+// running wait to be stopped (#1426).
+type AcceptGate interface {
+	Accepting() bool
+}
+
+// Driver places executors.
 type Driver interface {
 	Name() string
 	Capabilities() Capabilities

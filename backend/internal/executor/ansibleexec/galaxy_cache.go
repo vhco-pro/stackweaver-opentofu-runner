@@ -152,7 +152,7 @@ func (in GalaxyInstall) seedFromCache(ctx context.Context, files []requirementsF
 
 	if len(tarballs) > 0 {
 		args := append([]string{"collection", "install", "--offline", "--no-deps", "-p", stageCollections}, tarballs...)
-		if output, err := in.galaxyCommand(ctx, args...).CombinedOutput(); err != nil {
+		if output, err := executor.CombinedOutput(ctx, in.galaxyCommand(ctx, args...)); err != nil {
 			// A partial seed is discarded: the requirements install the lot from their sources.
 			logger.Warnf("Installing the cached collections failed, installing from the sources: %v: %s", err, output)
 			_ = os.RemoveAll(stageCollections)
@@ -166,7 +166,7 @@ func (in GalaxyInstall) seedFromCache(ctx context.Context, files []requirementsF
 	if len(roleLines) > 0 {
 		list := filepath.Join(dir, "cached-roles.yml")
 		if err := os.WriteFile(list, []byte(strings.Join(roleLines, "")), 0o600); err == nil {
-			if output, err := in.galaxyCommand(ctx, "role", "install", "-r", list, "-p", stageRoles).CombinedOutput(); err != nil {
+			if output, err := executor.CombinedOutput(ctx, in.galaxyCommand(ctx, "role", "install", "-r", list, "-p", stageRoles)); err != nil {
 				logger.Warnf("Installing the cached roles failed, installing from the sources: %v: %s", err, output)
 				out.roles = map[string]bool{}
 			}
@@ -409,7 +409,7 @@ func (in GalaxyInstall) lsRemote(ctx context.Context, repo, ref string) (string,
 	cmd := executor.AuxiliaryCommand(ctx, "git", append([]string{"ls-remote", "--", repo}, want...)...)
 	cmd.Env = append(append(ansible.InheritedEnv(), in.Env...), "GIT_TERMINAL_PROMPT=0")
 	cmd.WaitDelay = galaxyKillGrace
-	out, err := cmd.Output()
+	out, err := executor.Output(ctx, cmd)
 	if err != nil {
 		return "", fmt.Errorf("git ls-remote %s: %w", repo, err)
 	}

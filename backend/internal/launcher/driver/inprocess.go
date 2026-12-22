@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/michielvha/stackweaver/backend/internal/launcher/jobproc"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 )
 
@@ -46,8 +47,10 @@ type ExecutorFunc func(ctx context.Context, inv Invocation) int
 var ErrImageRefused = errors.New("the in-process driver runs each engine's job image only")
 
 // InProcess runs the executor in the launcher's own process (D4): no isolation beyond the
-// executor's allowlisted environment and the non-dumpable launcher, so it is for customer pools
-// that choose it and dev slots, never a hosted launcher under hosted.strict.
+// executor's allowlisted environment, the non-dumpable launcher and, with ReapLeftovers, no process
+// of a finished job running into the next one, so it is for customer pools that choose it and dev
+// slots, never a hosted launcher under hosted.strict. Jobs that run at the same time are not
+// isolated from each other.
 type InProcess struct {
 	// JobImages maps each engine to the job image this launcher's toolchain stands for: a job
 	// resolved to its own engine's job image, or to no image, runs here; any other is refused
@@ -55,9 +58,33 @@ type InProcess struct {
 	JobImages map[string]string
 	// Executors maps an engine ("tofu", "ansible") to the executor that runs its jobs.
 	Executors map[string]ExecutorFunc
+	// ReapLeftovers stops every process a job left behind before the next job is placed (#1426):
+	// the launcher becomes the reaper of its jobs' orphans, and once a job has ended the driver
+	// takes no new job until no job runs and a sweep has killed every descendant other than the
+	// launcher's own helpers. A job's end is reported only after the sweep its end allowed. The
+	// launcher always sets it; it is a field so that tests of the driver's other behavior do not
+	// kill their own test binary's processes.
+	ReapLeftovers bool
+	// Logf, when set, reports what a sweep stopped and a sweep that failed.
+	Logf func(format string, args ...any)
+	// sweep replaces jobproc.Sweep in tests.
+	sweep func(context.Context) (jobproc.Result, error)
 
 	mu      sync.Mutex
 	running map[string]*inprocessJob
+
+	// jobsMu orders placements with sweeps: a sweep runs under it, so no job starts mid-sweep.
+	jobsMu sync.Mutex
+	active int
+	// dirty is set when a job ends and cleared by a sweep that succeeds; while it is set, no job is
+	// admitted.
+	dirty     bool
+	unswept   error
+	lastSweep time.Time
+	// changed is closed and replaced whenever a job ends or a sweep runs, to wake waiting admits.
+	changed      chan struct{}
+	subreaper    sync.Once
+	subreaperErr error
 }
 
 type inprocessJob struct {
@@ -88,6 +115,9 @@ func (d *InProcess) Place(ctx context.Context, req Request) (Placement, error) {
 	if req.Resources.Required {
 		return Placement{}, errors.New("the pool requires enforced limits, which the in-process driver cannot apply")
 	}
+	if err := d.admit(ctx); err != nil {
+		return Placement{}, err
+	}
 	p := Placement{ID: "inprocess-" + req.JobID + "-" + strconv.Itoa(req.Attempt), Labels: maps.Clone(req.Labels)}
 	// The job runs past the request that placed it: its own context, ended by Kill.
 	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
@@ -110,10 +140,146 @@ func (d *InProcess) Place(ctx context.Context, req Request) (Placement, error) {
 	}
 	go func() {
 		defer close(j.done)
-		defer cancel()
 		j.code = run(ctx, inv)
+		cancel()
+		// The job's end is reported only once what it left behind is gone.
+		d.release(ctx)
 	}()
 	return p, nil
+}
+
+// sweepTimeout bounds one sweep of leftover processes; sweepRetry spaces the retries of one that
+// failed.
+const (
+	sweepTimeout = 30 * time.Second
+	sweepRetry   = 30 * time.Second
+)
+
+// Accepting reports whether the driver can take a new job now: it cannot while what an ended job
+// left behind has not been swept, which waits for every running job to end. The launcher offers
+// no capacity meanwhile, so it drains rather than claim jobs it would have to hold back. A sweep
+// that failed is retried here.
+func (d *InProcess) Accepting() bool {
+	if !d.ReapLeftovers {
+		return true
+	}
+	d.jobsMu.Lock()
+	defer d.jobsMu.Unlock()
+	d.enableSubreaperLocked()
+	if d.subreaperErr != nil {
+		return false
+	}
+	if d.dirty && d.active == 0 && time.Since(d.lastSweep) >= sweepRetry {
+		d.sweepLocked(context.Background())
+	}
+	return !d.dirty
+}
+
+func (d *InProcess) enableSubreaperLocked() {
+	d.subreaper.Do(func() {
+		d.subreaperErr = jobproc.EnableSubreaper()
+		if d.subreaperErr != nil && d.Logf != nil {
+			d.Logf("The in-process driver takes no jobs: %v", d.subreaperErr)
+		}
+	})
+}
+
+// admit counts a job in before it starts. While an ended job's leftovers are unswept it waits,
+// until ctx ends, for the running jobs to end and the sweep to succeed.
+func (d *InProcess) admit(ctx context.Context) error {
+	if !d.ReapLeftovers {
+		return nil
+	}
+	for {
+		d.jobsMu.Lock()
+		d.enableSubreaperLocked()
+		if d.subreaperErr != nil {
+			d.jobsMu.Unlock()
+			return fmt.Errorf("refusing a job: %w", d.subreaperErr)
+		}
+		if d.dirty && d.active == 0 {
+			d.sweepLocked(ctx)
+			if d.dirty {
+				err := d.unswept
+				d.jobsMu.Unlock()
+				return fmt.Errorf("refusing a job while processes of an earlier job may remain: %w", err)
+			}
+		}
+		if !d.dirty {
+			d.active++
+			d.jobsMu.Unlock()
+			return nil
+		}
+		wake := d.changedLocked()
+		d.jobsMu.Unlock()
+		select {
+		case <-wake:
+		case <-ctx.Done():
+			return fmt.Errorf("refusing a job while an earlier job's processes wait for the running jobs to end: %w", ctx.Err())
+		}
+	}
+}
+
+// release counts a job out, marks its leftovers for a sweep and, when it was the last one running,
+// sweeps.
+func (d *InProcess) release(ctx context.Context) {
+	if !d.ReapLeftovers {
+		return
+	}
+	d.jobsMu.Lock()
+	defer d.jobsMu.Unlock()
+	d.active--
+	if !d.dirty && d.active > 0 && d.Logf != nil {
+		d.Logf("Taking no new jobs until %d running job(s) finish, so the processes finished jobs left can be stopped", d.active)
+	}
+	d.dirty = true
+	if d.active == 0 {
+		d.sweepLocked(ctx)
+	}
+	d.notifyLocked()
+}
+
+func (d *InProcess) changedLocked() chan struct{} {
+	if d.changed == nil {
+		d.changed = make(chan struct{})
+	}
+	return d.changed
+}
+
+func (d *InProcess) notifyLocked() {
+	if d.changed != nil {
+		close(d.changed)
+		d.changed = nil
+	}
+}
+
+// sweepLocked runs one sweep; jobsMu is held and no job runs.
+func (d *InProcess) sweepLocked(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sweepTimeout)
+	defer cancel()
+	sweep := d.sweep
+	if sweep == nil {
+		sweep = jobproc.Sweep
+	}
+	r, err := sweep(ctx)
+	d.lastSweep = time.Now()
+	d.unswept = err
+	if err == nil {
+		d.dirty = false
+	}
+	d.notifyLocked()
+	if d.Logf == nil {
+		return
+	}
+	if r.Killed > 0 {
+		d.Logf("Stopped %d process(es) that finished jobs left running", r.Killed)
+	}
+	if len(r.Foreign) > 0 {
+		d.Logf("Finished jobs left processes %v that run as another user, which the launcher cannot stop", r.Foreign)
+	}
+	if err != nil {
+		d.Logf("Taking no jobs until processes that finished jobs left running are stopped: %v", err)
+	}
 }
 
 func (d *InProcess) jobImageName(kind string) string {
