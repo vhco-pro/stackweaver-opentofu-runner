@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 )
 
 // linkArchive packs links, in order as name and target, before one file.
@@ -74,13 +73,19 @@ func TestReadSnapshotFiles_LinksAreBounded(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			data := linkArchive(t, "file", tt.links...)
-			start := time.Now()
-			files, err := ReadSnapshotFiles(bytes.NewReader(data), []string{tt.read}, 10)
+			// The work is counted in allocations, which a busy host does not change: those of
+			// following the links, on top of those of reading the archive without following any.
+			unread := testing.AllocsPerRun(1, func() { _, _ = ReadSnapshotFiles(bytes.NewReader(data), nil, 10) })
+			var files map[string][]byte
+			var err error
+			read := testing.AllocsPerRun(1, func() {
+				files, err = ReadSnapshotFiles(bytes.NewReader(data), []string{tt.read}, 10)
+			})
 			if (err != nil) != tt.fails || len(files) != 0 {
 				t.Errorf("ReadSnapshotFiles() = %v, %v; want nothing, and an error: %v", files, err, tt.fails)
 			}
-			if took := time.Since(start); took > 2*time.Second {
-				t.Errorf("reading took %s", took)
+			if followed := read - unread; followed > 2*maxPathSegments {
+				t.Errorf("following the links allocated %.0f times, want at most twice for each of %d segments", followed, maxPathSegments)
 			}
 		})
 	}
