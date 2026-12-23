@@ -6,6 +6,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -82,6 +83,99 @@ func TestExtractTarGz_Limits(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("ExtractTarGz() error = %v, want one mentioning %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// writeTarGz packs the given headers into a gzip-compressed tarball; a regular file holds its name.
+func writeTarGz(t *testing.T, headers ...tar.Header) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for _, h := range headers {
+		h.Mode = 0o644
+		if h.Typeflag == tar.TypeReg {
+			h.Size = int64(len(h.Name))
+		}
+		if err := tw.WriteHeader(&h); err != nil {
+			t.Fatal(err)
+		}
+		if h.Typeflag == tar.TypeReg {
+			if _, err := tw.Write([]byte(h.Name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := errors.Join(tw.Close(), gz.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// A snapshot's links are restored only where they stay inside the job's directory, and no file is
+// written through one, whatever the archive says.
+func TestExtractPlaybookSnapshot_Links(t *testing.T) {
+	file := func(name string) tar.Header { return tar.Header{Typeflag: tar.TypeReg, Name: name} }
+	link := func(name, target string) tar.Header {
+		return tar.Header{Typeflag: tar.TypeSymlink, Name: name, Linkname: target}
+	}
+	tests := []struct {
+		name    string
+		entries []tar.Header
+		reads   map[string]string // path to the content read there
+		absent  []string
+		wantErr bool
+	}{
+		{
+			"a file and a directory",
+			[]tar.Header{link("p/vars", "../vars"), link("p/a.yml", "../vars/all.yml"), file("vars/all.yml")},
+			map[string]string{"p/vars/all.yml": "vars/all.yml", "p/a.yml": "vars/all.yml"},
+			nil, false,
+		},
+		{
+			"links that leave",
+			[]tar.Header{link("up", "../outside"), link("abs", "/etc"), link("via", "up/secret"), link("none", "missing"), file("a")},
+			map[string]string{"a": "a"},
+			[]string{"up", "abs", "via", "none"},
+			false,
+		},
+		{"a target no system accepts", []tar.Header{link("long", strings.Repeat("a/", 2048)), file("a")}, nil, nil, true},
+		{"a file under a link that leaves", []tar.Header{link("up", "../outside"), file("up/secret")}, nil, nil, true},
+		{"a link under a link that leaves", []tar.Header{link("up", "../outside"), link("up/new", "secret"), file("a")}, nil, nil, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parent := t.TempDir()
+			outside, target := filepath.Join(parent, "outside"), filepath.Join(parent, "job")
+			for _, dir := range []string{outside, target} {
+				if err := os.Mkdir(dir, 0o750); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(outside, "secret"), []byte("kept"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err := ExtractPlaybookSnapshot(bytes.NewReader(writeTarGz(t, tt.entries...)), target)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ExtractPlaybookSnapshot() error = %v, want an error: %v", err, tt.wantErr)
+			}
+			for name, want := range tt.reads {
+				if got, err := os.ReadFile(filepath.Join(target, name)); err != nil || string(got) != want { //nolint:gosec // G304: inside the test's temp dir
+					t.Errorf("%s = %q, %v; want %q", name, got, err, want)
+				}
+			}
+			for _, name := range tt.absent {
+				if _, err := os.Lstat(filepath.Join(target, name)); err == nil {
+					t.Errorf("%s was restored", name)
+				}
+			}
+			if entries, err := os.ReadDir(outside); err != nil || len(entries) != 1 {
+				t.Errorf("the directory outside holds %v, %v; want it untouched", entries, err)
+			}
+			if got, err := os.ReadFile(filepath.Join(outside, "secret")); err != nil || string(got) != "kept" { //nolint:gosec // G304: inside the test's temp dir
+				t.Errorf("the file outside holds %q, %v", got, err)
 			}
 		})
 	}
