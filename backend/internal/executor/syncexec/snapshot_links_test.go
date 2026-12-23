@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/michielvha/stackweaver/backend/internal/executor"
 	"github.com/michielvha/stackweaver/backend/internal/executor/cachedesc"
@@ -210,12 +209,15 @@ func TestCapturePaths_FollowsManyLinksOnce(t *testing.T) {
 	for i := range users {
 		symlink(t, repo, "users/"+strconv.Itoa(i), "../c"+strconv.Itoa(chain-1))
 	}
-	start := time.Now()
-	if _, err := capturePaths(t.Context(), repo, []string{"."}, true); err != nil {
-		t.Fatal(err)
-	}
-	if took := time.Since(start); took > 5*time.Second {
-		t.Errorf("the capture took %s", took)
+	// The work is counted in allocations, which a busy host does not change. Following a link once
+	// allocates a few times for each part of its target; the detours are nearly all the parts.
+	allocs := testing.AllocsPerRun(1, func() {
+		if _, err := capturePaths(t.Context(), repo, []string{"."}, true); err != nil {
+			t.Error(err)
+		}
+	})
+	if parts := float64(chain * strings.Count(detour, "/")); allocs > 4*parts {
+		t.Errorf("the capture allocated %.0f times for %.0f parts of link targets, want each link followed once", allocs, parts)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -273,12 +275,26 @@ func TestResolveSnapshotPaths_FollowsARolesDependenciesOnce(t *testing.T) {
 	for i := range dirs {
 		writeFile(t, repo, "roles/d"+strconv.Itoa(i)+"/r/meta/main.yml", meta.String())
 	}
-	start := time.Now()
-	paths, whole := resolvePlaybookSnapshotPaths(repo, "site.yml")
+	// The work is counted in allocations, which a busy host does not change, against those of reading
+	// one role's dependencies. Looking the dependencies up takes a few readings' worth for each role;
+	// reading a role again for every role that depends on it takes about two hundred.
+	root, err := os.OpenRoot(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	one := testing.AllocsPerRun(1, func() {
+		if deps := roleDependencies(root, "roles/d0/r"); len(deps) != 2*dirs {
+			t.Errorf("a role has %d dependencies, want %d", len(deps), 2*dirs)
+		}
+	})
+	var paths []string
+	var whole bool
+	all := testing.AllocsPerRun(1, func() { paths, whole = resolvePlaybookSnapshotPaths(repo, "site.yml") })
 	if whole || !slices.Contains(paths, "roles/d0/r") || !slices.Contains(paths, "roles/d199/r") {
 		t.Errorf("paths = %v, whole = %v; want every role", paths, whole)
 	}
-	if took := time.Since(start); took > 5*time.Second {
-		t.Errorf("finding the roles took %s", took)
+	if all > 10*dirs*one {
+		t.Errorf("finding %d roles allocated as often as %.0f readings of a role, want each read once", dirs, all/one)
 	}
 }
