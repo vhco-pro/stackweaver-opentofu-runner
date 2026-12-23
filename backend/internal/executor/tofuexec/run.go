@@ -335,16 +335,28 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		_, _ = cmd.Stdout.Write([]byte(line))
 	}
 
+	var restored restoredState
+	if !isPlan {
+		restored = readRestoredState(terraformDir)
+	}
 	runErr := executor.Run(runCtx, cmd)
 	streamer.final = true
 	streamer.flush() //nolint:contextcheck // the writer carries the run's context
 
 	// Stopped by the API (canceled, revoked) or by the driver stopping the placement (SIGTERM).
-	if errors.Is(context.Cause(runCtx), executor.ErrJobStopped) || ctx.Err() != nil {
-		// Upload what a stopped apply already changed, so state does not drift from the resources.
-		if !isPlan {
-			uploadState(ctx, c, terraformDir, job.ID)
+	stopped := errors.Is(context.Cause(runCtx), executor.ErrJobStopped) || ctx.Err() != nil
+
+	// However an apply ended, the state it left is the only record of what it changed: a failed or
+	// stopped one has often created resources already.
+	if !isPlan {
+		state, err := leftState(terraformDir, restored, runErr == nil && !stopped)
+		if err != nil {
+			logger.Warnf("Reading the state job %s left: %v", job.ID, err)
 		}
+		uploadState(ctx, c, state, job.ID)
+	}
+
+	if stopped {
 		return Result{Status: "canceled", ExitCode: 1, Output: fullOutput.String(), Err: runErr}, ""
 	}
 
@@ -375,9 +387,6 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 				return failed(fullOutput.String(), err)
 			}
 		}
-	}
-	if !isPlan && exitCode == 0 {
-		uploadState(ctx, c, terraformDir, job.ID)
 	}
 	status := "completed"
 	if exitCode != 0 {
@@ -537,10 +546,126 @@ func extractPlanJSON(ctx context.Context, tfBinary, dir string, env []string, pl
 	return string(out)
 }
 
-// uploadState uploads the state an apply left in dir.
-func uploadState(ctx context.Context, c *executor.Client, dir, jobID string) {
-	data, err := os.ReadFile(filepath.Join(dir, "terraform.tfstate")) //nolint:gosec // G304: inside the job's own work dir
-	if err != nil || len(data) == 0 {
+// maxStateBytes bounds a state the executor reads; the API refuses larger uploads.
+const maxStateBytes = 512 << 20
+
+// readStateFile reads a state file in a run's directory, or returns nil when it is missing or empty.
+// OpenTofu creates the file empty when it locks the state, before it writes any.
+//
+// What ran there may have left anything under the name. A link is followed inside the directory and
+// never out of it, and only a regular file is read, because a pipe could block forever.
+func readStateFile(dir, name string) ([]byte, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	file, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = file.Close() }()
+	if info, err := file.Stat(); err != nil || !info.Mode().IsRegular() {
+		return nil, errors.Join(err, fmt.Errorf("%s is not a regular file", name))
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxStateBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", name, err)
+	}
+	if len(data) > maxStateBytes {
+		return nil, fmt.Errorf("%s is larger than %d bytes", name, maxStateBytes)
+	}
+	return data, nil
+}
+
+// restoredState identifies the state an apply started from: its digest, empty for no state. known is
+// false when it could not be read, and then nothing the apply leaves counts as unchanged.
+type restoredState struct {
+	digest string
+	known  bool
+}
+
+func readRestoredState(dir string) restoredState {
+	data, err := readStateFile(dir, managedStateFile)
+	if err != nil {
+		logger.Warnf("Reading the restored state: %v", err)
+		return restoredState{}
+	}
+	return restoredState{digest: stateDigest(data), known: true}
+}
+
+func stateDigest(data []byte) string {
+	if len(data) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// leftState returns the state an apply left in dir, or nil when it left nothing to store. Its error
+// names a file that could not be used, also when the other one was.
+//
+// A successful apply left its state in the normal file, which is stored as it is: whether it is a valid
+// state is for the API to say.
+//
+// When OpenTofu cannot save its state, the apply fails, the new state is in the emergency file and the
+// normal one is as it was. A configuration that contains an emergency file is refused before the run,
+// so one found here was written during the apply. After a failed or stopped apply the newest complete
+// file is stored: the emergency file can be cut off, as on a full disk, or older than a normal state the
+// apply did save. An apply that left the state it started from changed nothing.
+func leftState(dir string, restored restoredState, succeeded bool) ([]byte, error) {
+	normal, normalErr := readStateFile(dir, managedStateFile)
+	if succeeded && len(normal) > 0 {
+		return normal, nil
+	}
+	if !succeeded && restored.known && stateDigest(normal) == restored.digest {
+		normal = nil
+	}
+	normalSerial, err := stateSerial(normal, managedStateFile)
+	if err != nil {
+		normal, normalErr = nil, err
+	}
+	emergency, emergencyErr := readStateFile(dir, managedEmergencyFile)
+	emergencySerial, err := stateSerial(emergency, managedEmergencyFile)
+	if err != nil {
+		emergency, emergencyErr = nil, err
+	}
+	if len(emergency) > 0 && emergencySerial < 0 {
+		// OpenTofu always writes a serial, so this is not its state.
+		emergency, emergencyErr = nil, fmt.Errorf("%s names no serial", managedEmergencyFile)
+	}
+	err = errors.Join(normalErr, emergencyErr)
+	if len(emergency) > 0 && (len(normal) == 0 || emergencySerial >= normalSerial) {
+		return emergency, err
+	}
+	return normal, err
+}
+
+// stateSerial reads the serial of a state, or -1 when it names none that can be compared. Its error says
+// that data is not one complete JSON document, as when the file was cut off.
+func stateSerial(data []byte, name string) (int64, error) {
+	if len(data) == 0 {
+		return -1, nil
+	}
+	var state struct {
+		Serial json.RawMessage `json:"serial"`
+	}
+	if err := json.Unmarshal(data, &state); err != nil {
+		return -1, fmt.Errorf("%s is not a complete state: %w", name, err)
+	}
+	var serial int64
+	if len(state.Serial) == 0 || json.Unmarshal(state.Serial, &serial) != nil || string(state.Serial) == "null" {
+		return -1, nil
+	}
+	return serial, nil
+}
+
+// uploadState uploads the state an apply left, if it left one.
+func uploadState(ctx context.Context, c *executor.Client, data []byte, jobID string) {
+	if len(data) == 0 {
 		return
 	}
 	upCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
