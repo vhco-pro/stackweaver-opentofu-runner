@@ -249,12 +249,25 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		restorePlanLockFile(planPath, terraformDir)
 	}
 
-	initCmd := executor.AuxiliaryCommand(ctx, tfBinary, "init", "-no-color", "-input=false", "-reconfigure")
-	initCmd.Dir = terraformDir
-	// The run's environment never carries the executor's own (its job token, whatever the host
-	// holds): tofu.RunEnv admits only what OpenTofu needs and what the operator passes through.
-	initCmd.Env = tfEnv
-	if out, err := executor.CombinedOutput(ctx, initCmd); err != nil {
+	self, err := os.Executable()
+	if err != nil {
+		return failed("", fmt.Errorf("locating the launcher binary for git credentials: %w", err))
+	}
+	// init fetches the module sources; private git:: modules get the credential the organization
+	// granted the workspace, through the broker, which closes before plan or apply starts (#1384).
+	gitLog := func(line string) { writeLogLine(ctx, c, job.ID, logPhase, line+"\n", stdout) }
+	out, err := initWithGitCredentials(ctx, jobGitCredentials{c: c, jobID: job.ID}, secrets.Dir(), self, tfEnv, gitLog,
+		func(env []string, started func(pid int)) ([]byte, error) {
+			initCmd := executor.AuxiliaryCommand(ctx, tfBinary, "init", "-no-color", "-input=false", "-reconfigure")
+			initCmd.Dir = terraformDir
+			// The run's environment never carries the executor's own (its job token, whatever the
+			// host holds): tofu.RunEnv admits only what OpenTofu needs and what the operator passes
+			// through, and the broker adds only its socket and Git settings.
+			initCmd.Env = env
+			// The broker answers only this init's descendants, from the moment it has started.
+			return executor.CombinedOutputStarted(ctx, initCmd, started)
+		})
+	if err != nil {
 		return failed(string(out), fmt.Errorf("opentofu init failed: %s: %w", string(out), err))
 	}
 	if err := verifyInitializedBackend(dataDir); err != nil {
@@ -352,7 +365,13 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 			if err := verifyInitializedBackend(dataDir); err != nil {
 				return failed(fullOutput.String(), err)
 			}
-			if err := uploadPlan(ctx, c, planPath, job.ID, invocation, engineSHA); err != nil {
+			// The installed modules go first: the plan's upload names their digest and finalizes
+			// with them, for guarded apply to restore (#1384).
+			modulesSHA, err := uploadPlanModules(ctx, c, dataDir, job.ID)
+			if err != nil {
+				return failed(fullOutput.String(), err)
+			}
+			if err := uploadPlan(ctx, c, planPath, job.ID, invocation, engineSHA, modulesSHA); err != nil {
 				return failed(fullOutput.String(), err)
 			}
 		}
@@ -602,14 +621,14 @@ const maxSavedPlanBytes = 256 << 20
 
 // uploadPlan hands the plan phase's saved plan to the API for the apply phase. A plan that cannot
 // be stored fails the phase: the apply would otherwise have nothing to apply.
-func uploadPlan(ctx context.Context, c *executor.Client, planPath, jobID, invocation, engineSHA string) error {
+func uploadPlan(ctx context.Context, c *executor.Client, planPath, jobID, invocation, engineSHA, modulesSHA string) error {
 	data, err := os.ReadFile(planPath) //nolint:gosec // G304: inside the job's own secret dir
 	if err != nil {
 		return fmt.Errorf("reading the saved plan: %w", err)
 	}
 	upCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 	defer cancel()
-	if err := c.UploadBoundPlan(upCtx, jobID, data, invocation, engineSHA); err != nil {
+	if err := c.UploadBoundPlanWithModules(upCtx, jobID, data, invocation, engineSHA, modulesSHA); err != nil {
 		return fmt.Errorf("uploading the saved plan: %w", err)
 	}
 	return nil

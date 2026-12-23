@@ -28,6 +28,13 @@ var orphanPipeWait = 10 * time.Second
 // cmd runs in a process group of its own unless the caller set its process attributes, and what is
 // left in that group when the command exits is killed (#1426).
 func Run(ctx context.Context, cmd *exec.Cmd) error {
+	return RunStarted(ctx, cmd, nil)
+}
+
+// RunStarted is Run that calls started with the process ID once the command has started and before
+// it is waited on, so a caller can bind something to exactly that process (#1384: the Git credential
+// broker answers only init's descendants).
+func RunStarted(ctx context.Context, cmd *exec.Cmd, started func(pid int)) error {
 	jobproc.Isolate(cmd)
 	var pipes outputPipes
 	if err := pipes.attach(cmd); err != nil {
@@ -36,6 +43,9 @@ func Run(ctx context.Context, cmd *exec.Cmd) error {
 	if err := cmd.Start(); err != nil {
 		pipes.abort()
 		return err
+	}
+	if started != nil {
+		started(cmd.Process.Pid)
 	}
 	pipes.start()
 	jobproc.Settle(cmd)
@@ -67,12 +77,17 @@ func Output(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
 
 // CombinedOutput runs cmd like cmd.CombinedOutput, with the bounded stop of Run.
 func CombinedOutput(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
+	return CombinedOutputStarted(ctx, cmd, nil)
+}
+
+// CombinedOutputStarted is CombinedOutput with RunStarted's started callback.
+func CombinedOutputStarted(ctx context.Context, cmd *exec.Cmd, started func(pid int)) ([]byte, error) {
 	if cmd.Stdout != nil || cmd.Stderr != nil {
 		return nil, errors.New("exec: Stdout or Stderr already set")
 	}
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
-	err := Run(ctx, cmd)
+	err := RunStarted(ctx, cmd, started)
 	return out.Bytes(), err
 }
 

@@ -383,6 +383,11 @@ func (p *linuxMutation) prepareFiles(ctx context.Context, job Job, fetch FetchMu
 		return err
 	}
 	restorePlanLockFile(p.plan, p.dir)
+	// The modules the plan phase installed, bound to this plan: guarded apply restores them and
+	// fetches no module source, so it never needs a Git credential (#1384).
+	if err := restorePlanModules(ctx, fetchPlanModules(fetch), plan.Modules, working, p.data); err != nil {
+		return err
+	}
 	statePath := filepath.Join(p.dir, managedStateFile)
 	if artifacts.StateBlob != nil {
 		ref := *artifacts.StateBlob

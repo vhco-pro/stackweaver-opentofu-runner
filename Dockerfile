@@ -66,7 +66,9 @@ ARG TRIVY_VERSION=0.70.0
 # trusting an executable we then run (AUD-058: TLS alone is not integrity).
 # cosign verifies each OpenTofu release a launcher's populator promotes into an organization's
 # cache (#933, D7).
-RUN apk add --no-cache git ca-certificates wget unzip iptables ip6tables nftables cosign && \
+# openssh-client fetches git::ssh module sources during tofu init through the launcher's git-ssh
+# wrapper, which pins host keys and serves the organization's Git credentials (#1384).
+RUN apk add --no-cache git openssh-client ca-certificates wget unzip iptables ip6tables nftables cosign && \
     ARCH=$(case ${TARGETARCH:-amd64} in amd64) echo "amd64" ;; arm64) echo "arm64" ;; *) echo "amd64" ;; esac) && \
     BASE="https://github.com/opentofu/opentofu/releases/download/v${TOFU_VERSION}" && \
     ZIP="tofu_${TOFU_VERSION}_linux_${ARCH}.zip" && \

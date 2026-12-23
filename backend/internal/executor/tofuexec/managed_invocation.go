@@ -115,12 +115,29 @@ func managedInvocationFingerprint(version string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// gitConfigurationVariable names the variables that would replace the executor's Git credential
+// helper, SSH command or configuration during tofu init (#1384).
+func gitConfigurationVariable(name string) bool {
+	if strings.HasPrefix(name, "GIT_CONFIG_KEY_") || strings.HasPrefix(name, "GIT_CONFIG_VALUE_") {
+		return true
+	}
+	switch name {
+	case "GIT_ASKPASS", "SSH_ASKPASS", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_CONFIG", "GIT_CONFIG_GLOBAL",
+		"GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_TERMINAL_PROMPT":
+		return true
+	}
+	return false
+}
+
 // validateWorkspaceEngineEnvironment leaves ordinary provider settings alone. The executor
 // supplies the settings that can redirect the engine, backend, workspace or captured output.
 func validateWorkspaceEngineEnvironment(environment map[string]string) error {
 	for _, name := range slices.Sorted(maps.Keys(environment)) {
 		if strings.HasPrefix(name, "TF_CLI_ARGS_") || strings.HasPrefix(name, "TF_LOG_") {
 			return fmt.Errorf("workspace environment cannot override runner engine setting %s", name)
+		}
+		if gitConfigurationVariable(name) {
+			return fmt.Errorf("workspace environment cannot set %s: the run's Git credential and SSH configuration come from the organization's Git credentials", name)
 		}
 		switch name {
 		case "TF_CLI_ARGS", "TF_DATA_DIR", "TF_WORKSPACE", "TF_CLI_CONFIG_FILE", "TF_LOG",
