@@ -191,35 +191,53 @@ func TestExecute_ConstructedRebuildRunsItsCommand(t *testing.T) {
 	}
 }
 
+// A configuration and a module are captured without .git, and with the content of the files their
+// repository links to.
 func TestExecute_ConfigurationSnapshot(t *testing.T) {
 	const token = "tok-config-0123456789" //nolint:gosec // G101: a test value
-	url, ca, commit := gitServer(t, "oauth2", token)
+	url, ca, _, root := gitServerAt(t, "oauth2", token)
+	work := filepath.Join(root, "work")
+	symlink(t, work, "envs/prod/linked.yml", "../../site.yml")
+	symlink(t, work, "outside", "/etc")
+	gitIn(t, work, "add", ".")
+	commit := commitIn(t, work, "- hosts: linked\n")
+	gitIn(t, work, "push", "-q", filepath.Join(root, "repo.git"), "main")
 	caPEM, err := os.ReadFile(ca) //nolint:gosec // G304: the test server's CA
 	if err != nil {
 		t.Fatal(err)
 	}
-	api := &fakeAPI{arts: runnercontract.WorkItemArtifacts{
-		ContractVersion: runnercontract.Version, JobID: "wi-cfg", Kind: "configuration_snapshot",
-		Clone:  &runnercontract.CloneSource{URL: url, Branch: "main", Username: "oauth2", Token: token},
-		Mirror: &runnercontract.Mirror{CACertificates: string(caPEM)},
-	}}
-	srv := api.serve(t)
-	res := Execute(t.Context(), executor.NewClient(srv.URL, "job-token", "runner"), "wi-cfg", Options{WorkRoot: t.TempDir()})
-	if res.Status != "completed" {
-		t.Fatalf("work item ended %q: %s", res.Status, res.ErrorMessage)
-	}
-	if api.commit != commit {
-		t.Errorf("uploaded at %q, want %s", api.commit, commit)
-	}
-	dir := t.TempDir()
-	if err := executor.ExtractTarGz(bytes.NewReader(api.snapshot), dir); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "site.yml")); err != nil {
-		t.Errorf("the configuration lacks the repository's files: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
-		t.Error("the configuration carries the repository's .git")
+	for _, kind := range []string{"configuration_snapshot", "module_tag_snapshot"} {
+		t.Run(kind, func(t *testing.T) {
+			api := &fakeAPI{arts: runnercontract.WorkItemArtifacts{
+				ContractVersion: runnercontract.Version, JobID: "wi-cfg", Kind: kind,
+				Clone:  &runnercontract.CloneSource{URL: url, Branch: "main", Username: "oauth2", Token: token},
+				Mirror: &runnercontract.Mirror{CACertificates: string(caPEM)},
+			}}
+			srv := api.serve(t)
+			res := Execute(t.Context(), executor.NewClient(srv.URL, "job-token", "runner"), "wi-cfg", Options{WorkRoot: t.TempDir()})
+			if res.Status != "completed" {
+				t.Fatalf("work item ended %q: %s", res.Status, res.ErrorMessage)
+			}
+			if api.commit != commit {
+				t.Errorf("uploaded at %q, want %s", api.commit, commit)
+			}
+			dir := t.TempDir()
+			if err := executor.ExtractTarGz(bytes.NewReader(api.snapshot), dir); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"site.yml", "envs/prod/linked.yml"} {
+				got, err := os.ReadFile(filepath.Join(dir, name)) //nolint:gosec // G304: the test's own directory
+				if err != nil || string(got) != "- hosts: linked\n" {
+					t.Errorf("%s = %q, %v; want the repository's content", name, got, err)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+				t.Error("the configuration carries the repository's .git")
+			}
+			if out := api.output.String(); !strings.Contains(out, `Leaving out the symbolic link "outside"`) {
+				t.Errorf("the output does not name the link that was left out:\n%s", out)
+			}
+		})
 	}
 }
 

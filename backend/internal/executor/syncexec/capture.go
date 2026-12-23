@@ -23,16 +23,16 @@ import (
 // directories, where "." is the whole repository. Git's metadata is never in it, and neither is
 // anything outside root, also when a path reaches either through a symbolic link.
 //
-// With links, the archive also holds the symbolic links that stay inside the repository, before its
-// files, and what they lead to. Each one leads straight to its final target, so the archive needs no
-// other link to follow it. Without links, they are left out.
-func capturePaths(ctx context.Context, root string, paths []string, links bool) ([]byte, error) {
+// The archive also holds the symbolic links that stay inside the repository, before its files, and
+// what they lead to. Each one leads straight to its final target, so the archive needs no other link
+// to follow it.
+func capturePaths(ctx context.Context, root string, paths []string) ([]byte, error) {
 	repo, err := os.OpenRoot(root)
 	if err != nil {
 		return nil, fmt.Errorf("opening the repository: %w", err)
 	}
 	defer func() { _ = repo.Close() }()
-	c := capture{repo: newRepoPaths(repo), keepLinks: links, entries: map[string]fs.FileInfo{}, links: map[string]string{}}
+	c := capture{repo: newRepoPaths(repo), entries: map[string]fs.FileInfo{}, links: map[string]string{}}
 	if err := c.add(ctx, paths); err != nil {
 		return nil, fmt.Errorf("reading the repository: %w", err)
 	}
@@ -45,10 +45,9 @@ func capturePaths(ctx context.Context, root string, paths []string, links bool) 
 
 // capture is what an archive of a repository will hold.
 type capture struct {
-	repo      *repoPaths
-	keepLinks bool
-	entries   map[string]fs.FileInfo // files and directories by their real path
-	links     map[string]string      // symbolic links by their real path, to their target's
+	repo    *repoPaths
+	entries map[string]fs.FileInfo // files and directories by their real path
+	links   map[string]string      // symbolic links by their real path, to their target's
 }
 
 // add takes the files and directories at names, whole, and the links that lead to them. One that does
@@ -87,9 +86,6 @@ func (c *capture) add(ctx context.Context, names []string) error {
 			return err
 		}
 		for _, child := range children {
-			if child.Type()&fs.ModeSymlink != 0 && !c.keepLinks {
-				continue
-			}
 			pending = append(pending, path.Join(real, child.Name()))
 		}
 	}
@@ -100,15 +96,13 @@ func (c *capture) add(ctx context.Context, names []string) error {
 func (c *capture) write(ctx context.Context, w io.Writer) error {
 	gz := gzip.NewWriter(w)
 	tw := tar.NewWriter(gz)
-	if c.keepLinks {
-		for _, name := range slices.Sorted(maps.Keys(c.links)) {
-			target, err := filepath.Rel(filepath.FromSlash(path.Dir(name)), filepath.FromSlash(c.links[name]))
-			if err != nil {
-				return err
-			}
-			if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeSymlink, Name: name, Linkname: filepath.ToSlash(target), Mode: 0o777}); err != nil {
-				return err
-			}
+	for _, name := range slices.Sorted(maps.Keys(c.links)) {
+		target, err := filepath.Rel(filepath.FromSlash(path.Dir(name)), filepath.FromSlash(c.links[name]))
+		if err != nil {
+			return err
+		}
+		if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeSymlink, Name: name, Linkname: filepath.ToSlash(target), Mode: 0o777}); err != nil {
+			return err
 		}
 	}
 	// The order of a walk: a directory, then all it holds, then what follows it.
@@ -122,14 +116,15 @@ func (c *capture) write(ctx context.Context, w io.Writer) error {
 		if name == "." {
 			continue
 		}
-		if err := c.writeEntry(tw, name, c.entries[name]); err != nil {
+		if err := writeEntry(tw, c.repo.root, name, name, c.entries[name]); err != nil {
 			return err
 		}
 	}
 	return errors.Join(tw.Close(), gz.Close())
 }
 
-func (c *capture) writeEntry(tw *tar.Writer, name string, info fs.FileInfo) error {
+// writeEntry writes the file or directory at the real path real to an archive, under name.
+func writeEntry(tw *tar.Writer, repo *os.Root, real, name string, info fs.FileInfo) error {
 	hdr, err := tar.FileInfoHeader(info, "")
 	if err != nil {
 		return err
@@ -142,7 +137,7 @@ func (c *capture) writeEntry(tw *tar.Writer, name string, info fs.FileInfo) erro
 	if err := tw.WriteHeader(hdr); err != nil {
 		return err
 	}
-	f, err := c.repo.root.Open(filepath.FromSlash(name))
+	f, err := repo.Open(filepath.FromSlash(real))
 	if err != nil {
 		return err
 	}
@@ -150,6 +145,10 @@ func (c *capture) writeEntry(tw *tar.Writer, name string, info fs.FileInfo) erro
 	_, err = io.Copy(tw, f)
 	return err
 }
+
+// isGitDir reports whether name is that of Git's metadata, in any spelling a disk that ignores case
+// finds it under.
+func isGitDir(name string) bool { return strings.EqualFold(name, ".git") }
 
 // repoPaths looks up paths of a cloned repository, whose author controls its symbolic links. It
 // remembers what it found, so following many links that lead through each other stays cheap.
@@ -181,6 +180,9 @@ func (r *repoPaths) resolve(name string) (real string, links []string, ok bool) 
 func (r *repoPaths) walk(at, name string) (real string, links []string, ok bool) {
 	real = at
 	for part := range strings.SplitSeq(name, "/") {
+		if isGitDir(part) {
+			return "", nil, false
+		}
 		switch part {
 		case "", ".":
 			continue
@@ -190,8 +192,6 @@ func (r *repoPaths) walk(at, name string) (real string, links []string, ok bool)
 			}
 			real = path.Dir(real)
 			continue
-		case ".git":
-			return "", nil, false
 		}
 		next := path.Join(real, part)
 		linked, known := r.linked[next]

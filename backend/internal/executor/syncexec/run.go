@@ -198,7 +198,7 @@ func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runner
 		if err := cloneInto(); err != nil {
 			return err
 		}
-		data, err := capturePaths(ctx, repo, []string{"."}, false)
+		data, err := captureTree(ctx, repo, arts.Kind, out)
 		if err != nil {
 			return fmt.Errorf("archiving the configuration: %w", err)
 		}

@@ -5,6 +5,7 @@ package syncexec
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -23,14 +24,15 @@ import (
 // conventional Ansible content directories; if the playbook uses constructs we
 // cannot statically resolve (loose task-file includes, vars_files, or Jinja in a
 // role/include reference), it falls back to capturing the whole repository so a
-// cached run never misses a dependency. Returns the tarball bytes and whether the
+// cached run never misses a dependency. The same goes for a playbook that imports
+// more than the walk reads (maxPlaybooks, maxPlaybookBytes). Returns the tarball bytes and whether the
 // whole-repo fallback was used (for logging).
 func BuildPlaybookSnapshot(ctx context.Context, repoDir, playbookPath string) ([]byte, bool, error) {
 	paths, wholeRepo := resolvePlaybookSnapshotPaths(repoDir, playbookPath)
 	if wholeRepo {
 		paths = []string{"."}
 	}
-	data, err := capturePaths(ctx, repoDir, paths, true)
+	data, err := capturePaths(ctx, repoDir, paths)
 	return data, wholeRepo, err
 }
 
@@ -70,6 +72,7 @@ func resolvePlaybookSnapshotPaths(repoDir, playbookPath string) (paths []string,
 	// the playbook that names it, also when another playbook imports that one.
 	rolesByDir := map[string]map[string]struct{}{}
 	visitedPlaybooks := map[string]bool{}
+	var playbookBytes int64
 	var dynamic, loose bool
 
 	set := map[string]struct{}{}
@@ -90,10 +93,15 @@ func resolvePlaybookSnapshotPaths(repoDir, playbookPath string) (paths []string,
 		if visitedPlaybooks[rel] {
 			return
 		}
+		if dynamic || len(visitedPlaybooks) == maxPlaybooks {
+			dynamic = true // the whole repository is captured, so nothing more needs reading
+			return
+		}
 		visitedPlaybooks[rel] = true
 		add(rel) // the playbook file itself
 
-		raw, err := repo.ReadFile(filepath.FromSlash(rel))
+		raw, err := readUpTo(repo, rel, maxPlaybookBytes-playbookBytes)
+		playbookBytes += int64(len(raw))
 		if err != nil {
 			dynamic = true // can't read it - be safe
 			return
@@ -187,6 +195,27 @@ func resolvePlaybookSnapshotPaths(repoDir, playbookPath string) (paths []string,
 	}
 	sort.Strings(paths)
 	return paths, false
+}
+
+// The most playbooks one playbook may import, directly and through each other, and the most their
+// files may take, for its content to be scoped. The repository's author controls both.
+const (
+	maxPlaybooks     = 1000
+	maxPlaybookBytes = 16 << 20
+)
+
+// readUpTo reads a regular file of the repository, and fails on one larger than limit.
+func readUpTo(repo *os.Root, name string, limit int64) ([]byte, error) {
+	f, err := repo.Open(filepath.FromSlash(name))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err == nil && int64(len(raw)) > limit {
+		err = fmt.Errorf("%s is larger than %d bytes", name, limit)
+	}
+	return raw, err
 }
 
 // addConfiguredPaths adds the repository content the ansible.cfg in dir points at. Ansible resolves
