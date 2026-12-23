@@ -18,6 +18,7 @@ import (
 
 	"github.com/michielvha/stackweaver/backend/internal/executor"
 	"github.com/michielvha/stackweaver/backend/internal/executor/cachedesc"
+	"github.com/michielvha/stackweaver/core/models"
 )
 
 // symlink makes a link in the repository, with the directories it is in.
@@ -212,7 +213,7 @@ func TestCapturePaths_FollowsManyLinksOnce(t *testing.T) {
 	// The work is counted in allocations, which a busy host does not change. Following a link once
 	// allocates a few times for each part of its target; the detours are nearly all the parts.
 	allocs := testing.AllocsPerRun(1, func() {
-		if _, err := capturePaths(t.Context(), repo, []string{"."}, true); err != nil {
+		if _, err := capturePaths(t.Context(), repo, []string{"."}); err != nil {
 			t.Error(err)
 		}
 	})
@@ -221,20 +222,19 @@ func TestCapturePaths_FollowsManyLinksOnce(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := capturePaths(ctx, repo, []string{"."}, true); !errors.Is(err, context.Canceled) {
+	if _, err := capturePaths(ctx, repo, []string{"."}); !errors.Is(err, context.Canceled) {
 		t.Errorf("a cancelled capture = %v, want context.Canceled", err)
 	}
 }
 
-// An archive without links holds what a walk of the repository finds, in its order. Git allows names
+// A configuration's archive holds what a walk of the repository finds, in its order. Git allows names
 // that are not valid UTF-8.
-func TestCapturePaths_WithoutLinksIsAWalk(t *testing.T) {
+func TestCaptureTree_IsAWalk(t *testing.T) {
 	repo := t.TempDir()
 	for _, name := range []string{"a/x", "a-b", "a/y/z", "caf\xe9/file", ".git/config", "sub/.git"} {
 		writeFile(t, repo, name, "x")
 	}
-	symlink(t, repo, "a/link", "x")
-	data, err := capturePaths(t.Context(), repo, []string{"."}, false)
+	data, err := captureTree(t.Context(), repo, models.WorkItemConfigurationSnapshot, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}

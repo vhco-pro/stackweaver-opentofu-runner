@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -446,6 +447,44 @@ func TestResolveSnapshotPaths_FindsAnImportedPlaybooksRoleBesideTheOneThatRuns(t
 		if got := slices.Contains(paths, role); got != want {
 			t.Errorf("%s captured = %v, want %v (paths %v)", role, got, want, paths)
 		}
+	}
+}
+
+// The repository's author decides how many playbooks import each other and how large they are. Past a
+// bound the walk stops, and the whole repository is captured.
+func TestResolveSnapshotPaths_BoundsTheImportedPlaybooks(t *testing.T) {
+	chain := func(t *testing.T, repo string, n int) {
+		for i := range n {
+			writeFile(t, repo, fmt.Sprintf("p%d.yml", i), fmt.Sprintf("- import_playbook: p%d.yml\n", i+1))
+		}
+		writeFile(t, repo, fmt.Sprintf("p%d.yml", n), "- hosts: all\n")
+	}
+	large := "- hosts: all\n#" + strings.Repeat("x", 6<<20) + "\n"
+	for _, tt := range []struct {
+		name  string
+		seed  func(t *testing.T, repo string)
+		whole bool
+	}{
+		{"as many as the bound", func(t *testing.T, repo string) { chain(t, repo, maxPlaybooks-1) }, false},
+		{"one more", func(t *testing.T, repo string) { chain(t, repo, maxPlaybooks) }, true},
+		{"files that together are too large", func(t *testing.T, repo string) {
+			writeFile(t, repo, "p0.yml", "- import_playbook: a.yml\n- import_playbook: b.yml\n- import_playbook: c.yml\n")
+			for _, name := range []string{"a.yml", "b.yml", "c.yml"} {
+				writeFile(t, repo, name, large)
+			}
+		}, true},
+		{"the same file imported again", func(t *testing.T, repo string) {
+			writeFile(t, repo, "p0.yml", strings.Repeat("- import_playbook: a.yml\n", 10))
+			writeFile(t, repo, "a.yml", large)
+		}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := t.TempDir()
+			tt.seed(t, repo)
+			if _, whole := resolvePlaybookSnapshotPaths(repo, "p0.yml"); whole != tt.whole {
+				t.Errorf("whole repository = %t, want %t", whole, tt.whole)
+			}
+		})
 	}
 }
 
