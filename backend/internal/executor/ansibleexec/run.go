@@ -548,14 +548,14 @@ func galaxyServerListConfigured(candidates []string) bool {
 	return false
 }
 
-// extractFile unpacks a downloaded tarball into targetDir.
+// extractFile unpacks a downloaded playbook snapshot into targetDir.
 func extractFile(path, targetDir string) error {
 	f, err := os.Open(path) //nolint:gosec // G304: path is inside the job's own work directory
 	if err != nil {
 		return fmt.Errorf("opening snapshot file: %w", err)
 	}
 	defer func() { _ = f.Close() }()
-	return executor.ExtractTarGz(f, targetDir)
+	return executor.ExtractPlaybookSnapshot(f, targetDir)
 }
 
 // streamWriter streams the play's output to the API one line at a time. A line is sent even after

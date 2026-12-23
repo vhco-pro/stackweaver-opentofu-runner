@@ -7,8 +7,10 @@ import (
 	"compress/gzip"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/michielvha/logger"
@@ -29,12 +31,62 @@ var extractLimits = struct {
 	entries: 200_000,
 }
 
+// maxLinkTarget is the longest target of a symbolic link, as Linux bounds it.
+const maxLinkTarget = 4095
+
 // ExtractTarGz unpacks a gzip-compressed tarball read from r into targetDir: a job's configuration,
 // a playbook snapshot or any other archive the executor is served. Every entry name is validated
 // before a path is built from it, and the unpacked size is bounded per file, in total and in
 // entries; an archive over a limit fails the extraction rather than leaving a truncated tree,
 // because a truncated playbook or configuration would run.
+//
+// Symbolic links are left out. ExtractPlaybookSnapshot restores them.
 func ExtractTarGz(r io.Reader, targetDir string) error {
+	return extractTarGz(r, targetDir, nil)
+}
+
+// ExtractPlaybookSnapshot unpacks a playbook snapshot as ExtractTarGz does, and restores the symbolic
+// links it holds. They are made once every file is written, so no file is written through one, and a
+// link that does not lead to something inside targetDir is left out.
+func ExtractPlaybookSnapshot(r io.Reader, targetDir string) error {
+	links := map[string]string{}
+	if err := extractTarGz(r, targetDir, links); err != nil || len(links) == 0 {
+		return err
+	}
+	root, err := os.OpenRoot(targetDir)
+	if err != nil {
+		return fmt.Errorf("opening the extracted snapshot: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+	names := slices.Sorted(maps.Keys(links))
+	for _, name := range names {
+		if err := root.MkdirAll(filepath.Dir(name), 0o750); err != nil {
+			return fmt.Errorf("creating parent directory: %w", err)
+		}
+		if err := root.Symlink(links[name], name); err != nil {
+			return fmt.Errorf("creating symbolic link: %w", err)
+		}
+	}
+	// A link that goes through another can only be judged with all of them in place, and the root
+	// follows none that leaves it.
+	var unusable []string
+	for _, name := range names {
+		if _, err := root.Stat(name); err != nil {
+			unusable = append(unusable, name)
+		}
+	}
+	for _, name := range unusable {
+		logger.Warnf("Leaving out the symbolic link %s: it does not lead to anything inside the snapshot", name)
+		if err := root.Remove(name); err != nil {
+			return fmt.Errorf("removing symbolic link: %w", err)
+		}
+	}
+	return nil
+}
+
+// extractTarGz unpacks an archive's files and directories, and records its symbolic links, name to
+// target, in links unless that is nil.
+func extractTarGz(r io.Reader, targetDir string, links map[string]string) error {
 	gzr, err := gzip.NewReader(r)
 	if err != nil {
 		return fmt.Errorf("creating gzip reader: %w", err)
@@ -81,6 +133,13 @@ func ExtractTarGz(r io.Reader, targetDir string) error {
 		}
 
 		switch header.Typeflag {
+		case tar.TypeSymlink:
+			if links != nil {
+				if len(header.Linkname) > maxLinkTarget {
+					return fmt.Errorf("the target of symbolic link %s is longer than %d bytes", header.Name, maxLinkTarget)
+				}
+				links[safeName] = filepath.FromSlash(header.Linkname)
+			}
 		case tar.TypeDir:
 			if err := os.MkdirAll(target, 0o755); err != nil { //nolint:gosec // archive directory permissions
 				return fmt.Errorf("creating directory: %w", err)

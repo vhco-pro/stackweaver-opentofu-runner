@@ -250,13 +250,33 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
+// ErrFileTooLarge is ReadFromTarGz's error for a file over its limit.
+var ErrFileTooLarge = errors.New("the file is too large")
+
 // ReadFromTarGz reads the files of names (relative paths) that a gzipped tar carries, up to maxBytes
-// each, keyed by the name as given.
+// each, keyed by the name as given. It passes over symbolic links, as executor.ExtractTarGz does.
 func ReadFromTarGz(r io.Reader, names []string, maxBytes int64) (map[string][]byte, error) {
-	want := map[string]string{}
-	for _, n := range names {
-		want[clean(n)] = n
-	}
+	return readTarGz(r, names, maxBytes, false)
+}
+
+// ReadSnapshotFiles reads the files of names that a playbook snapshot carries as ReadFromTarGz does,
+// also through the snapshot's symbolic links, as executor.ExtractPlaybookSnapshot restores them. A
+// snapshot holds its links before its files.
+func ReadSnapshotFiles(r io.Reader, names []string, maxBytes int64) (map[string][]byte, error) {
+	return readTarGz(r, names, maxBytes, true)
+}
+
+// The bounds on a snapshot's links: customers' repositories shape them, and the API follows them.
+const (
+	maxLinkBytes    = 4 << 20 // the names and targets of all links together
+	maxPathBytes    = 4096    // one path, as Linux bounds it
+	maxPathSegments = 10_000  // what following one name may walk
+)
+
+func readTarGz(r io.Reader, names []string, maxBytes int64, follow bool) (map[string][]byte, error) {
+	links := map[string]string{}
+	linkBytes := 0
+	var want map[string][]string // by the path of the file itself; built once the links are read
 	gz, err := gzip.NewReader(r)
 	if err != nil {
 		return nil, fmt.Errorf("reading the archive: %w", err)
@@ -272,22 +292,82 @@ func ReadFromTarGz(r io.Reader, names []string, maxBytes int64) (map[string][]by
 		if err != nil {
 			return nil, fmt.Errorf("reading the archive: %w", err)
 		}
+		if h.Typeflag == tar.TypeSymlink && follow {
+			if linkBytes += len(h.Name) + len(h.Linkname); linkBytes > maxLinkBytes {
+				return nil, fmt.Errorf("the archive's symbolic links take more than %d bytes", maxLinkBytes)
+			}
+			links[clean(h.Name)] = h.Linkname
+			continue
+		}
 		if h.Typeflag != tar.TypeReg {
 			continue
 		}
-		name, ok := want[clean(h.Name)]
-		if !ok {
+		if want == nil {
+			want = map[string][]string{}
+			for _, n := range names {
+				if file, ok := followLinks(links, clean(n)); ok {
+					want[file] = append(want[file], n)
+				}
+			}
+		}
+		wanted := want[clean(h.Name)]
+		if len(wanted) == 0 {
 			continue
 		}
 		if h.Size > maxBytes {
-			return nil, fmt.Errorf("%s is larger than %d bytes", h.Name, maxBytes)
+			return nil, fmt.Errorf("%w: %s, over %d bytes", ErrFileTooLarge, h.Name, maxBytes)
 		}
 		b, err := io.ReadAll(io.LimitReader(tr, maxBytes))
 		if err != nil {
 			return nil, fmt.Errorf("reading %s: %w", h.Name, err)
 		}
-		found[name] = b
+		for _, name := range wanted {
+			found[name] = b
+		}
 	}
+}
+
+// followLinks returns the path name leads to through links, by path to target. It is false for one
+// that leaves the archive, does not end or is over a bound.
+func followLinks(links map[string]string, name string) (string, bool) {
+	rest := []string{name} // the paths still to walk, the next one last
+	at := "."
+	for range maxPathSegments {
+		if len(rest) == 0 {
+			return at, true
+		}
+		last := len(rest) - 1
+		part, more, found := strings.Cut(rest[last], "/")
+		if found {
+			rest[last] = more
+		} else {
+			rest = rest[:last]
+		}
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			if at == "." {
+				return "", false
+			}
+			at = path.Dir(at)
+			continue
+		}
+		next := path.Join(at, part)
+		if len(next) > maxPathBytes {
+			return "", false
+		}
+		target, linked := links[next]
+		switch {
+		case !linked:
+			at = next
+		case path.IsAbs(target):
+			return "", false
+		default:
+			rest = append(rest, target)
+		}
+	}
+	return "", false
 }
 
 func clean(p string) string { return strings.TrimPrefix(path.Clean("/"+p), "/") }

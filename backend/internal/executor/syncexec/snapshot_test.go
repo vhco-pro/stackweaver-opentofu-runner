@@ -89,7 +89,7 @@ func TestBuildPlaybookSnapshot_RoundTrip(t *testing.T) {
 	writeFile(t, repo, "docs/README.md", "unrelated\n")
 	writeFile(t, repo, ".git/config", "[core]\n") // must be excluded
 
-	data, whole, err := BuildPlaybookSnapshot(repo, "site.yml")
+	data, whole, err := BuildPlaybookSnapshot(t.Context(), repo, "site.yml")
 	if err != nil {
 		t.Fatalf("BuildPlaybookSnapshot: %v", err)
 	}
@@ -230,7 +230,7 @@ func TestResolveSnapshotPaths_CarriesWhatAnsibleCfgPointsAt(t *testing.T) {
 // archived returns the regular files of a playbook's snapshot by name.
 func archived(t *testing.T, repo, playbook string) (files map[string]string, whole bool) {
 	t.Helper()
-	data, whole, err := BuildPlaybookSnapshot(repo, playbook)
+	data, whole, err := BuildPlaybookSnapshot(t.Context(), repo, playbook)
 	if err != nil {
 		t.Fatalf("BuildPlaybookSnapshot: %v", err)
 	}
@@ -414,16 +414,17 @@ func TestResolveSnapshotPaths_LooksForARoleOnlyBesideThePlaybookThatAsksForIt(t 
 	}
 }
 
-// The snapshot leaves out an ansible.cfg that is a symbolic link, so what it names does not count.
-func TestResolveSnapshotPaths_IgnoresALinkedAnsibleCfg(t *testing.T) {
+// The play reads an ansible.cfg that is a symbolic link, so what it names is captured. A relative path
+// in it is relative to the link.
+func TestResolveSnapshotPaths_ReadsALinkedAnsibleCfg(t *testing.T) {
 	repo := t.TempDir()
 	writeFile(t, repo, "playbooks/x/site.yml", "- hosts: all\n")
 	writeFile(t, repo, "shared/ansible.cfg", "[defaults]\nroles_path = {{CWD}}\n")
 	if err := os.Symlink("../../shared/ansible.cfg", filepath.Join(repo, "playbooks/x/ansible.cfg")); err != nil {
 		t.Fatal(err)
 	}
-	if _, whole := resolvePlaybookSnapshotPaths(repo, "playbooks/x/site.yml"); whole {
-		t.Error("an ansible.cfg the job does not get forced a capture of the whole repository")
+	if _, whole := resolvePlaybookSnapshotPaths(repo, "playbooks/x/site.yml"); !whole {
+		t.Error("the linked ansible.cfg names the repository root, which was not captured whole")
 	}
 }
 

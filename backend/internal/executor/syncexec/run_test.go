@@ -110,12 +110,12 @@ func TestExecute_PlaybookSnapshotRefusesAPathItCannotHold(t *testing.T) {
 	work := filepath.Join(root, "work")
 	writeFile(t, work, "playbooks/web.yml", "- hosts: all\n")
 	writeFile(t, work, "playbooks/loose.yml", "- hosts: all\n  vars_files: [vars.yml]\n")
-	for link, target := range map[string]string{"link.yml": "playbooks/web.yml", "linked": "playbooks"} {
+	for link, target := range map[string]string{"link.yml": "playbooks/web.yml", "linked": "playbooks", "nowhere.yml": "none.yml", "dir.yml": "playbooks", "out.yml": "../out.yml"} {
 		if err := os.Symlink(target, filepath.Join(work, link)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	gitIn(t, work, "add", "playbooks", "link.yml", "linked")
+	gitIn(t, work, "add", "playbooks", "link.yml", "linked", "nowhere.yml", "dir.yml", "out.yml")
 	gitIn(t, work, "commit", "-q", "-m", "paths")
 	gitIn(t, work, "push", "-q", filepath.Join(root, "repo.git"), "main")
 	caPEM, err := os.ReadFile(ca) //nolint:gosec // G304: the test server's CA
@@ -125,8 +125,11 @@ func TestExecute_PlaybookSnapshotRefusesAPathItCannotHold(t *testing.T) {
 	for _, tt := range []struct{ name, playbook, refusal string }{
 		{"a directory", "playbooks", "is not a file: playbooks"},
 		{"a missing file", "playbooks/none.yml", "not found at path: playbooks/none.yml"},
-		{"a link", "link.yml", "symbolic link"},
-		{"a file under a linked directory, in a capture of the whole repository", "linked/loose.yml", "symbolic link"},
+		{"a link to nothing", "nowhere.yml", "leads to no file of the repository: nowhere.yml"},
+		{"a link out of the repository", "out.yml", "leads to no file of the repository: out.yml"},
+		{"a link to a directory", "dir.yml", "is not a file: dir.yml"},
+		{"a link", "link.yml", ""},
+		{"a file under a linked directory, in a capture of the whole repository", "linked/loose.yml", ""},
 		{"a file under a linked directory, in a scoped capture", "linked/web.yml", ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -141,8 +144,12 @@ func TestExecute_PlaybookSnapshotRefusesAPathItCannotHold(t *testing.T) {
 				if res.Status != "completed" {
 					t.Fatalf("work item ended %q: %s, want a snapshot", res.Status, res.ErrorMessage)
 				}
-				if files := extracted(t, api.snapshot); files[tt.playbook] == "" {
-					t.Errorf("the snapshot holds %v, want the playbook at %s", files, tt.playbook)
+				dir := t.TempDir()
+				if err := executor.ExtractPlaybookSnapshot(bytes.NewReader(api.snapshot), dir); err != nil {
+					t.Fatal(err)
+				}
+				if info, err := os.Stat(filepath.Join(dir, tt.playbook)); err != nil || !info.Mode().IsRegular() {
+					t.Errorf("the job has no playbook at %s: %v", tt.playbook, err)
 				}
 				return
 			}

@@ -3,15 +3,11 @@
 package syncexec
 
 import (
-	"archive/tar"
-	"bytes"
-	"compress/gzip"
+	"context"
 	"fmt"
-	"io"
 	"os"
 	"path"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 
@@ -27,44 +23,34 @@ import (
 // role/include reference), it falls back to capturing the whole repository so a
 // cached run never misses a dependency. Returns the tarball bytes and whether the
 // whole-repo fallback was used (for logging).
-func BuildPlaybookSnapshot(repoDir, playbookPath string) ([]byte, bool, error) {
+func BuildPlaybookSnapshot(ctx context.Context, repoDir, playbookPath string) ([]byte, bool, error) {
 	paths, wholeRepo := resolvePlaybookSnapshotPaths(repoDir, playbookPath)
-	var (
-		data []byte
-		err  error
-	)
 	if wholeRepo {
-		data, err = tarGzDir(repoDir, nil)
-	} else {
-		data, err = tarGzDir(repoDir, paths)
+		paths = []string{"."}
 	}
+	data, err := capturePaths(ctx, repoDir, paths, true)
 	return data, wholeRepo, err
 }
 
-// checkPlaybookFile refuses a playbook path that names no regular file of the repository. A snapshot
-// leaves out symlinks, so the playbook itself may not be one. linkedDir reports whether the path goes
-// through a symlinked directory: a scoped snapshot holds such a file, one of the whole repository not.
-func checkPlaybookFile(repoDir, playbookPath string) (linkedDir bool, err error) {
+// checkPlaybookFile refuses a playbook path that names no file of the repository. The path may go
+// through symbolic links that stay inside the repository.
+func checkPlaybookFile(repoDir, playbookPath string) error {
 	repo, err := os.OpenRoot(repoDir)
 	if err != nil {
-		return false, fmt.Errorf("opening the repository: %w", err)
+		return fmt.Errorf("opening the repository: %w", err)
 	}
 	defer func() { _ = repo.Close() }()
-	info, err := repo.Lstat(filepath.FromSlash(playbookPath))
-	switch {
-	case err != nil:
-		return false, fmt.Errorf("playbook file not found at path: %s", playbookPath)
-	case info.Mode()&os.ModeSymlink != 0:
-		return false, fmt.Errorf("the playbook path is a symbolic link, which a snapshot leaves out: %s", playbookPath)
-	case !info.Mode().IsRegular():
-		return false, fmt.Errorf("the playbook path is not a file: %s", playbookPath)
+	if _, err := repo.Lstat(filepath.FromSlash(playbookPath)); err != nil {
+		return fmt.Errorf("playbook file not found at path: %s", playbookPath)
 	}
-	for dir := path.Dir(playbookPath); dir != "."; dir = path.Dir(dir) {
-		if info, err := repo.Lstat(filepath.FromSlash(dir)); err != nil || !info.IsDir() {
-			return true, nil
-		}
+	real, _, ok := newRepoPaths(repo).resolve(playbookPath)
+	if !ok {
+		return fmt.Errorf("the playbook path is a symbolic link that leads to no file of the repository: %s", playbookPath)
 	}
-	return false, nil
+	if info, err := repo.Lstat(filepath.FromSlash(real)); err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("the playbook path is not a file: %s", playbookPath)
+	}
+	return nil
 }
 
 // resolvePlaybookSnapshotPaths returns the repo-relative paths to include in a
@@ -177,7 +163,7 @@ func resolvePlaybookSnapshotPaths(repoDir, playbookPath string) (paths []string,
 	// The play reads the ansible.cfg of the repository root, else the one next to the playbook, and
 	// that file can point at content anywhere in the repository, such as a roles_path.
 	cfgDir := entryDir
-	if info, err := repo.Lstat("ansible.cfg"); err == nil && info.Mode().IsRegular() {
+	if info, err := repo.Stat("ansible.cfg"); err == nil && info.Mode().IsRegular() {
 		cfgDir = "."
 	}
 	addConfiguredPaths(repo, cfgDir, add)
@@ -198,8 +184,8 @@ func resolvePlaybookSnapshotPaths(repoDir, playbookPath string) (paths []string,
 func addConfiguredPaths(repo *os.Root, dir string, add func(string)) {
 	const cwd = "/<cwd>/" // stands for the working directory; no real path starts with it
 	name := filepath.FromSlash(path.Join(dir, "ansible.cfg"))
-	if info, err := repo.Lstat(name); err != nil || !info.Mode().IsRegular() {
-		return // the snapshot leaves out a symlink, so the job does not read one
+	if info, err := repo.Stat(name); err != nil || !info.Mode().IsRegular() {
+		return
 	}
 	raw, err := repo.ReadFile(name)
 	if err != nil {
@@ -325,158 +311,81 @@ func stringField(m map[string]interface{}, key string) string {
 // with a Galaxy install searches that one for every play (ansibleexec.WithJobSearchPaths). A role of
 // one name can be in more than one of these places, so every match is captured. Roles absent locally
 // are external (Galaxy) and skipped.
+//
+// Ansible also looks for a role's dependencies beside that role's real directory, so those of a
+// linked role are searched there too.
 func resolveRoleDirs(repo *os.Root, entryDir, playbookDir string, roleNames map[string]struct{}, add func(string)) {
 	searchRoots := []string{"roles", path.Join(entryDir, "roles"), path.Join(playbookDir, "roles"), playbookDir}
 
-	resolved := map[string]bool{}
-	var resolve func(name string)
-	resolve = func(name string) {
-		if name == "" || resolved[name] {
-			return
+	type wanted struct{ name, beside string }
+	links := newRepoPaths(repo)
+	var pending []wanted
+	for name := range roleNames {
+		pending = append(pending, wanted{name: name})
+	}
+	named := map[string]bool{}    // names searched for in searchRoots
+	beside := map[wanted]bool{}   // names searched for beside a role that depends on them
+	followed := map[string]bool{} // real role directories whose dependencies are pending or done
+	for len(pending) > 0 {
+		w := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if w.name == "" {
+			continue
 		}
-		resolved[name] = true
-		for _, root := range searchRoots {
-			relDir := path.Join(root, name)
-			info, err := repo.Stat(filepath.FromSlash(relDir))
-			if err != nil || !info.IsDir() {
+		var roots []string
+		if !named[w.name] {
+			named[w.name] = true
+			roots = append(roots, searchRoots...)
+		}
+		if w.beside != "" && !beside[w] {
+			beside[w] = true
+			roots = append(roots, w.beside)
+		}
+		for _, root := range roots {
+			relDir := path.Join(root, w.name)
+			real, _, ok := links.resolve(relDir)
+			if !ok {
+				continue
+			}
+			if info, err := repo.Lstat(filepath.FromSlash(real)); err != nil || !info.IsDir() {
 				continue
 			}
 			add(relDir) // capture the whole role directory
-			// Follow meta dependencies.
-			metaRaw, err := repo.ReadFile(filepath.FromSlash(path.Join(relDir, "meta", "main.yml")))
-			if err != nil {
+			if followed[real] {
 				continue
 			}
-			var meta struct {
-				Dependencies []interface{} `yaml:"dependencies"`
-			}
-			if yaml.Unmarshal(metaRaw, &meta) != nil {
-				continue
-			}
-			for _, dep := range meta.Dependencies {
-				switch d := dep.(type) {
-				case string:
-					resolve(d)
-				case map[string]interface{}:
-					n := stringField(d, "role")
-					if n == "" {
-						n = stringField(d, "name")
-					}
-					resolve(n)
-				}
+			followed[real] = true
+			for _, dep := range roleDependencies(repo, real) {
+				pending = append(pending, wanted{dep, path.Dir(real)})
 			}
 		}
-	}
-
-	for name := range roleNames {
-		resolve(name)
 	}
 }
 
-// tarGzDir builds a gzipped tar of root. When includePaths is nil the whole tree
-// is captured; otherwise only the listed repo-relative paths (files or dirs). Git's
-// metadata is always excluded, and so is everything outside root, also when a listed
-// path reaches either through a symlink.
-func tarGzDir(root string, includePaths []string) ([]byte, error) {
-	repo, err := os.OpenRoot(root)
+// roleDependencies returns the names of the roles that the meta/main.yml in dir depends on.
+func roleDependencies(repo *os.Root, dir string) []string {
+	raw, err := repo.ReadFile(filepath.FromSlash(path.Join(dir, "meta", "main.yml")))
 	if err != nil {
-		return nil, fmt.Errorf("opening the repository: %w", err)
+		return nil
 	}
-	defer func() { _ = repo.Close() }()
-	realRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		return nil, fmt.Errorf("resolving the repository: %w", err)
+	var meta struct {
+		Dependencies []interface{} `yaml:"dependencies"`
 	}
-	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
-	tw := tar.NewWriter(gz)
-
-	writeOne := func(absPath string) error {
-		return filepath.Walk(absPath, func(p string, info os.FileInfo, err error) error {
-			if err != nil {
-				return err
-			}
-			rel, err := filepath.Rel(root, p)
-			if err != nil {
-				return err
-			}
-			rel = filepath.ToSlash(rel)
-			if rel == "." {
-				return nil
-			}
-			// Never capture VCS metadata.
-			if isGitMetadata(rel) {
-				if info.IsDir() {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			// Only regular files and directories; skip symlinks/devices.
-			if !info.Mode().IsRegular() && !info.IsDir() {
-				return nil
-			}
-			hdr, err := tar.FileInfoHeader(info, "")
-			if err != nil {
-				return err
-			}
-			hdr.Name = rel
-			if info.IsDir() {
-				hdr.Name = rel + "/"
-			}
-			if err := tw.WriteHeader(hdr); err != nil {
-				return err
-			}
-			if info.IsDir() {
-				return nil
-			}
-			f, err := repo.Open(filepath.FromSlash(rel))
-			if err != nil {
-				return err
-			}
-			defer func() { _ = f.Close() }()
-			_, err = io.Copy(tw, f) //nolint:gosec // copying repo file into archive
-			return err
-		})
+	if yaml.Unmarshal(raw, &meta) != nil {
+		return nil
 	}
-
-	if includePaths == nil {
-		if err := writeOne(root); err != nil {
-			return nil, fmt.Errorf("failed to archive repo: %w", err)
-		}
-	} else {
-		seen := map[string]bool{}
-		for _, rel := range includePaths {
-			if seen[rel] {
-				continue
+	var names []string
+	for _, dep := range meta.Dependencies {
+		switch d := dep.(type) {
+		case string:
+			names = append(names, d)
+		case map[string]interface{}:
+			n := stringField(d, "role")
+			if n == "" {
+				n = stringField(d, "name")
 			}
-			seen[rel] = true
-			abs := filepath.Join(root, filepath.FromSlash(rel))
-			// What the path really is decides, not how it is spelled.
-			real, err := filepath.EvalSymlinks(abs)
-			if err != nil {
-				continue // path vanished or never existed; skip
-			}
-			realRel, err := filepath.Rel(realRoot, real)
-			if err != nil || !filepath.IsLocal(realRel) || isGitMetadata(filepath.ToSlash(realRel)) {
-				continue
-			}
-			if err := writeOne(abs); err != nil {
-				return nil, fmt.Errorf("failed to archive %s: %w", rel, err)
-			}
+			names = append(names, n)
 		}
 	}
-
-	if err := tw.Close(); err != nil {
-		return nil, fmt.Errorf("failed to close tar writer: %w", err)
-	}
-	if err := gz.Close(); err != nil {
-		return nil, fmt.Errorf("failed to close gzip writer: %w", err)
-	}
-	return buf.Bytes(), nil
-}
-
-// isGitMetadata reports whether a repository-relative path is Git's own, the repository's or a
-// submodule's.
-func isGitMetadata(rel string) bool {
-	return slices.Contains(strings.Split(rel, "/"), ".git")
+	return names
 }
