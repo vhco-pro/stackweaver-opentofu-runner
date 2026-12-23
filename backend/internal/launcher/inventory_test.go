@@ -220,3 +220,100 @@ func TestLauncherReportsInventoryAndEnsuresObjects(t *testing.T) {
 		return len(api.inventory) == 1 && api.inventory[0].Name == "sw-argo"
 	})
 }
+
+// slowCluster is a driver whose cluster API answers nothing until release is closed.
+type slowCluster struct {
+	*fakeDriver
+	release chan struct{}
+}
+
+func (d *slowCluster) Inventory(context.Context) ([]runnercontract.InventoryEntry, error) {
+	<-d.release
+	return []runnercontract.InventoryEntry{{Kind: "ServiceAccount", Name: "sw-late"}}, nil
+}
+
+func (d *slowCluster) Ensure(context.Context, []runnercontract.EnsureObject) error {
+	<-d.release
+	return nil
+}
+
+// A cluster API that does not answer holds no heartbeat back: the API would declare the launcher
+// lost and settle the jobs it still runs. What it read is reported once it answers.
+func TestSlowClusterHoldsNoHeartbeatBack(t *testing.T) {
+	api := newFakeAPI(t, runnercontract.CapabilityJobToken, runnercontract.CapabilityClaimRecovery)
+	api.ensure = []runnercontract.EnsureObject{{Kind: "ServiceAccount", Name: "sw-deploy", PoolID: "pool-1"}}
+	d := &slowCluster{fakeDriver: newFakeDriver("kubernetes"), release: make(chan struct{})}
+	l := New(testConfig(api), d)
+	l.goos = "linux"
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	go func() { _ = l.Run(ctx) }()
+
+	eventually(t, "heartbeats while the cluster does not answer", func() bool {
+		api.mu.Lock()
+		defer api.mu.Unlock()
+		return api.heartbeats >= 3
+	})
+	close(d.release)
+	eventually(t, "the late inventory reported", func() bool {
+		api.mu.Lock()
+		defer api.mu.Unlock()
+		return len(api.inventory) == 1 && api.inventory[0].Name == "sw-late"
+	})
+}
+
+// An inventory whose heartbeat fails goes out with the next one. A full launcher sends plain
+// heartbeats, which are not retried, and so does one waiting for the API's capabilities, as here.
+func TestInventoryOfAFailedHeartbeatIsKept(t *testing.T) {
+	api := newFakeAPI(t)
+	api.failHeartbeats = 1
+	d := &listDriver{fakeDriver: newFakeDriver("kubernetes"), entries: []runnercontract.InventoryEntry{{Name: "sw-a"}}}
+	cfg := testConfig(api)
+	cfg.InventoryInterval = time.Hour
+	l := New(cfg, d)
+	l.goos = "linux"
+	runLauncher(t, l)
+	eventually(t, "the inventory reported twice, once lost", func() bool {
+		api.mu.Lock()
+		defer api.mu.Unlock()
+		return api.inventoryReports >= 2
+	})
+}
+
+// A job offered in the answer that asks for the objects it runs with is placed once they exist.
+func TestPlacementWaitsForTheObjectsAskedFor(t *testing.T) {
+	api := newFakeAPI(t, runnercontract.CapabilityJobToken, runnercontract.CapabilityClaimRecovery)
+	api.ensure = []runnercontract.EnsureObject{{Kind: "ServiceAccount", Name: "sw-deploy", PoolID: "pool-1"}}
+	api.offer(runnercontract.PendingJob{JobID: "run-1", JobType: "tofu_run"})
+	d := &slowCluster{fakeDriver: newFakeDriver("kubernetes"), release: make(chan struct{})}
+	l := New(testConfig(api), d)
+	l.goos = "linux"
+	runLauncher(t, l)
+	eventually(t, "the job claimed", func() bool { _, tokens, _, _ := api.snapshot(); return len(tokens) == 1 })
+	time.Sleep(200 * time.Millisecond)
+	if placed := d.placements(); len(placed) != 0 {
+		t.Fatal("placed before the objects it needs existed")
+	}
+	close(d.release)
+	eventually(t, "the job placed", func() bool { return len(d.placements()) == 1 })
+	d.end("run-1", 0)
+}
+
+// While the cluster does not answer, requests repeated on every heartbeat do not pile up.
+func TestRepeatedObjectRequestsDoNotPileUp(t *testing.T) {
+	d := &objectDriver{fakeDriver: newFakeDriver("kubernetes"), ensured: make(chan []runnercontract.EnsureObject)}
+	l := New(testConfig(newFakeAPI(t)), d)
+	for i := range 20 {
+		l.ensureObjects(t.Context(), []runnercontract.EnsureObject{{Name: fmt.Sprintf("sw-%d", i)}})
+	}
+	if first := <-d.ensured; first[0].Name != "sw-0" {
+		t.Errorf("first created %s", first[0].Name)
+	}
+	if last := <-d.ensured; last[0].Name != "sw-19" {
+		t.Errorf("then created %s, want the newest request", last[0].Name)
+	}
+	<-*l.ensured.Load()
+	if l.nextObjects.Load() != nil {
+		t.Error("a request is left waiting")
+	}
+}

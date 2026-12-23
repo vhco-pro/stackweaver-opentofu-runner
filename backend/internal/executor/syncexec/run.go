@@ -2,7 +2,8 @@
 
 // Package syncexec is the sync executor (#933, D2, decision 18): it runs one work item, a sync of
 // the platform's control plane, in the platform image with the platform identity for the
-// project-update class and no user code. It is the only executor that clones from a VCS host: a
+// project-update class. It starts no program of a repository or an inventory; a plugin configuration
+// may still evaluate templates, so a sync gets no identity its tenant's jobs do not get. It is the only executor that clones from a VCS host: a
 // playbook or configuration snapshot is captured here and every job starts from it. A token or an
 // SSH deploy key is held in memory and handed to git without an argument, an environment variable
 // or a file of the work directory.
@@ -210,12 +211,9 @@ func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runner
 		if err := cloneInto(); err != nil {
 			return err
 		}
-		file, err := within(repo, arts.InventoryPath)
+		file, err := inventoryFile(repo, arts.InventoryPath)
 		if err != nil {
 			return err
-		}
-		if _, err := os.Stat(file); err != nil {
-			return fmt.Errorf("inventory file not found at path: %s", arts.InventoryPath)
 		}
 		// Azure Workload Identity reads the subscription from the environment: the inventory file's
 		// own, else the organization's.
@@ -288,6 +286,86 @@ func within(dir, rel string) (string, error) {
 		return "", fmt.Errorf("refusing the path %q, which leaves its directory", rel)
 	}
 	return path, nil
+}
+
+// inventoryFile is the path of the inventory file rel in the clone repo. ansible-inventory follows
+// links, in the file's own path and in the group_vars and host_vars it reads beside it, so a clone
+// with a link that leaves the repository is refused, as is anything but a regular file and a script.
+func inventoryFile(repo, rel string) (string, error) {
+	file, err := within(repo, rel)
+	if err != nil {
+		return "", err
+	}
+	if r, err := filepath.Rel(repo, file); err != nil || r == ".git" || strings.HasPrefix(r, ".git"+string(filepath.Separator)) {
+		return "", fmt.Errorf("refusing the inventory path %q: .git holds no inventory", rel)
+	}
+	if err := refuseOutsideLinks(repo); err != nil {
+		return "", err
+	}
+	info, err := os.Stat(file)
+	if err != nil {
+		return "", fmt.Errorf("inventory file not found at path: %s", rel)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("the inventory path %s is not a regular file", rel)
+	}
+	if info.Mode()&0o111 != 0 {
+		f, err := os.Open(file) //nolint:gosec // G304: a file of this work item's own clone
+		if err != nil {
+			return "", fmt.Errorf("reading the inventory file: %w", err)
+		}
+		defer func() { _ = f.Close() }()
+		start := make([]byte, 2)
+		if n, _ := io.ReadFull(f, start); n == 2 && string(start) == "#!" {
+			return "", fmt.Errorf("the inventory file %s is a script, which a sync does not run; commit a static inventory or a plugin configuration", rel)
+		}
+	}
+	return file, nil
+}
+
+// refuseOutsideLinks fails when a symbolic link of the clone repo resolves to a path outside it, or
+// into its .git.
+func refuseOutsideLinks(repo string) error {
+	return filepath.WalkDir(repo, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return fmt.Errorf("reading the clone: %w", err)
+		}
+		if d.IsDir() && d.Name() == ".git" {
+			return filepath.SkipDir
+		}
+		if d.Type()&os.ModeSymlink == 0 || insideClone(repo, path) {
+			return nil
+		}
+		// A link to nothing is no way out as long as what it names is in the repository.
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			target, err := os.Readlink(path)
+			if err != nil {
+				return fmt.Errorf("reading the clone: %w", err)
+			}
+			// The directory it names is followed as it stands, ".." after a link included.
+			dir := filepath.Dir(path) + "/" + target[:strings.LastIndex(target, "/")+1]
+			if !filepath.IsAbs(target) && insideClone(repo, dir) {
+				return nil
+			}
+		}
+		rel, _ := filepath.Rel(repo, path)
+		return fmt.Errorf("the symbolic link %s leaves the repository; remove it or point it at a file of the repository", filepath.ToSlash(rel))
+	})
+}
+
+// insideClone reports whether path, once every link in it is followed, is in the clone repo and not
+// in its .git.
+func insideClone(repo, path string) bool {
+	root, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		return false
+	}
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(root, real)
+	return err == nil && filepath.IsLocal(rel) && rel != ".git" && !strings.HasPrefix(rel, ".git"+string(filepath.Separator))
 }
 
 func branchOf(src *runnercontract.CloneSource) string {

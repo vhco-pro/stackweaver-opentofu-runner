@@ -28,13 +28,17 @@ import (
 // separate sources, and there only the "any" setting notices that one of them was skipped.
 const failOnUnparsedSource = "ANSIBLE_INVENTORY_ANY_UNPARSED_IS_FAILED=true"
 
+// enabledInventoryPlugins is Ansible's default list without the script plugin, which runs an
+// executable inventory file as a program. auto still finds the plugin a configuration names.
+const enabledInventoryPlugins = "ANSIBLE_INVENTORY_ENABLED=host_list,auto,yaml,ini,toml"
+
 // InventoryCommandEnv is the environment for an ansible-inventory run whose output will be
 // reconciled into the database: base (ansible.InheritedEnv, never the launcher's whole
-// environment), then the credentials of the source being synced, then failOnUnparsedSource. The
-// order matters, because os/exec keeps the last value of a duplicated key: neither a variable set
-// on the launcher nor one a credential carries can turn the setting back off.
+// environment), then the credentials of the source being synced, then enabledInventoryPlugins and
+// failOnUnparsedSource. The order matters, because os/exec keeps the last value of a duplicated key:
+// neither a variable set on the launcher nor one a credential carries can undo either setting.
 func InventoryCommandEnv(base, credentials []string) []string {
-	return slices.Concat(base, credentials, []string{failOnUnparsedSource})
+	return slices.Concat(base, credentials, []string{enabledInventoryPlugins, failOnUnparsedSource})
 }
 
 // RunAnsibleInventory runs ansible-inventory with args and returns the inventory it printed. The

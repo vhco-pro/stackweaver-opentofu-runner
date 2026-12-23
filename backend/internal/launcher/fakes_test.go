@@ -22,7 +22,7 @@ import (
 // fakeAPI is the runner control plane a launcher talks to.
 type fakeAPI struct {
 	mu sync.Mutex
-	// failHeartbeats makes the next n heartbeats fail after their inventory is taken in, as a
+	// failHeartbeats makes the next n heartbeats that carry an inventory fail after their inventory is taken in, as a
 	// response lost on the way back would; inventoryReports counts every inventory taken in.
 	failHeartbeats   int
 	inventoryReports int
@@ -51,6 +51,7 @@ type fakeAPI struct {
 	failed           map[string]string
 	failedBy         map[string]string // the credential each failure was reported with
 	tokenRefusals    map[string]string // POST /token answers 409 with this reason for the job
+	unplaced         []string          // jobs reported failed as never placed
 	deregistered     bool
 	drain            bool     // the heartbeat answers Drain, as after POST /runners/:id/actions/drain
 	reapRunners      []string // the heartbeat names these lost runners of the pool for reaping
@@ -121,7 +122,7 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.inventory = req.Inventory
 			f.inventoryReports++
 		}
-		if f.failHeartbeats > 0 {
+		if f.failHeartbeats > 0 && req.Inventory != nil {
 			f.failHeartbeats--
 			http.Error(w, "response lost", http.StatusBadGateway)
 			return
@@ -270,6 +271,15 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		if req.Unplaced {
+			// Taken with the launcher's key only, and never for an apply.
+			if r.Header.Get("Authorization") != "Bearer swr-1" || req.Phase == "apply" {
+				w.WriteHeader(http.StatusConflict)
+				writeJSON(map[string]any{"errors": []map[string]string{{"code": runnercontract.ErrorCodeJobAdmitted}}})
+				return
+			}
+			f.unplaced = append(f.unplaced, jobOf(path))
+		}
 		f.failed[jobOf(path)] = req.ErrorMessage
 		f.failedBy[jobOf(path)] = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		writeJSON(map[string]string{"status": "ok"})
@@ -308,6 +318,8 @@ type fakeDriver struct {
 	pingErr  error
 	placeErr error // every Place fails with it when set
 	reattach bool
+	// sharedNetwork is a container driver without a jobs network.
+	sharedNetwork bool
 	// onKill runs when a placement is killed, before its executor exits.
 	onKill  func(job string)
 	reaped  []map[string]string
@@ -322,7 +334,7 @@ func newFakeDriver(name string) *fakeDriver {
 
 func (d *fakeDriver) Name() string { return d.name }
 func (d *fakeDriver) Capabilities() driver.Capabilities {
-	return driver.Capabilities{SupportsReattach: d.reattach}
+	return driver.Capabilities{SupportsReattach: d.reattach, IsolatesNetwork: !d.sharedNetwork}
 }
 func (d *fakeDriver) Ping(context.Context) error { return d.pingErr }
 func (d *fakeDriver) Place(ctx context.Context, req driver.Request) (driver.Placement, error) {

@@ -106,7 +106,8 @@ func (d *InProcess) Ping(context.Context) error { return nil }
 // Place starts the executor for req's engine on a goroutine.
 func (d *InProcess) Place(ctx context.Context, req Request) (Placement, error) {
 	if req.Image != "" && req.Image != d.JobImages[req.Kind] {
-		return Placement{}, fmt.Errorf("%w: the job resolved the image %s, and this pool's launcher runs %s; use a container or Kubernetes pool for a custom run image", ErrImageRefused, req.Image, d.jobImageName(req.Kind))
+		err := fmt.Errorf("%w: the job resolved the image %s, and this pool's launcher runs %s; use a container or Kubernetes pool for a custom run image", ErrImageRefused, req.Image, d.jobImageName(req.Kind))
+		return Placement{}, &JobError{Public: err.Error(), Err: err}
 	}
 	run := d.Executors[req.Kind]
 	if run == nil {

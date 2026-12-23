@@ -52,10 +52,7 @@ func (a *stateAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func executeApply(t *testing.T, runID, script string, prior bool) (Result, *stateAPI) {
 	t.Helper()
 	h := newTofuHarness(t, runID)
-	versioned := filepath.Join(os.Getenv("HOME"), ".tofu-versions", "tofu-"+stubTofuVersion)
-	if err := os.WriteFile(versioned, []byte(applyStub), 0o700); err != nil { //nolint:gosec // G306: the stand-in must be executable
-		t.Fatal(err)
-	}
+	installStub(t, stubTofuVersion, applyStub)
 	if err := os.WriteFile(filepath.Join(h.record, "apply.sh"), []byte(script), 0o600); err != nil {
 		t.Fatal(err)
 	}

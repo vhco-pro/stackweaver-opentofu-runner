@@ -49,13 +49,7 @@ if [ "$1" = plan ]; then for a in "$@"; do case "$a" in -out=*) : > "${a#-out=}"
 if [ "$1" = show ]; then echo '{}'; fi
 exit 0
 `
-	versions := filepath.Join(home, ".tofu-versions")
-	if err := os.MkdirAll(versions, 0o750); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(versions, "tofu-"+version), []byte(script), 0o700); err != nil { //nolint:gosec // G306: the stand-in must be executable
-		t.Fatal(err)
-	}
+	installStub(t, version, script)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/status") {
@@ -65,7 +59,7 @@ exit 0
 	t.Cleanup(srv.Close)
 	c := executor.NewClient(srv.URL, "placeholder-job-token", "runner-1")
 	res, _ := run(t.Context(), c, Job{ID: "envtest", RunType: "plan"},
-		&runnercontract.TofuArtifacts{TofuVersion: version, EnvironmentVars: map[string]string{"TF_VAR_region": "eu-west-1"}}, Options{Console: io.Discard})
+		&runnercontract.TofuArtifacts{TofuVersion: version, EnvironmentVars: map[string]string{"TF_VAR_region": "eu-west-1", "HOME": home}}, Options{Console: io.Discard})
 	exitCode, output, err := res.ExitCode, res.Output, res.Err
 	if err != nil || exitCode != 0 {
 		t.Fatalf("run = %d, %v (output %q)", exitCode, err, output)
@@ -88,6 +82,15 @@ exit 0
 		check("tofu "+sub+" environment", string(data))
 		if !strings.Contains(string(data), "TF_VAR_region=eu-west-1\n") {
 			t.Errorf("tofu %s was not handed the run's own TF_VAR_region", sub)
+		}
+		// The launcher's home is every job's in this process, so a run gets one of its own.
+		_, rest, _ := strings.Cut("\n"+string(data), "\nHOME=")
+		jobHome, _, _ := strings.Cut(rest, "\n")
+		if jobHome == "" || jobHome == home {
+			t.Errorf("tofu %s ran with HOME %q, want the job's own", sub, jobHome)
+		}
+		if _, err := os.Stat(jobHome); !os.IsNotExist(err) { //nolint:gosec // G703: the path the test's own stand-in recorded
+			t.Errorf("the job's home %s outlived the job (%v)", jobHome, err)
 		}
 	}
 }

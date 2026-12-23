@@ -9,8 +9,8 @@ import (
 )
 
 // The Azure federated token is written to a file of the job and named by
-// AZURE_FEDERATED_TOKEN_FILE, which the Azure SDKs and azure.azcollection's workload identity read;
-// the token variable stays for the azcollection modules that take it directly.
+// AZURE_FEDERATED_TOKEN_FILE, which the Azure SDKs and azure.azcollection's workload identity read
+// (from 3.17.0, the first release with either variable). The token itself leaves the environment.
 func TestMaterializeAzureFederatedToken(t *testing.T) {
 	dir := t.TempDir()
 	env := map[string]string{"AZURE_CLIENT_ID": "c", "AZURE_FEDERATED_TOKEN": "header.payload.sig"}
@@ -24,8 +24,8 @@ func TestMaterializeAzureFederatedToken(t *testing.T) {
 	if data, err := os.ReadFile(path); err != nil || string(data) != "header.payload.sig" { //nolint:gosec // the test's own directory
 		t.Fatalf("token file = %q (%v)", data, err)
 	}
-	if env["AZURE_FEDERATED_TOKEN"] != "header.payload.sig" {
-		t.Error("the token variable was removed")
+	if _, left := env["AZURE_FEDERATED_TOKEN"]; left {
+		t.Error("the token itself stays in the environment")
 	}
 
 	// A file the environment already names (AKS workload identity) is left alone.

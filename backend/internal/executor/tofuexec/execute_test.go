@@ -169,13 +169,7 @@ func newTofuHarness(t *testing.T, runID string) *tofuHarness {
 	t.Setenv("HOME", home)
 	t.Setenv("STUB_RECORD", record)
 	t.Setenv("STUB_RUN", runID)
-	versions := filepath.Join(home, ".tofu-versions")
-	if err := os.MkdirAll(versions, 0o750); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(versions, "tofu-"+stubTofuVersion), []byte(stubTofu), 0o700); err != nil { //nolint:gosec // G306: the stand-in must be executable
-		t.Fatal(err)
-	}
+	installStub(t, stubTofuVersion, stubTofu)
 	api := &fakeTofuAPI{artifacts: runnercontract.TofuArtifacts{
 		JobID: runID, ContractVersion: runnercontract.Version, TofuVersion: stubTofuVersion, ConfigTarball: configTarball(t),
 	}}

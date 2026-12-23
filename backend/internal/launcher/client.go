@@ -309,13 +309,18 @@ func (c *Client) Fail(ctx context.Context, jobID, message string, expected ...ru
 // FailWith retries the same failure payload. A committed acknowledgement or coded terminal
 // refusal retires delivery without replacing an outcome already stored by the API.
 func (c *Client) FailWith(ctx context.Context, jobID, token, message string, expected ...runnercontract.JobTokenRequest) error {
-	if token == "" {
-		token = c.token()
-	}
-	request := runnercontract.JobCompleteRequest{RunnerID: c.RunnerID(), Status: "failed", ExitCode: 1, ErrorMessage: message}
+	request := runnercontract.JobCompleteRequest{ErrorMessage: message}
 	if len(expected) > 0 {
 		request.Attempt, request.Phase = expected[0].Attempt, expected[0].Phase
 	}
+	return c.fail(ctx, jobID, token, request)
+}
+
+func (c *Client) fail(ctx context.Context, jobID, token string, request runnercontract.JobCompleteRequest) error {
+	if token == "" {
+		token = c.token()
+	}
+	request.RunnerID, request.Status, request.ExitCode = c.RunnerID(), "failed", 1
 	return c.control(ctx, "failure report", func(attempt context.Context) error {
 		status, err := c.callStatus(attempt, http.MethodPost, "/api/v2/runner/jobs/"+jobID+"/complete", token, request, nil, 0, true)
 		if status == http.StatusOK || terminalRefusal(err) {

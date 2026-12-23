@@ -315,6 +315,39 @@ func TestRoleVerifier_KeysTheArchiveByTheTagsCommit(t *testing.T) {
 	}
 }
 
+// A version is a plain version or tag. Anything a path or a git ref pattern would interpret is
+// refused before the source is asked, and what is fetched stays in the verifier's directory.
+func TestGalaxyVerifiersRefuseAVersionThatIsNone(t *testing.T) {
+	const commit = "0123456789abcdef0123456789abcdef01234567"
+	asked := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked = true
+		_, _ = w.Write([]byte(`{"results":[{"github_user":"u","github_repo":"r"}]}`))
+	}))
+	t.Cleanup(srv.Close)
+	servers := []GalaxyServer{{URL: srv.URL + "/api/"}}
+	role := &RoleVerifier{Servers: servers, Git: fakeGit{commit: commit}, ArchiveURL: func(_, _, _ string) string { return srv.URL }}
+	collection := &CollectionVerifier{Servers: servers}
+	for _, version := range []string{"", "..", "1..2", "../x", "[/../../x]", "v*", "1.0?", `a\b`, "-x", "1 0", "1\n", "release/1.0"} {
+		root := t.TempDir()
+		dir := filepath.Join(root, "a", "scratch")
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		for name, v := range map[string]Verifier{"role": role, "collection": collection} {
+			if _, err := v.Verify(t.Context(), runnercontract.CacheEntry{Name: "acme.web", Version: version}, dir); err == nil {
+				t.Errorf("%s version %q was accepted", name, version)
+			}
+		}
+		if outside, _ := os.ReadDir(root); len(outside) != 1 {
+			t.Errorf("version %q left files outside the scratch directory: %v", version, outside)
+		}
+	}
+	if asked {
+		t.Error("the server was asked for a version that is none")
+	}
+}
+
 // gitFixture is a local repository with one commit that serves any commit by SHA.
 func gitFixture(t *testing.T) (repo, commit string) {
 	t.Helper()

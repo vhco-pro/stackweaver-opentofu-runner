@@ -69,3 +69,20 @@ func TestRunRefusesANonLinuxHost(t *testing.T) {
 		t.Errorf("Run on windows = %v, want the Linux-only refusal", err)
 	}
 }
+
+// Under strict hosted isolation the container driver needs a jobs network: without one its jobs
+// share the engine's default bridge.
+func TestStrictRefusesTheContainerDriverWithoutAJobsNetwork(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		d := newFakeDriver(driver.NameContainer)
+		d.sharedNetwork = shared
+		l := New(Config{Hosted: true, Strict: true, VerifyTransparencyLog: true}, d)
+		if err := l.checkConfig(); (err != nil) != shared {
+			t.Errorf("shared network %t: %v", shared, err)
+		}
+		l.cfg.Strict = false
+		if err := l.checkConfig(); err != nil {
+			t.Errorf("not strict, shared network %t: %v", shared, err)
+		}
+	}
+}

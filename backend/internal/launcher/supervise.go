@@ -4,9 +4,12 @@ package launcher
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/michielvha/stackweaver/backend/internal/launcher/driver"
@@ -33,6 +36,8 @@ type supervised struct {
 	// unreportable is a recovered placement without the identity a job token needs: recovery holds
 	// its capacity but can never report how it ended, so the sweep still removes it.
 	unreportable bool
+	// unplaced marks the failure to report as the launcher's own: the job never ran.
+	unplaced bool
 }
 
 func (l *Launcher) watch(ctx context.Context, s *supervised, timeout time.Duration) {
@@ -159,12 +164,20 @@ func (l *Launcher) ended(ctx context.Context, s *supervised, exit driver.Exit, e
 	reason := ""
 	switch {
 	case err != nil:
-		reason = fmt.Sprintf("the launcher lost the job's placement: %v", err)
+		reason = l.failureReason(s.jobID, "the launcher lost the job's placement", err)
 	case exit.Code == exitCompleted || exit.Code == exitFailed || exit.Code == exitStopped:
 	default:
 		reason = fmt.Sprintf("the job's process ended with exit code %d without reporting", exit.Code)
-		if exit.Reason != "" {
-			reason += " (" + exit.Reason + ")"
+		detail := exit.Reason
+		if l.cfg.Strict && detail != "" {
+			// A word such as OOMKilled or ErrImagePull is the job's to know, the cluster's text is not.
+			l.client.logf("Job %s: %s (%s)", s.jobID, reason, detail)
+			if detail, _, _ = strings.Cut(detail, ":"); !exitWord.MatchString(detail) {
+				detail = ""
+			}
+		}
+		if detail != "" {
+			reason += " (" + detail + ")"
 		}
 	}
 	if reason != "" {
@@ -199,6 +212,25 @@ func (l *Launcher) stopAll(_ context.Context) {
 	}
 }
 
+// exitWord is a status reason such as OOMKilled.
+var exitWord = regexp.MustCompile(`\A[A-Za-z]{1,40}\z`)
+
+// failureReason is what a job's organization is told about a failure of its placement. Under strict
+// hosted isolation the engine's or cluster's own words, which name the operator's objects, stay in
+// the launcher's log under a reference. A failure the job's settings caused says which.
+func (l *Launcher) failureReason(jobID, what string, err error) string {
+	var own *driver.JobError
+	if !l.cfg.Strict {
+		return what + ": " + err.Error()
+	}
+	if errors.As(err, &own) {
+		what += ": " + own.Public
+	}
+	ref := strings.ToLower(rand.Text()[:10])
+	l.client.logf("Job %s, reference %s: %s: %v", jobID, ref, what, err)
+	return what + "; the launcher's log has the reason under reference " + ref
+}
+
 // deliverFailure retains capacity and the exact payload until delivery, terminal refusal or the
 // worker's hard deadline. Each delivery window has a fresh budget after acquisition has ended.
 //
@@ -208,11 +240,23 @@ func (l *Launcher) stopAll(_ context.Context) {
 // attempt.
 func (l *Launcher) deliverFailure(ctx context.Context, s *supervised, reason string) {
 	for ctx.Err() == nil {
-		err := l.client.FailWith(ctx, s.jobID, s.token, reason, s.expected)
+		// Only the launcher can say that a job never ran, so it says so with its own key.
+		token := s.token
+		if s.unplaced {
+			token = ""
+		}
+		err := l.client.fail(ctx, s.jobID, token, runnercontract.JobCompleteRequest{
+			Attempt: s.expected.Attempt, Phase: s.expected.Phase, ErrorMessage: reason, Unplaced: s.unplaced,
+		})
 		if err == nil {
 			return
 		}
 		l.client.logf("Reporting job %s failed: %v", s.jobID, err)
+		if s.unplaced && jobAdmitted(err) {
+			// Not returned to its pool, an apply or a last attempt: it failed.
+			s.unplaced = false
+			continue
+		}
 		if s.token == "" && jobAdmitted(err) {
 			tok, terr := l.client.JobToken(ctx, s.jobID, s.expected)
 			switch {

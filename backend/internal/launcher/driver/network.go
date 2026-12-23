@@ -20,6 +20,11 @@ import (
 // with the AWS IPv6 endpoints in fd00:ec2::/64 and GCP's in fd20:ce::/64.
 var MetadataCIDRs = []string{"169.254.0.0/16", "fd00:ec2::/64", "fd20:ce::/64"}
 
+// PrivateCIDRs are the private address ranges: RFC 1918, the carrier-grade NAT range and IPv6 unique
+// local addresses. Under strict hosted isolation no job reaches them but for the allowed endpoints,
+// so the operator's own network does not have to be named range by range.
+var PrivateCIDRs = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7"}
+
 // AlwaysDenyCIDRs are refused to every job in every network mode, host-identity included (D5):
 // Azure's platform address, behind which sit the WireServer, the HostGAPlugin and the platform DNS.
 // No job needs it: a job resolves names through the engine's resolver (Docker's embedded resolver,
@@ -40,8 +45,8 @@ type NetworkPolicy struct {
 	// DenyOtherNetworks denies the subnet of every other network on the engine too: the platform's
 	// Compose services and anything else running beside the launcher. Nothing else has to name what
 	// a job may not reach through a port the host publishes: the rules refuse every connection the
-	// host rewrote, on any network. The list covers a network's own addresses, and a placement adds
-	// the networks that appeared since (closeNewNetworks) (D5).
+	// host rewrote, on any network. The list covers a network's own addresses, and a placement brings
+	// it up to date (restoreFirewall) (D5).
 	DenyOtherNetworks bool
 	// FirewallImage runs the one-shot rule writer on a rootful engine; it needs iptables for
 	// Docker's iptables backend and nft for every other engine.
@@ -167,12 +172,63 @@ func (d *Container) EnsureNetwork(ctx context.Context, pol NetworkPolicy) (bool,
 		return false, fmt.Errorf("inspecting the jobs network %s: %w", pol.Name, err)
 	}
 	d.Network = pol.Name
-	net, err := e.network(ctx, pol.Name)
-	if err != nil {
-		return false, err
-	}
+	d.fw = nil
 	if rootless {
 		return false, nil
+	}
+	fw := &jobsFirewall{pol: pol, backend: backend, podman: podman}
+	if err := d.programFirewall(ctx, fw, false); err != nil {
+		return false, err
+	}
+	d.fw = fw
+	return true, nil
+}
+
+// jobsFirewall is what EnsureNetwork wrote to the host firewall, kept to write it again.
+type jobsFirewall struct {
+	pol     NetworkPolicy
+	backend firewallBackend
+	podman  bool
+
+	mu sync.Mutex
+	// checked is when the last successful check began.
+	checked time.Time
+}
+
+// restoreFirewall makes the jobs network's rules current before a job is placed, and while jobs
+// run: a firewall reload or a configuration run on the host can remove them at any time, and a
+// network that appeared on the engine since has to be denied as well. A job is not placed if that
+// fails, and the next placement tries again. Placements that waited for one another share a check
+// that began after they asked.
+func (d *Container) restoreFirewall(ctx context.Context) error {
+	fw := d.fw
+	if fw == nil {
+		return nil
+	}
+	asked := time.Now()
+	fw.mu.Lock()
+	defer fw.mu.Unlock()
+	if fw.checked.After(asked) {
+		return nil
+	}
+	began := time.Now()
+	if err := d.programFirewall(ctx, fw, true); err != nil {
+		return fmt.Errorf("restoring the jobs network's firewall: %w", err)
+	}
+	fw.checked = began
+	return nil
+}
+
+// programFirewall writes the jobs network's rules for the engine's networks as they are now. With
+// keepCurrent it leaves rules that are already in place alone on the iptables backend, where every
+// write replaces a table Docker writes too. An nftables table is our own, so writing it again
+// disturbs nothing.
+func (d *Container) programFirewall(ctx context.Context, fw *jobsFirewall, keepCurrent bool) error {
+	e := d.engine()
+	pol := fw.pol
+	net, err := e.network(ctx, pol.Name)
+	if err != nil {
+		return fmt.Errorf("inspecting the jobs network %s: %w", pol.Name, err)
 	}
 	var subnets []string
 	for _, c := range net.IPAM.Config {
@@ -181,110 +237,25 @@ func (d *Container) EnsureNetwork(ctx context.Context, pol NetworkPolicy) (bool,
 		}
 	}
 	if len(subnets) == 0 {
-		return false, fmt.Errorf("the jobs network %s has no subnet", pol.Name)
+		return fmt.Errorf("the jobs network %s has no subnet", pol.Name)
 	}
-	var others []string
 	if pol.DenyOtherNetworks {
-		if others, err = e.subnetsExcept(ctx, pol.Name); err != nil {
-			return false, fmt.Errorf("listing the engine's networks: %w", err)
+		others, err := e.subnetsExcept(ctx, pol.Name)
+		if err != nil {
+			return fmt.Errorf("listing the engine's networks: %w", err)
 		}
-		pol.Deny = append(append([]string{}, pol.Deny...), others...)
+		pol.Deny = slices.Concat(pol.Deny, others)
 	}
 	var script string
-	if backend == firewallIPTables {
-		script, err = FirewallScript(pol, subnets, gateways(net))
+	if fw.backend == firewallIPTables {
+		script, err = FirewallScript(pol, subnets, gateways(net), keepCurrent)
 	} else {
-		script, err = NFTablesScript(pol, subnets, gateways(net), podman)
+		script, err = NFTablesScript(pol, subnets, gateways(net), fw.podman)
 	}
-	if err != nil {
-		return false, err
-	}
-	if err := d.runFirewall(ctx, pol.FirewallImage, script); err != nil {
-		return false, err
-	}
-	d.fw = nil
-	if pol.DenyOtherNetworks {
-		known := make(map[string]bool, len(others))
-		for _, s := range others {
-			known[s] = true
-		}
-		d.fw = &jobsFirewall{network: pol.Name, backend: backend, image: pol.FirewallImage, known: known}
-	}
-	return true, nil
-}
-
-// jobsFirewall is what EnsureNetwork wrote for a network that denies the engine's other networks.
-type jobsFirewall struct {
-	network string
-	backend firewallBackend
-	image   string
-
-	mu sync.Mutex
-	// known are the subnets the rules deny by address.
-	known map[string]bool
-}
-
-// closeNewNetworks denies the subnets of the networks that appeared since the rules were written,
-// before a job is placed. The rules already refuse what a host port forwards to any network, and
-// the engine's own isolation refuses the rest of a network whose bridge it knows; this reaches what
-// neither can name, such as a network with a bridge of its own on Podman, or a network Docker
-// leaves routable. A job is not placed if that fails, and the next placement tries again.
-func (d *Container) closeNewNetworks(ctx context.Context) error {
-	fw := d.fw
-	if fw == nil {
-		return nil
-	}
-	fw.mu.Lock()
-	defer fw.mu.Unlock()
-	subnets, err := d.engine().subnetsExcept(ctx, fw.network)
-	if err != nil {
-		return fmt.Errorf("listing the engine's networks: %w", err)
-	}
-	var fresh []string
-	for _, s := range subnets {
-		if !fw.known[s] {
-			fresh = append(fresh, s)
-		}
-	}
-	if len(fresh) == 0 {
-		return nil
-	}
-	script, err := denySubnetsScript(fw.backend, fw.network, fresh)
 	if err != nil {
 		return err
 	}
-	if err := d.runFirewall(ctx, fw.image, script); err != nil {
-		return fmt.Errorf("denying the networks that appeared on the engine: %w", err)
-	}
-	for _, s := range fresh {
-		fw.known[s] = true
-	}
-	return nil
-}
-
-// denySubnetsScript appends denials of subnets to the jobs network's rules. The chains end in their
-// denials, so the allowed endpoints stay ahead of these, and nothing is flushed: the rules stay in
-// force for the jobs running while it happens.
-func denySubnetsScript(backend firewallBackend, network string, subnets []string) (string, error) {
-	var b strings.Builder
-	b.WriteString("set -e\n")
-	for _, s := range subnets {
-		p, err := netip.ParsePrefix(s)
-		if err != nil {
-			return "", fmt.Errorf("parsing the subnet %q: %w", s, err)
-		}
-		p = p.Masked()
-		chain := chainName(network)
-		switch {
-		case backend == firewallNFTables:
-			fmt.Fprintf(&b, "nft add rule inet %s jobs %s daddr %s reject\n", nftTableName(network), nftAddr(p.Addr()), p)
-		case p.Addr().Is4():
-			fmt.Fprintf(&b, "iptables -C %[1]s -d %[2]s -j REJECT 2>/dev/null || iptables -A %[1]s -d %[2]s -j REJECT\n", chain, p)
-		default:
-			fmt.Fprintf(&b, "if ip6tables -L %[1]s >/dev/null 2>&1; then ip6tables -C %[1]s -d %[2]s -j REJECT 2>/dev/null || ip6tables -A %[1]s -d %[2]s -j REJECT; fi\n", chain, p)
-		}
-	}
-	return b.String(), nil
+	return d.runFirewall(ctx, pol.FirewallImage, script)
 }
 
 func gateways(n networkState) []string {
@@ -366,8 +337,8 @@ func parseJobsRules(pol NetworkPolicy, subnets, gateways []string) (jobsRules, e
 }
 
 // FirewallScript is the shell script that programs the jobs network's rules on Docker's iptables
-// backend: one chain per network, flushed and refilled so it is idempotent, jumped to from
-// DOCKER-USER for traffic from the network's subnets. Allowed API endpoints come first and are
+// backend: one chain per network, replaced in one transaction so the jobs already running are
+// never without it, jumped to from DOCKER-USER for traffic from the network's subnets. Allowed API endpoints come first and are
 // accepted outright, past Docker's inter-container drop, so an API on the jobs network stays
 // reachable; they match the connection's original destination (conntrack), so an API container
 // behind a port the host publishes, whose connection Docker's DNAT has already rewritten to the
@@ -382,7 +353,10 @@ func parseJobsRules(pol NetworkPolicy, subnets, gateways []string) (jobsRules, e
 // would let a job reach every port the host publishes, a dev or single-VM install's database
 // among them. There only the allowed endpoints pass; everything else a job opens to the host is
 // refused (AC21).
-func FirewallScript(pol NetworkPolicy, subnets, gateways []string) (string, error) {
+//
+// With keepCurrent the script first compares the host's chains and jumps with the ones it would
+// write, rule by rule, and writes nothing when they are all there.
+func FirewallScript(pol NetworkPolicy, subnets, gateways []string, keepCurrent bool) (string, error) {
 	r, err := parseJobsRules(pol, subnets, gateways)
 	if err != nil {
 		return "", err
@@ -423,41 +397,119 @@ func FirewallScript(pol NetworkPolicy, subnets, gateways []string) (string, erro
 	for _, p := range r.deny {
 		add(fmt.Sprintf("-A %s -d %s -j REJECT", chain, p), p.Addr())
 	}
+	families := []iptablesFamily{newIPTablesFamily("iptables", chain, inChain, v4, in4, r.subnets, netip.Addr.Is4)}
+	if len(v6) > 0 {
+		families = append(families, newIPTablesFamily("ip6tables", chain, inChain, v6, in6, r.subnets, netip.Addr.Is6))
+	}
 	var b strings.Builder
 	b.WriteString("set -e\n")
 	b.WriteString(staleRulesFunctions)
+	if keepCurrent {
+		b.WriteString("sw_rules_current() {\n")
+		for _, f := range families {
+			f.guard(&b, f.check, "return 1")
+		}
+		b.WriteString("}\nif sw_rules_current; then exit 0; fi\n")
+	}
 	// We keep no nftables table on this backend: one on the network's subnet is another network's.
 	for _, s := range r.subnets {
 		fmt.Fprintf(&b, "sw_drop_stale_tables %s ''\n", s)
 	}
-	write := func(tool string, rules, inRules []string, family func(netip.Prefix) bool) {
-		for _, c := range []struct {
-			name, from string
-			rules      []string
-		}{{chain, "DOCKER-USER", rules}, {inChain, "INPUT", inRules}} {
-			fmt.Fprintf(&b, "%s -N %s 2>/dev/null || true\n%s -F %s\n", tool, c.name, tool, c.name)
-			// Replies to what a job may open (and the API's answers to it) pass; the denials below
-			// apply to new connections only.
-			fmt.Fprintf(&b, "%s -A %s -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n", tool, c.name)
-			for _, rule := range c.rules {
-				fmt.Fprintf(&b, "%s %s\n", tool, rule)
-			}
-			for _, s := range r.subnets {
-				if !family(s) {
-					continue
-				}
-				fmt.Fprintf(&b, "sw_drop_stale_jumps %s %s %s %s\n", tool, c.from, s, c.name)
-				fmt.Fprintf(&b, "%s -C %s -s %s -j %s 2>/dev/null || %s -I %s -s %s -j %s\n", tool, c.from, s, c.name, tool, c.from, s, c.name)
-			}
-		}
-	}
-	write("iptables", v4, in4, func(p netip.Prefix) bool { return p.Addr().Is4() })
-	if len(v6) > 0 {
-		b.WriteString("if command -v ip6tables >/dev/null && ip6tables -L DOCKER-USER >/dev/null 2>&1; then\n")
-		write("ip6tables", v6, in6, func(p netip.Prefix) bool { return p.Addr().Is6() })
-		b.WriteString("fi\n")
+	for _, f := range families {
+		f.guard(&b, f.write, "echo 'the jobs network carries IPv6 and the host has no IPv6 DOCKER-USER chain' >&2; exit 1")
 	}
 	return b.String(), nil
+}
+
+// iptablesFamily is what one of iptables and ip6tables holds for a jobs network.
+type iptablesFamily struct {
+	tool    string
+	subnets []netip.Prefix
+	chains  []iptablesChain
+}
+
+// iptablesChain is a chain of ours, the chain that jumps to it, and its rules (-A NAME ...).
+type iptablesChain struct {
+	name, from string
+	rules      []string
+}
+
+func newIPTablesFamily(tool, chain, inChain string, rules, inRules []string, subnets []netip.Prefix, is func(netip.Addr) bool) iptablesFamily {
+	f := iptablesFamily{tool: tool}
+	for _, s := range subnets {
+		if is(s.Addr()) {
+			f.subnets = append(f.subnets, s)
+		}
+	}
+	for _, c := range []iptablesChain{{chain, "DOCKER-USER", rules}, {inChain, "INPUT", inRules}} {
+		// Replies to what a job may open (and the API's answers to it) pass; the denials after it
+		// apply to new connections only.
+		c.rules = append([]string{fmt.Sprintf("-A %s -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT", c.name)}, c.rules...)
+		f.chains = append(f.chains, c)
+	}
+	return f
+}
+
+// guard writes body, for IPv6 only where the host has Docker's IPv6 chain. Where it has none and
+// the jobs network carries IPv6, nothing would judge that traffic, so refuse runs instead.
+func (f iptablesFamily) guard(b *strings.Builder, body func(*strings.Builder), refuse string) {
+	if f.tool != "ip6tables" {
+		body(b)
+		return
+	}
+	b.WriteString("if command -v ip6tables >/dev/null && ip6tables -L DOCKER-USER >/dev/null 2>&1; then\n")
+	body(b)
+	if len(f.subnets) > 0 {
+		b.WriteString("else " + refuse + "\n")
+	}
+	b.WriteString("fi\n")
+}
+
+// check returns 1 from the function it is written into unless every jump and every rule is there
+// and the chains hold nothing else but denials. A denial of a network that is gone does no harm, and
+// neither does another order of the same rules: the accepts name replies and the allowed endpoints
+// only, so any order opens nothing more. Leaving both alone keeps writes to Docker's table rare.
+func (f iptablesFamily) check(b *strings.Builder) {
+	if len(f.subnets) > 0 {
+		fmt.Fprintf(b, "%s -C FORWARD -j DOCKER-USER 2>/dev/null || return 1\n", f.tool)
+	}
+	for _, c := range f.chains {
+		for _, s := range f.subnets {
+			fmt.Fprintf(b, "%s -C %s -s %s -j %s 2>/dev/null || return 1\n", f.tool, c.from, s, c.name)
+		}
+		accepts := 0
+		for _, rule := range c.rules {
+			if !strings.HasSuffix(rule, " -j REJECT") {
+				accepts++
+			}
+		}
+		fmt.Fprintf(b, "[ \"$(%s -S %s 2>/dev/null | grep '^-A ' | grep -vcE ' -j REJECT( --reject-with [a-z0-9-]+)?$')\" = %d ] || return 1\n", f.tool, c.name, accepts)
+		for _, rule := range c.rules {
+			fmt.Fprintf(b, "%s -C %s 2>/dev/null || return 1\n", f.tool, strings.TrimPrefix(rule, "-A "))
+		}
+	}
+}
+
+// write replaces both chains in one transaction, then adds the jumps that are missing. Docker's own
+// jump to DOCKER-USER is not ours to restore: without it the rules judge nothing, so write fails.
+func (f iptablesFamily) write(b *strings.Builder) {
+	if len(f.subnets) > 0 {
+		fmt.Fprintf(b, "%s -C FORWARD -j DOCKER-USER 2>/dev/null || { echo 'the host no longer sends forwarded traffic through DOCKER-USER; restart Docker to restore its rules' >&2; exit 1; }\n", f.tool)
+	}
+	fmt.Fprintf(b, "%s_restore <<'SW_JOBS_RULES'\n*filter\n", f.tool)
+	for _, c := range f.chains {
+		fmt.Fprintf(b, ":%s - [0:0]\n", c.name)
+	}
+	for _, c := range f.chains {
+		b.WriteString(strings.Join(c.rules, "\n") + "\n")
+	}
+	b.WriteString("COMMIT\nSW_JOBS_RULES\n")
+	for _, c := range f.chains {
+		for _, s := range f.subnets {
+			fmt.Fprintf(b, "sw_drop_stale_jumps %s %s %s %s\n", f.tool, c.from, s, c.name)
+			fmt.Fprintf(b, "%[1]s -C %[2]s -s %[3]s -j %[4]s 2>/dev/null || %[1]s -I %[2]s -s %[3]s -j %[4]s\n", f.tool, c.from, s, c.name)
+		}
+	}
 }
 
 // nftTableName is the nftables table of one jobs network, in the inet and the bridge family.
@@ -692,7 +744,8 @@ sw_drop_stale_tables() {
 // (iptables-nft on most current distributions, iptables-legacy on some), and the writer's image
 // carries its own default, which need not match: the launcher image's `iptables` is the legacy
 // variant, the OpenTofu job image's the nftables one. With neither holding the chain the plain
-// names stay, as before.
+// names stay, as before. A variant's restore tool carries its name: iptables-nft-restore. Without
+// --noflush it would empty every other chain on the host.
 const iptablesVariantPrelude = `sw_iptables_variant() {
   for v in "$1-nft" "$1-legacy"; do
     if command -v "$v" >/dev/null 2>&1 && "$v" -S DOCKER-USER >/dev/null 2>&1; then echo "$v"; return; fi
@@ -703,6 +756,8 @@ SW_IPTABLES=$(sw_iptables_variant iptables)
 SW_IP6TABLES=$(sw_iptables_variant ip6tables)
 iptables() { command "$SW_IPTABLES" "$@"; }
 ip6tables() { command "$SW_IP6TABLES" "$@"; }
+iptables_restore() { command "$SW_IPTABLES-restore" --noflush; }
+ip6tables_restore() { command "$SW_IP6TABLES-restore" --noflush; }
 `
 
 // runFirewall runs script in a one-shot container on the host network with NET_ADMIN: the only

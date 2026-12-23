@@ -186,6 +186,14 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	if err != nil {
 		return failed("", err)
 	}
+	home, removeHome, err := executor.JobHome("")
+	if err != nil {
+		return failed("", err)
+	}
+	defer removeHome()
+	if home != "" {
+		vars["HOME"] = home
+	}
 
 	varFile, err := writeTFVars(secrets, arts)
 	if err != nil {

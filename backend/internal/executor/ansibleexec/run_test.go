@@ -598,11 +598,26 @@ func TestRunAnsiblePlaybook_InstallsGalaxyRequirements(t *testing.T) {
 
 	workDir := run.workDir
 	env := strings.Split(stubs.read(t, "env"), "\n")
+	// The launcher's home is every job's in this process, so a play gets one of its own, and no
+	// plugin path under any home.
+	home, _ := envValue(strings.Split(stubs.read(t, "full_env"), "\n"), "HOME")
+	if home == "" || home == os.Getenv("HOME") {
+		t.Errorf("ansible-playbook ran with HOME %q, want the job's own", home)
+	}
+	if got, _ := envValue(env, "ANSIBLE_HOME"); got != filepath.Join(home, ".ansible") {
+		t.Errorf("ANSIBLE_HOME = %q, want it under the job's home %s", got, home)
+	}
+	if got, _ := envValue(env, "ANSIBLE_CALLBACK_PLUGINS"); strings.Contains(got, "~") {
+		t.Errorf("ANSIBLE_CALLBACK_PLUGINS = %q names a home directory", got)
+	}
+	if _, err := os.Stat(home); !os.IsNotExist(err) {
+		t.Errorf("the job's home %s outlived the job (%v)", home, err)
+	}
 	wantCollections := filepath.Join(workDir, "galaxy", "collections") + ":" + filepath.Join(workDir, "repo", "collections") + ":/opt/site/collections"
 	if got, _ := envValue(env, "ANSIBLE_COLLECTIONS_PATH"); got != wantCollections {
 		t.Errorf("ansible-playbook saw ANSIBLE_COLLECTIONS_PATH = %q, want %q", got, wantCollections)
 	}
-	wantRoles := filepath.Join(workDir, "galaxy", "roles") + ":" + filepath.Join(workDir, "repo", "roles") + ":~/.ansible/roles:/usr/share/ansible/roles:/etc/ansible/roles"
+	wantRoles := filepath.Join(workDir, "galaxy", "roles") + ":" + filepath.Join(workDir, "repo", "roles") + ":/usr/share/ansible/roles:/etc/ansible/roles"
 	if got, _ := envValue(env, "ANSIBLE_ROLES_PATH"); got != wantRoles {
 		t.Errorf("ansible-playbook saw ANSIBLE_ROLES_PATH = %q, want %q", got, wantRoles)
 	}

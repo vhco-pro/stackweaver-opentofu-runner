@@ -448,3 +448,53 @@ func TestResolveSnapshotPaths_FindsAnImportedPlaybooksRoleBesideTheOneThatRuns(t
 		}
 	}
 }
+
+// A snapshot holds the repository's own files: a role or playbook named by a path that leaves the
+// clone, or reached through a link that does, is not followed.
+func TestBuildPlaybookSnapshot_StaysInsideTheClone(t *testing.T) {
+	const secret = "outside-the-clone"
+	for name, playbook := range map[string]string{
+		"role path":       "- hosts: all\n  roles: [\"../../outside\"]\n",
+		"include_role":    "- hosts: all\n  tasks:\n    - include_role: {name: \"../../outside\"}\n",
+		"meta dependency": "- hosts: all\n  roles: [web]\n",
+		"linked parent":   "- hosts: all\n  roles: [\"linked/outside\"]\n",
+		"import_playbook": "- import_playbook: ../outside/play.yml\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			parent := t.TempDir()
+			repo := filepath.Join(parent, "repo")
+			writeFile(t, parent, "outside/secret", secret)
+			writeFile(t, parent, "outside/play.yml", "- hosts: all\n")
+			writeFile(t, repo, "site.yml", playbook)
+			writeFile(t, repo, "roles/web/meta/main.yml", "dependencies:\n  - role: ../../outside\n")
+			if err := os.Symlink(parent, filepath.Join(repo, "roles", "linked")); err != nil {
+				t.Fatal(err)
+			}
+			data, _, err := BuildPlaybookSnapshot(t.Context(), repo, "site.yml")
+			if err != nil {
+				return // refused is as good
+			}
+			gz, err := gzip.NewReader(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tr := tar.NewReader(gz)
+			for {
+				hdr, err := tr.Next()
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, err := io.ReadAll(tr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !filepath.IsLocal(hdr.Name) || strings.Contains(string(body), secret) {
+					t.Errorf("the snapshot holds %s", hdr.Name)
+				}
+			}
+		})
+	}
+}

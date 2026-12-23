@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/url"
 	"time"
 
 	"github.com/michielvha/stackweaver/core/runnercontract"
@@ -129,6 +130,9 @@ type Request struct {
 	// Image is the job image and Digest its resolved digest, when known.
 	Image  string
 	Digest string
+	// RunImage says Image is the job's own choice, also when it names the launcher's job image: its
+	// failures are then the job's, not the launcher's.
+	RunImage bool
 	// Command is the executor's command line inside the image; drivers that run no image ignore it.
 	Command []string
 	// Env is the executor's whole environment (launcher.ExecutorEnv), carrying the job token.
@@ -188,6 +192,44 @@ type Exit struct {
 
 // ErrNotFound is returned for a placement that no longer exists.
 var ErrNotFound = errors.New("placement not found")
+
+// UnavailableError is a placement failure of the driver's engine or cluster rather than of the job:
+// the same job can be placed by another launcher, or by this one later. A failure the job itself
+// causes, such as a run image that cannot be pulled, is never one, because the launcher stops
+// asking for work after it and no job may bring that about.
+type UnavailableError struct {
+	Err error
+	// MayRun is set when the last step of a placement got no answer, so the executor may have started
+	// after all: the job must not be given to another launcher.
+	MayRun bool
+}
+
+func (e *UnavailableError) Error() string { return e.Err.Error() }
+func (e *UnavailableError) Unwrap() error { return e.Err }
+
+// JobError is a placement failure the job's own settings cause, such as its run image. Public is
+// what its organization may read anywhere; Err can carry the engine's own words.
+type JobError struct {
+	Public string
+	Err    error
+}
+
+func (e *JobError) Error() string { return e.Err.Error() }
+func (e *JobError) Unwrap() error { return e.Err }
+
+// unavailableIf wraps err as an UnavailableError when is holds for it.
+func unavailableIf(err error, is func(error) bool) error {
+	if err == nil || !is(err) {
+		return err
+	}
+	return &UnavailableError{Err: err}
+}
+
+// unreachable reports whether err is a request that got no answer from the engine or cluster API.
+func unreachable(err error) bool {
+	var ue *url.Error
+	return errors.As(err, &ue) && !errors.Is(err, context.Canceled)
+}
 
 // ErrStopUnconfirmed is returned when an executor may still be running.
 var ErrStopUnconfirmed = errors.New("job stop could not be confirmed")
