@@ -295,6 +295,11 @@ func DriverFromEnv(ctx context.Context, b Binary, cfg Config, getenv func(string
 		if cfg.Strict && truthy(getenv(EnvAllowRoot)) {
 			return nil, errors.New(EnvAllowRoot + " is refused under strict hosted isolation (STACKWEAVER_HOSTED_STRICT): a hosted job never runs as root")
 		}
+		if user := strings.TrimSpace(getenv(EnvJobUser)); user != "" && !truthy(getenv(EnvAllowRoot)) {
+			if _, err := driver.NonRootUser(user); err != nil {
+				return nil, fmt.Errorf("%s: %w", EnvJobUser, err)
+			}
+		}
 		d := &driver.Container{
 			Socket:       firstOf(getenv(EnvSocket), "/var/run/docker.sock"),
 			JobImages:    cfg.JobImages,
@@ -331,11 +336,7 @@ func DriverFromEnv(ctx context.Context, b Binary, cfg Config, getenv func(string
 		}
 		if network := strings.TrimSpace(getenv(EnvNetwork)); network != "" {
 			pol := driver.NetworkPolicy{Name: network, FirewallImage: cfg.FirewallImage, DenyOtherNetworks: true, AllowMetadata: d.HostIdentity}
-			for _, c := range strings.Split(getenv(EnvDenyCIDRs), ",") {
-				if c = strings.TrimSpace(c); c != "" {
-					pol.Deny = append(pol.Deny, c)
-				}
-			}
+			pol.Deny = deniedCIDRs(getenv(EnvDenyCIDRs), cfg.Strict)
 			allow, err := allowedEndpoints(ctx, apiEndpoint(ctx, cfg.ServerURL), getenv(EnvAllowTCP))
 			if err != nil {
 				return nil, err
@@ -344,6 +345,9 @@ func DriverFromEnv(ctx context.Context, b Binary, cfg Config, getenv func(string
 			programmed, err := d.EnsureNetwork(ctx, pol)
 			if err != nil {
 				return nil, fmt.Errorf("preparing the jobs network: %w", err)
+			}
+			if !programmed && cfg.Strict {
+				return nil, fmt.Errorf("strict hosted isolation (STACKWEAVER_HOSTED_STRICT) needs a firewalled jobs network, and a rootless engine cannot firewall %s", network)
 			}
 			if !programmed {
 				logger.Warnf("The jobs network %s is not firewalled on this engine (rootless): jobs refuse to start where a metadata address is reachable", network)
@@ -372,11 +376,7 @@ func DriverFromEnv(ctx context.Context, b Binary, cfg Config, getenv func(string
 			}
 			o.RunAsUser = uid
 		}
-		for _, c := range strings.Split(getenv(EnvClusterCIDRs), ",") {
-			if c = strings.TrimSpace(c); c != "" {
-				o.ClusterCIDRs = append(o.ClusterCIDRs, c)
-			}
-		}
+		o.ClusterCIDRs = deniedCIDRs(getenv(EnvClusterCIDRs), cfg.Strict)
 		if v := strings.TrimSpace(getenv(EnvKeepFailedFor)); v != "" {
 			keep, err := time.ParseDuration(v)
 			if err != nil {
@@ -388,6 +388,21 @@ func DriverFromEnv(ctx context.Context, b Binary, cfg Config, getenv func(string
 	default:
 		return nil, fmt.Errorf("%s=%q is not a driver this launcher has (inprocess, container, kubernetes)", EnvDriver, name)
 	}
+}
+
+// deniedCIDRs are the ranges of raw, a comma-separated list, that no job reaches, and under strict
+// hosted isolation the private ranges as well: the allowed endpoints stay the way in.
+func deniedCIDRs(raw string, strict bool) []string {
+	var out []string
+	for _, c := range strings.Split(raw, ",") {
+		if c = strings.TrimSpace(c); c != "" {
+			out = append(out, c)
+		}
+	}
+	if strict {
+		out = append(out, driver.PrivateCIDRs...)
+	}
+	return out
 }
 
 // apiEndpoint is the API's address:port as a job reaches it, when the server URL names an IP.

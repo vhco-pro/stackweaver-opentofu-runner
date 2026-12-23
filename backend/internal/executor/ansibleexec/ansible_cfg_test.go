@@ -45,14 +45,14 @@ func TestPrependAnsiblePath(t *testing.T) {
 			env:  []string{"PATH=/usr/bin"},
 			key:  "ANSIBLE_COLLECTIONS_PATH",
 			dirs: []string{staged, local},
-			want: staged + ":" + local + ":~/.ansible/collections:/usr/share/ansible/collections",
+			want: staged + ":" + local + ":/usr/share/ansible/collections",
 		},
 		{
 			name: "empty collections path counts as unset",
 			env:  []string{"ANSIBLE_COLLECTIONS_PATH="},
 			key:  "ANSIBLE_COLLECTIONS_PATH",
 			dirs: []string{staged},
-			want: staged + ":~/.ansible/collections:/usr/share/ansible/collections",
+			want: staged + ":/usr/share/ansible/collections",
 		},
 		{
 			name: "roles path set on the host is kept after the job's dirs",
@@ -66,7 +66,7 @@ func TestPrependAnsiblePath(t *testing.T) {
 			env:  nil,
 			key:  "ANSIBLE_ROLES_PATH",
 			dirs: []string{"/job/galaxy/roles", "/job/repo/roles"},
-			want: "/job/galaxy/roles:/job/repo/roles:~/.ansible/roles:/usr/share/ansible/roles:/etc/ansible/roles",
+			want: "/job/galaxy/roles:/job/repo/roles:/usr/share/ansible/roles:/etc/ansible/roles",
 		},
 		{
 			name: "the last assignment is the one in effect, and empty dirs are skipped",
@@ -106,8 +106,8 @@ func TestWithJobSearchPaths(t *testing.T) {
 	const (
 		stagedCollections  = "/job/galaxy/collections"
 		stagedRoles        = "/job/galaxy/roles"
-		defaultCollections = "~/.ansible/collections:/usr/share/ansible/collections"
-		defaultRoles       = "~/.ansible/roles:/usr/share/ansible/roles:/etc/ansible/roles"
+		defaultCollections = "/usr/share/ansible/collections"
+		defaultRoles       = "/usr/share/ansible/roles:/etc/ansible/roles"
 		cfgWithBothPaths   = "[defaults]\ncollections_path = vendor/collections\nroles_path = vendor/roles:/opt/shared/roles\n"
 	)
 	// A ~/.ansible.cfg on the machine running the tests must not decide the outcome.

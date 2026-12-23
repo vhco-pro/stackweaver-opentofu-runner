@@ -131,6 +131,15 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		toolEnv = append(toolEnv, k+"="+v)
 	}
 
+	home, removeHome, err := executor.JobHome(root)
+	if err != nil {
+		return failed("Failed to create the job's home directory: " + err.Error())
+	}
+	defer removeHome()
+	if home != "" {
+		toolEnv = append(toolEnv, "HOME="+home, "ANSIBLE_HOME="+filepath.Join(home, ".ansible"))
+	}
+
 	// Prepare the exact capture assigned by the control plane.
 	repoDir := workDir
 	checkoutDir := filepath.Join(workDir, "repo")
@@ -410,6 +419,12 @@ func playEnv(ctx context.Context, arts *runnercontract.AnsibleArtifacts, secretD
 	}
 	for k, v := range cloud {
 		env = append(env, k+"="+v)
+	}
+	// The job's own home, when it has one, wins over a variable of the job.
+	for _, name := range []string{"HOME", "ANSIBLE_HOME"} {
+		if v := envLookup(toolEnv, name); v != "" {
+			env = append(env, name+"="+v)
+		}
 	}
 	if unlabeledVaultFile != "" {
 		env = append(env, "ANSIBLE_VAULT_PASSWORD_FILE="+unlabeledVaultFile)

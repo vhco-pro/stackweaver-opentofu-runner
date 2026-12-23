@@ -35,14 +35,33 @@ func sum(b []byte) string {
 func platform() string { return runtime.GOOS + "_" + runtime.GOARCH }
 
 // tofuZip is a release zip holding the stand-in engine.
-func tofuZip(t *testing.T) []byte {
+func tofuZip(t *testing.T) []byte { t.Helper(); return tofuZipOf(t, stubTofu) }
+
+func tofuZipOf(t *testing.T, script string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
 	w, _ := zw.CreateHeader(&zip.FileHeader{Name: "tofu", Method: zip.Deflate})
-	_, _ = w.Write([]byte(stubTofu))
+	_, _ = w.Write([]byte(script))
 	_ = zw.Close()
 	return buf.Bytes()
+}
+
+// installStub installs script as this process's own OpenTofu version, as an earlier job's download
+// leaves it: a file merely put in the home directory is never run.
+func installStub(t *testing.T, version, script string) {
+	t.Helper()
+	// A directory that does not exist, so it goes to the test's HOME whatever the host allows.
+	t.Cleanup(tofu.SetInstallDir(filepath.Join(t.TempDir(), "none")))
+	zipPath := filepath.Join(t.TempDir(), "tofu.zip")
+	if err := os.WriteFile(zipPath, tofuZipOf(t, script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path, err := tofu.InstallZip(version, zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(path) })
 }
 
 // configWithLock is a configuration whose lock file pins the given providers.

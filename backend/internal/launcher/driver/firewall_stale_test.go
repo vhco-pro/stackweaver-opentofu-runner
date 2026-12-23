@@ -24,11 +24,27 @@ case "$1" in
   awk -v r="$rule" '!done && $0 == r { done = 1; next } 1' "$STUB_DIR/iptables" >"$STUB_DIR/iptables.new"
   mv "$STUB_DIR/iptables.new" "$STUB_DIR/iptables"
   echo "iptables -D $*" >>"$STUB_DIR/log" ;;
+-C) shift; grep -qxF -- "-A $*" "$STUB_DIR/iptables" ;;
+-I)
+  shift; echo "-A $*" >>"$STUB_DIR/iptables"; echo "iptables -I $*" >>"$STUB_DIR/log" ;;
 -F|-X)
   echo "iptables $*" >>"$STUB_DIR/log"
   if [ "$1" = -X ]; then grep -vE -- "^-[AN] $2( |\$)" "$STUB_DIR/iptables" >"$STUB_DIR/iptables.new"; mv "$STUB_DIR/iptables.new" "$STUB_DIR/iptables"; fi ;;
 *) exit 2 ;;
 esac
+`
+	// iptables-restore --noflush: a chain declared is emptied, then the rules are appended.
+	stubIPTablesRestore = `#!/bin/sh
+[ "$1" = --noflush ] || exit 2
+while IFS= read -r line; do
+  case "$line" in
+  :*) c=${line#:}; c=${c%% *}
+    grep -vE -- "^-[AN] $c( |\$)" "$STUB_DIR/iptables" >"$STUB_DIR/iptables.new"; mv "$STUB_DIR/iptables.new" "$STUB_DIR/iptables"
+    echo "-N $c" >>"$STUB_DIR/iptables" ;;
+  -A*) echo "$line" >>"$STUB_DIR/iptables" ;;
+  esac
+done
+echo "iptables-restore" >>"$STUB_DIR/log"
 `
 	stubNFT = `#!/bin/sh
 [ "$1" = -a ] && shift
@@ -56,7 +72,11 @@ func staleStubs(t *testing.T, iptables string, chains map[string]string) string 
 	if err := os.MkdirAll(filepath.Join(dir, "nft"), 0o755); err != nil { //nolint:gosec // G301: a test directory
 		t.Fatal(err)
 	}
-	for name, body := range map[string]string{"iptables": stubIPTables, "nft": stubNFT} {
+	for name, body := range map[string]string{
+		"iptables": stubIPTables, "iptables-nft": stubIPTables, "iptables-nft-restore": stubIPTablesRestore, "nft": stubNFT,
+		// Never the host's own.
+		"iptables-legacy": "#!/bin/sh\nexit 1\n", "ip6tables": "#!/bin/sh\nexit 1\n", "ip6tables-nft": "#!/bin/sh\nexit 1\n", "ip6tables-legacy": "#!/bin/sh\nexit 1\n",
+	} {
 		if err := os.WriteFile(filepath.Join(dir, "bin", name), []byte(body), 0o755); err != nil { //nolint:gosec // G306: a test stub that must be executable
 			t.Fatal(err)
 		}
@@ -194,7 +214,7 @@ func TestStaleTablesAreRemovedForTheSubnetOnly(t *testing.T) {
 func TestFirewallScriptsReplaceStaleRulesFirst(t *testing.T) {
 	pol := NetworkPolicy{Name: "jobs"}
 	chain, table := chainName("jobs"), nftTableName("jobs")
-	ipt, err := FirewallScript(pol, []string{"10.1.0.0/24"}, []string{"10.1.0.1"})
+	ipt, err := FirewallScript(pol, []string{"10.1.0.0/24"}, []string{"10.1.0.1"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,6 +240,61 @@ func TestFirewallScriptsReplaceStaleRulesFirst(t *testing.T) {
 	} {
 		if at := ruleIndex(nft, drop); at < 0 || strings.Index(nft, drop) > apply {
 			t.Errorf("%q is missing or follows the ruleset:\n%s", drop, nft)
+		}
+	}
+}
+
+// Rules that are all in place are left alone; whatever is missing or added brings all of them back,
+// and nothing else on the host changes.
+func TestFirewallScriptRestoresWhatIsMissing(t *testing.T) {
+	const foreign = "-A DOCKER-USER -s 10.9.0.0/24 -j RETURN"
+	dir := staleStubs(t, "-A FORWARD -j DOCKER-USER\n-N DOCKER-USER\n"+foreign+"\n", nil)
+	script, err := FirewallScript(NetworkPolicy{Name: "jobs", AllowTCP: []string{"10.5.0.1:8022"}}, []string{"10.1.0.0/24"}, []string{"10.1.0.1"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script = iptablesVariantPrelude + script
+	rules := func() string {
+		b, err := os.ReadFile(filepath.Join(dir, "iptables")) //nolint:gosec // G304: the test's own temporary directory
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+		slices.Sort(lines)
+		return strings.Join(lines, "\n")
+	}
+	if got := runStale(t, dir, script); len(got) != 3 || got[0] != "iptables-restore" {
+		t.Fatalf("first run changed %q, want the chains and two jumps", got)
+	}
+	want := rules()
+	if !strings.Contains(want, foreign) {
+		t.Fatalf("a rule of the host's own is gone:\n%s", want)
+	}
+	if got := runStale(t, dir, script); len(got) != 0 {
+		t.Fatalf("with every rule in place the script changed %q", got)
+	}
+	chain := chainName("jobs")
+	// A denial left from a network that is gone is no reason to write.
+	runStale(t, dir, "iptables -I "+chain+" -d 10.77.0.0/16 -j REJECT\n")
+	if got := runStale(t, dir, script); len(got) != 0 {
+		t.Fatalf("with one denial more the script changed %q", got)
+	}
+	runStale(t, dir, "iptables -D "+chain+" -d 10.77.0.0/16 -j REJECT\n")
+	for name, drift := range map[string]string{
+		"no DOCKER-USER jump": "iptables -D DOCKER-USER -s 10.1.0.0/24 -j " + chain,
+		"no INPUT jump":       "iptables -D INPUT -s 10.1.0.0/24 -j " + chain + "-IN",
+		"one denial gone":     "iptables -D " + chain + " -d 169.254.0.0/16 -j REJECT",
+		"a rule added":        "iptables -I " + chain + " -j ACCEPT",
+		"a commented rule":    "iptables -I " + chain + " -m comment --comment '\"x -j REJECT\"' -j ACCEPT",
+		"chain gone":          "iptables -X " + chain + "-IN",
+	} {
+		runStale(t, dir, drift+"\n")
+		if rules() == want {
+			t.Fatalf("%s: the drift changed nothing", name)
+		}
+		runStale(t, dir, script)
+		if got := rules(); got != want {
+			t.Errorf("%s: rules =\n%s\nwant\n%s", name, got, want)
 		}
 	}
 }

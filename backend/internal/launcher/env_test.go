@@ -80,3 +80,23 @@ func TestExecutorEnvLeavesPathToTheJobImage(t *testing.T) {
 		t.Errorf("executor env = %v, want the rest of the base list kept", env)
 	}
 }
+
+// The launcher's own cloud identity stays behind: its variables name files of the launcher's pod,
+// and a job's identity is its binding's or its organization's. A name the operator lists is passed.
+func TestExecutorEnvLeavesTheLaunchersIdentityBehind(t *testing.T) {
+	environ := []string{
+		"AWS_ROLE_ARN=arn:aws:iam::1:role/launcher", "AWS_WEB_IDENTITY_TOKEN_FILE=/var/run/token", "AZURE_FEDERATED_TOKEN_FILE=/var/run/azure",
+		"AWS_REGION=eu-west-1", "AZURE_CLIENT_ID=shared", "STACKWEAVER_RUN_ENV_PASSTHROUGH=AZURE_CLIENT_ID",
+	}
+	env := ExecutorEnv(environ, ExecutorInvocation{ServerURL: "https://api", JobID: "run-1"})
+	for _, gone := range environ[:3] {
+		if slices.Contains(env, gone) {
+			t.Errorf("the executor is handed the launcher's %s", gone)
+		}
+	}
+	for _, kept := range environ[3:5] {
+		if !slices.Contains(env, kept) {
+			t.Errorf("the executor's environment lacks %s", kept)
+		}
+	}
+}

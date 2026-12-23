@@ -202,10 +202,19 @@ type Launcher struct {
 	activeClaims      []runnercontract.ActiveClaim
 	claimsAvailable   bool
 	startupPlacements []driver.Placement
-	// lastInventory is when the job namespace's inventory was last reported.
+	// collecting is held while the job namespace's inventory is read, and guards lastInventory, when
+	// it was last read; inventory is what was read and not reported yet.
+	collecting    atomic.Bool
 	lastInventory time.Time
-	done          chan struct{} // a job ended: capacity is free
-	wg            sync.WaitGroup
+	inventory     atomic.Pointer[[]runnercontract.InventoryEntry]
+	// gate holds work back while the driver cannot place any.
+	gate placementGate
+	// ensured is closed once the objects the API last asked for are created or refused.
+	ensured atomic.Pointer[chan struct{}]
+	// nextObjects is the request that waits to be created.
+	nextObjects atomic.Pointer[[]runnercontract.EnsureObject]
+	done        chan struct{} // a job ended: capacity is free
+	wg          sync.WaitGroup
 }
 
 // New builds a launcher placing through d.
@@ -410,6 +419,9 @@ func (l *Launcher) reapOrphans(ctx context.Context, r Reaper, found orphans) {
 // checkConfig refuses what the deployment forbids: hosted.strict allows neither the in-process
 // driver nor the host-identity network (AC72, AC22).
 func (l *Launcher) checkConfig() error {
+	if l.cfg.Strict && l.driver.Name() == driver.NameContainer && !l.driver.Capabilities().IsolatesNetwork {
+		return errors.New("strict hosted isolation (STACKWEAVER_HOSTED_STRICT) needs a jobs network: set " + EnvNetwork + ", or every job shares the engine's default bridge with the others and with the host's containers")
+	}
 	if l.cfg.Strict && l.driver.Name() == driver.NameInProcess {
 		return errors.New("strict hosted isolation (STACKWEAVER_HOSTED_STRICT) forbids the in-process driver: a hosted launcher places every job in a container or pod")
 	}
@@ -523,6 +535,7 @@ func (l *Launcher) loop(ctx context.Context) {
 		if !l.apiReady.Load() || !l.startupReady.Load() || !l.driverAccepting() {
 			free = 0
 		}
+		free = l.gate.allow(free)
 		state := runnercontract.HeartbeatRequest{Status: "online", CurrentJobs: current, AvailableCapacity: free}
 		if state.CurrentJobs > 0 {
 			state.Status = "busy"
@@ -537,6 +550,10 @@ func (l *Launcher) loop(ctx context.Context) {
 			// Full, or waiting for the API: a plain heartbeat keeps the runner online, then wait
 			// for a job to end or the next beat.
 			resp, err = l.client.Heartbeat(ctx, state, 0)
+		}
+		if err != nil && state.Inventory != nil {
+			// Not reported: the next heartbeat carries it, unless a newer one was read.
+			l.inventory.CompareAndSwap(nil, &state.Inventory)
 		}
 		if err == nil {
 			l.lastBeat.Store(time.Now().UnixNano())
@@ -606,6 +623,7 @@ func (l *Launcher) claim(parent context.Context, offer runnercontract.PendingJob
 		}
 	}
 	l.inflight[offer.JobID] = s
+	l.gate.enter()
 	l.wg.Add(1)
 	l.mu.Unlock()
 	go func() {
@@ -636,6 +654,8 @@ func validOffer(offer runnercontract.PendingJob) bool {
 }
 
 func (l *Launcher) acquire(ctx context.Context, offer runnercontract.PendingJob, s *supervised) {
+	left := sync.OnceFunc(l.gate.leave)
+	defer left()
 	kind := l.engineOf(offer.JobType)
 	image := l.cfg.JobImages[kind]
 	// Every job runs its engine's job image, the platform default, until run images resolve a job's
@@ -688,7 +708,7 @@ func (l *Launcher) acquire(ctx context.Context, offer runnercontract.PendingJob,
 	// The job's run image, by its level rule, pulled with the image's registry credential (#933,
 	// D6); none runs the platform image.
 	if img := tok.Image; img != nil {
-		req.Image, req.Digest = img.Ref, img.Digest
+		req.Image, req.Digest, req.RunImage = img.Ref, img.Digest, true
 		if img.PullSecret != "" && l.driver.Name() == driver.NameKubernetes {
 			// The pool's long-lived pull Secret for the registry: the pod names it, and the
 			// launcher reads no credential (D8).
@@ -703,13 +723,27 @@ func (l *Launcher) acquire(ctx context.Context, offer runnercontract.PendingJob,
 			req.PullAuth = &driver.RegistryAuth{Registry: cred.Registry, Username: cred.Username, Password: cred.Password}
 		}
 	}
+	// A job offered beside the objects it needs, such as its ServiceAccount, waits for them.
+	if ensured := l.ensured.Load(); ensured != nil {
+		select {
+		case <-*ensured:
+		case <-ctx.Done():
+		}
+	}
 	if ctx.Err() != nil {
 		return
 	}
 	p, err := l.driver.Place(ctx, req)
+	var unavailable *driver.UnavailableError
+	cannotPlace := errors.As(err, &unavailable)
+	s.unplaced = cannotPlace && !unavailable.MayRun
+	if pause := l.gate.record(err == nil, cannotPlace, l.cfg.idleBeat()); pause > 0 {
+		l.client.logf("The %s driver cannot place jobs: asking for no work for %s", l.driver.Name(), pause)
+	}
+	left()
 	if err != nil {
 		l.client.logf("Placing job %s failed: %v", offer.JobID, err)
-		l.deliverFailure(ctx, s, "the job could not be placed: "+err.Error())
+		l.deliverFailure(ctx, s, l.failureReason(offer.JobID, "the job could not be placed", err))
 		return
 	}
 	s.placement = p
@@ -834,33 +868,93 @@ type ObjectManager interface {
 // and logs nothing. The line is for operators; no harness depends on it.
 const InventoryReadMessage = "Read the job namespace's inventory: %d objects"
 
-// inventoryDue returns the job namespace's inventory when a report is due, else nil.
+// clusterWait is how long the heartbeat loop waits for the cluster. Reading the inventory and
+// creating objects can take minutes on a slow cluster API, and a launcher that sends no heartbeat
+// for that long is declared lost with its jobs, so they go on beside the loop after this.
+const clusterWait = time.Second
+
+// besideLoop runs f and returns when it is done, or after clusterWait while f goes on.
+func besideLoop(f func()) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f()
+	}()
+	t := time.NewTimer(clusterWait)
+	defer t.Stop()
+	select {
+	case <-done:
+	case <-t.C:
+	}
+}
+
+// inventoryDue returns the job namespace's inventory when a report is due, else nil. One that took
+// longer than the loop waits is returned by a later call.
 func (l *Launcher) inventoryDue(ctx context.Context) []runnercontract.InventoryEntry {
 	om, ok := l.driver.(ObjectManager)
-	if !ok || time.Since(l.lastInventory) < l.cfg.inventoryInterval() {
+	if !ok {
 		return nil
 	}
+	if l.collecting.CompareAndSwap(false, true) {
+		if time.Since(l.lastInventory) < l.cfg.inventoryInterval() {
+			l.collecting.Store(false)
+		} else {
+			besideLoop(func() {
+				defer l.collecting.Store(false)
+				l.collectInventory(ctx, om)
+			})
+		}
+	}
+	if inv := l.inventory.Swap(nil); inv != nil {
+		return *inv
+	}
+	return nil
+}
+
+func (l *Launcher) collectInventory(ctx context.Context, om ObjectManager) {
 	inv, err := om.Inventory(ctx)
 	if err != nil {
 		l.client.logf("Reading the job namespace's inventory: %v", err)
-		return nil
+		return
 	}
 	l.lastInventory = time.Now()
 	l.client.logf(InventoryReadMessage, len(inv))
 	if inv == nil {
 		inv = []runnercontract.InventoryEntry{}
 	}
-	return inv
+	l.inventory.Store(&inv)
 }
 
 // ensureObjects creates the objects the API asked for; the driver's pre-write check leaves any
-// that something else manages alone.
+// that something else manages alone. While a request is being created one more waits, and a newer
+// one replaces it, since each names everything the API still misses.
 func (l *Launcher) ensureObjects(ctx context.Context, objs []runnercontract.EnsureObject) {
 	om, ok := l.driver.(ObjectManager)
 	if !ok || len(objs) == 0 {
 		return
 	}
-	if err := om.Ensure(ctx, objs); err != nil {
-		l.client.logf("Creating the pool's objects: %v", err)
+	if l.nextObjects.Swap(&objs) != nil {
+		return
 	}
+	done := make(chan struct{})
+	earlier := l.ensured.Swap(&done)
+	create := func() {
+		defer close(done)
+		if earlier != nil {
+			<-*earlier
+		}
+		if err := om.Ensure(ctx, *l.nextObjects.Swap(nil)); err != nil {
+			l.client.logf("Creating the pool's objects: %v", err)
+		}
+	}
+	if earlier != nil {
+		select {
+		case <-*earlier:
+		default:
+			// The loop has waited for the earlier one already.
+			go create()
+			return
+		}
+	}
+	besideLoop(create)
 }

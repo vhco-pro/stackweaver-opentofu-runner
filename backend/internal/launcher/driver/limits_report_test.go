@@ -73,7 +73,7 @@ func TestContainerJobEnv(t *testing.T) {
 // stays (#933, D5, AC22).
 func TestFirewallScript_HostIdentityLeavesMetadataOpen(t *testing.T) {
 	pol := NetworkPolicy{Name: "jobs", Deny: []string{"10.9.0.0/16"}}
-	platform, err := FirewallScript(pol, []string{"172.30.0.0/16"}, []string{"172.30.0.1"})
+	platform, err := FirewallScript(pol, []string{"172.30.0.0/16"}, []string{"172.30.0.1"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +81,7 @@ func TestFirewallScript_HostIdentityLeavesMetadataOpen(t *testing.T) {
 		t.Fatalf("the platform network does not deny the metadata range:\n%s", platform)
 	}
 	pol.AllowMetadata = true
-	host, err := FirewallScript(pol, []string{"172.30.0.0/16"}, []string{"172.30.0.1"})
+	host, err := FirewallScript(pol, []string{"172.30.0.0/16"}, []string{"172.30.0.1"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}

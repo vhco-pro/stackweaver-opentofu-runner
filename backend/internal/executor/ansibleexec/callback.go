@@ -18,8 +18,9 @@ const CallbackName = "stackweaver_jsonl"
 //go:embed callback/stackweaver_jsonl.py
 var callbackSource string
 
-// ansibleCallbackDefaults are Ansible's own callback plugin paths, kept after the job's.
-const ansibleCallbackDefaults = "~/.ansible/plugins/callback:/usr/share/ansible/plugins/callback"
+// ansibleCallbackDefaults is Ansible's own system-wide callback plugin path, kept after the job's.
+// Its default under the home directory is left out: a play runs every plugin it finds there.
+const ansibleCallbackDefaults = "/usr/share/ansible/plugins/callback"
 
 // writeCallback writes the callback plugin into dir and returns the ANSIBLE_CALLBACK_PLUGINS value
 // that finds it first.

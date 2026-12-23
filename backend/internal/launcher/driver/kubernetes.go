@@ -180,6 +180,9 @@ func (d *Kubernetes) podRequest(req Request) k8s.PodRequest {
 // writes. A placement that fails part-way removes what it wrote.
 func (d *Kubernetes) Place(ctx context.Context, req Request) (Placement, error) {
 	pr := d.podRequest(req)
+	// A run image, its registry and its credential are the job's choice.
+	ownImage := !req.RunImage && (req.Image == "" || req.Image == d.JobImages[req.Kind])
+	refuses := func(err error) bool { return clusterRefuses(err, ownImage) }
 	var per *k8s.ServiceAccount
 	var written []jobObject
 	undo := func() {
@@ -191,7 +194,7 @@ func (d *Kubernetes) Place(ctx context.Context, req Request) (Placement, error) 
 	if pr.Identity != nil && pr.Identity.PerJob {
 		sa := k8s.RenderJobServiceAccount(pr, k8s.ServiceAccountTemplate{Annotations: pr.Identity.Annotations})
 		if err := d.Client.Apply(ctx, k8s.ServiceAccounts, d.Namespace, sa.Name, sa, nil); err != nil {
-			return Placement{}, fmt.Errorf("creating the job's service account: %w", err)
+			return Placement{}, unavailableIf(fmt.Errorf("creating the job's service account: %w", err), refuses)
 		}
 		written = append(written, struct {
 			res  k8s.Resource
@@ -219,28 +222,28 @@ func (d *Kubernetes) Place(ctx context.Context, req Request) (Placement, error) 
 	pod, err := d.preparePod(ctx, req, pr)
 	if err != nil {
 		undo()
-		return Placement{}, fmt.Errorf("qualifying retained storage for the job pod: %w", err)
+		return Placement{}, unavailableIf(fmt.Errorf("qualifying retained storage for the job pod: %w", err), refuses)
 	}
 	gated := pod
 	gated.Spec.SchedulingGates = append(append([]k8s.PodSchedulingGate{}, pod.Spec.SchedulingGates...), k8s.PodSchedulingGate{Name: k8s.SchedulingGateJobObjects})
 	var placed k8s.Pod
 	if err := d.Client.Apply(ctx, k8s.Pods, d.Namespace, pod.Name, gated, &placed); err != nil {
 		undo()
-		return Placement{}, fmt.Errorf("creating the job pod: %w", err)
+		return Placement{}, unavailableIf(fmt.Errorf("creating the job pod: %w", err), refuses)
 	}
 	written = append(written, jobObject{k8s.Pods, pod.Name})
 	// The per-job objects belong to the pod from their first write: deleting it garbage-collects them.
 	k8s.OwnedBy(&secret.ObjectMeta, placed)
 	if err := d.Client.Apply(ctx, k8s.Secrets, d.Namespace, secret.Name, secret, nil); err != nil {
 		undo()
-		return Placement{}, fmt.Errorf("creating the job secret: %w", err)
+		return Placement{}, unavailableIf(fmt.Errorf("creating the job secret: %w", err), refuses)
 	}
 	written = append(written, jobObject{k8s.Secrets, secret.Name})
 	for _, pull := range pulls {
 		k8s.OwnedBy(&pull.ObjectMeta, placed)
 		if err := d.Client.Apply(ctx, k8s.Secrets, d.Namespace, pull.Name, pull, nil); err != nil {
 			undo()
-			return Placement{}, fmt.Errorf("creating the job's pull secret: %w", err)
+			return Placement{}, unavailableIf(fmt.Errorf("creating the job's pull secret: %w", err), unreachable)
 		}
 		written = append(written, jobObject{k8s.Secrets, pull.Name})
 	}
@@ -248,15 +251,44 @@ func (d *Kubernetes) Place(ctx context.Context, req Request) (Placement, error) 
 		k8s.OwnedBy(&per.ObjectMeta, placed)
 		if err := d.Client.Apply(ctx, k8s.ServiceAccounts, d.Namespace, per.Name, per, nil); err != nil {
 			undo()
-			return Placement{}, fmt.Errorf("handing the service account to its pod: %w", err)
+			return Placement{}, unavailableIf(fmt.Errorf("handing the service account to its pod: %w", err), refuses)
 		}
 	}
 	// Lifting the gate: the same apply without it, which drops the gate the launcher owns.
 	if err := d.Client.Apply(ctx, k8s.Pods, d.Namespace, pod.Name, pod, &placed); err != nil {
 		undo()
-		return Placement{}, fmt.Errorf("releasing the job pod for scheduling: %w", err)
+		err = fmt.Errorf("releasing the job pod for scheduling: %w", err)
+		// A gateway's 5xx, or an earlier try of the same call, may have released the pod already.
+		if refuses(err) {
+			return Placement{}, &UnavailableError{Err: err, MayRun: true}
+		}
+		return Placement{}, err
 	}
 	return Placement{ID: placed.Name, Node: placed.Spec.NodeName, Labels: placementLabels(placed), Applied: podLimits(req.Resources)}, nil
+}
+
+// clusterRefuses reports whether err is the cluster refusing every job of this launcher rather than
+// one: no answer, a missing namespace, an exhausted quota, or a role or credential without the
+// permission. A 5xx counts for the launcher's own image only, because an admission webhook that
+// verifies images gives one for a registry it cannot reach. An admission policy's refusal of a pod is
+// the job's own failure.
+func clusterRefuses(err error, ownImage bool) bool {
+	if unreachable(err) || errors.Is(err, k8s.ErrNotFound) {
+		return true
+	}
+	var se *k8s.StatusError
+	if !errors.As(err, &se) {
+		return false
+	}
+	switch {
+	case se.Code >= http.StatusInternalServerError:
+		return ownImage
+	case se.Code == http.StatusTooManyRequests, se.Code == http.StatusUnauthorized:
+		return true
+	case se.Code == http.StatusForbidden:
+		return strings.Contains(se.Message, "exceeded quota") || strings.Contains(se.Message, " cannot ") && strings.Contains(se.Message, " resource ")
+	}
+	return false
 }
 
 // jobImagePullSecret is the per-job Secret that carries the launcher's credential for jobImage's

@@ -10,6 +10,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -135,15 +136,13 @@ func sanitizeName(s string) string {
 
 // Place creates and starts the job's container.
 func (d *Container) Place(ctx context.Context, req Request) (Placement, error) {
-	if err := d.closeNewNetworks(ctx); err != nil {
-		return Placement{}, err
-	}
 	e := d.engine()
 	jobImage, err := d.jobImage(req.Kind)
 	if err != nil {
 		return Placement{}, err
 	}
 	image := cmp.Or(req.Image, jobImage)
+	ownImage := image == jobImage && !req.RunImage
 	// Only an engine's default job image, and below the job image a run image's executor is
 	// copied from, may run from the cache when the registry cannot be reached; a run image or an
 	// execution environment never does (OD27).
@@ -156,23 +155,29 @@ func (d *Container) Place(ctx context.Context, req Request) (Placement, error) {
 	}
 	warning, err := d.ensureImage(ctx, image, d.JobImagePull, auth, image == jobImage)
 	if err != nil {
-		return Placement{}, err
+		// Without its engine's job image the launcher places no job of that engine. A run image, its
+		// registry and its credential are the job's choice, also when it names the same image, so
+		// their failure counts only when the engine is gone as well.
+		if ownImage || d.Ping(ctx) != nil {
+			return Placement{}, &UnavailableError{Err: err}
+		}
+		return Placement{}, &JobError{Public: "the run image " + image + " could not be pulled; check its name, its registry and the registry credential", Err: err}
 	}
 	warnings = appendNonEmpty(warnings, warning)
 	if image != jobImage {
 		warning, err := d.ensureImage(ctx, jobImage, d.JobImagePull, d.Auth.For(jobImage), true)
 		if err != nil {
-			return Placement{}, err
+			return Placement{}, &UnavailableError{Err: err}
 		}
 		warnings = appendNonEmpty(warnings, warning)
 	}
-	user, err := d.jobUser(ctx, image)
+	user, err := d.jobUser(ctx, image, ownImage)
 	if err != nil {
-		return Placement{}, err
+		return Placement{}, unavailableIf(err, engineFailed)
 	}
 	applied, nano, mem, err := d.limits(ctx, req.Resources)
 	if err != nil {
-		return Placement{}, err
+		return Placement{}, unavailableIf(err, engineFailed)
 	}
 
 	labels := maps.Clone(req.Labels)
@@ -205,16 +210,6 @@ func (d *Container) Place(ctx context.Context, req Request) (Placement, error) {
 	for _, m := range req.Mounts {
 		cfg.HostConfig.Mounts = append(cfg.HostConfig.Mounts, mountSpec{Type: "bind", Source: m.Source, Target: m.Target, ReadOnly: m.ReadOnly})
 	}
-	var recoverySlot ContainerRecoverySlot
-	if d.Recovery != nil && isContainerMutation(req) {
-		recoverySlot, err = d.Recovery.Reserve(ctx, ContainerRecoveryRequest{JobID: req.JobID, Attempt: req.Attempt, Image: image, User: user})
-		if err != nil {
-			return Placement{}, err
-		}
-		if err := recoverySlot.apply(&cfg); err != nil {
-			return Placement{}, err
-		}
-	}
 	// The launcher's node-local cache, the job's organization's part only, read-only (decision 19).
 	if c := req.Cache; c != nil {
 		switch {
@@ -239,7 +234,7 @@ func (d *Container) Place(ctx context.Context, req Request) (Placement, error) {
 		// and the entrypoint is always the driver's, never the image's (D4).
 		vol, err := d.injectExecutor(ctx, req, jobImage, command[0])
 		if err != nil {
-			return Placement{}, err
+			return Placement{}, unavailableIf(err, engineFailed)
 		}
 		labels[labelExecutorVolume] = vol
 		cfg.HostConfig.Mounts = append(cfg.HostConfig.Mounts, mountSpec{Type: "volume", Source: vol, Target: ExecutorMountPath, ReadOnly: true})
@@ -247,10 +242,33 @@ func (d *Container) Place(ctx context.Context, req Request) (Placement, error) {
 		cfg.Cmd = command[1:]
 	}
 
+	// Last before the job's container, because the pulls and the copy can take minutes.
+	dropVolume := func() {
+		if vol := labels[labelExecutorVolume]; vol != "" {
+			_ = e.removeVolume(context.WithoutCancel(ctx), vol)
+		}
+	}
+	if err := d.restoreFirewall(ctx); err != nil {
+		dropVolume()
+		return Placement{}, &UnavailableError{Err: err}
+	}
+	// Reserved after everything that can refuse the placement, because only a container releases it.
+	var recoverySlot ContainerRecoverySlot
+	if d.Recovery != nil && isContainerMutation(req) {
+		recoverySlot, err = d.Recovery.Reserve(ctx, ContainerRecoveryRequest{JobID: req.JobID, Attempt: req.Attempt, Image: image, User: user})
+		if err != nil {
+			dropVolume()
+			return Placement{}, err
+		}
+		if err := recoverySlot.apply(&cfg); err != nil {
+			dropVolume()
+			return Placement{}, err
+		}
+	}
 	name := containerName(req)
 	id, err := e.create(ctx, name, cfg)
 	if err != nil {
-		return Placement{}, fmt.Errorf("creating the job container: %w", err)
+		return Placement{}, unavailableIf(fmt.Errorf("creating the job container: %w", err), engineFailed)
 	}
 	if c := req.Cache; c != nil && c.Volume != "" && c.Subpath != "" {
 		if id, err = d.confineCacheVolume(ctx, id, name, cfg, c); err != nil {
@@ -259,7 +277,13 @@ func (d *Container) Place(ctx context.Context, req Request) (Placement, error) {
 	}
 	if err := e.start(ctx, id); err != nil {
 		_ = e.remove(context.WithoutCancel(ctx), id)
-		return Placement{}, fmt.Errorf("starting the job container: %w", err)
+		err = fmt.Errorf("starting the job container: %w", err)
+		// The engine answers 500 for a run image it cannot start as well. Whatever it answered, the
+		// container may have run for a moment.
+		if unreachable(err) || ownImage && engineFailed(err) {
+			return Placement{}, &UnavailableError{Err: err, MayRun: true}
+		}
+		return Placement{}, err
 	}
 	if recoverySlot.ID != "" {
 		if err := d.Recovery.Attach(ctx, recoverySlot.ID, id, req.Attempt); err != nil {
@@ -393,6 +417,12 @@ func (d *Container) ensureImage(ctx context.Context, image string, policy PullPo
 	return "", fmt.Errorf("pulling the job image %s: %w", image, err)
 }
 
+// engineFailed reports whether err is the engine's failure: no answer, or a 5xx.
+func engineFailed(err error) bool {
+	var ae *APIError
+	return unreachable(err) || errors.As(err, &ae) && ae.Code >= http.StatusInternalServerError
+}
+
 // jobImage is the job image of an engine.
 func (d *Container) jobImage(kind string) (string, error) {
 	image := d.JobImages[kind]
@@ -449,11 +479,33 @@ func (d *Container) injectExecutor(ctx context.Context, req Request, source, pat
 	return vol, nil
 }
 
+// namedUserFallback is the user a run image with a named user runs as: the job images' own uid.
+const namedUserFallback = "1001:1001"
+
+// NonRootUser is user, "uid" or "uid:group", with its uid in plain decimal, or an error unless that
+// uid is a number other than 0. A name proves nothing: the image's own passwd file maps it.
+func NonRootUser(user string) (string, error) {
+	uid, group, hasGroup := strings.Cut(strings.TrimSpace(user), ":")
+	n, err := strconv.ParseUint(uid, 10, 31)
+	if err != nil || n == 0 {
+		return "", fmt.Errorf("%q is not a numeric non-root user", user)
+	}
+	out := strconv.FormatUint(n, 10)
+	if hasGroup {
+		out += ":" + group
+	}
+	return out, nil
+}
+
 // jobUser is the user a job container runs as: the configured one, or the image's own, which must
-// not be root unless the pool allows it.
-func (d *Container) jobUser(ctx context.Context, image string) (string, error) {
+// not be root unless the pool allows it. A name is taken from the launcher's own job image only. A
+// run image with one runs as namedUserFallback, as a pod runs as the launcher's RUNNER_JOB_UID.
+func (d *Container) jobUser(ctx context.Context, image string, ownImage bool) (string, error) {
 	if d.User != "" {
-		return d.User, nil
+		if d.AllowRoot {
+			return d.User, nil
+		}
+		return NonRootUser(d.User)
 	}
 	var img struct {
 		Config struct {
@@ -464,11 +516,26 @@ func (d *Container) jobUser(ctx context.Context, image string) (string, error) {
 		return "", fmt.Errorf("inspecting the job image %s: %w", image, err)
 	}
 	u := strings.TrimSpace(img.Config.User)
-	if (u == "" || u == "0" || u == "root" || strings.HasPrefix(u, "0:") || strings.HasPrefix(u, "root:")) && !d.AllowRoot {
-		return "", fmt.Errorf("the job image %s runs as root; set a non-root USER in the image or allow root on the pool (refused under strict hosted isolation)", image)
+	if d.AllowRoot {
+		return u, nil
 	}
-	return u, nil
+	if numeric, err := NonRootUser(u); err == nil {
+		return numeric, nil
+	}
+	name, _, _ := strings.Cut(u, ":")
+	if name == "" || name == "root" || !userName.MatchString(name) {
+		err := fmt.Errorf("the job image %s runs as root; set a non-root USER in the image or allow root on the pool (refused under strict hosted isolation)", image)
+		return "", &JobError{Public: err.Error(), Err: err}
+	}
+	if ownImage {
+		return u, nil
+	}
+	return namedUserFallback, nil
 }
+
+// userName is a user's name in an image's configuration. Anything else that is no plain number, such
+// as +0 or 0x0, is refused rather than left to the engine to read as one.
+var userName = regexp.MustCompile(`\A[A-Za-z_][A-Za-z0-9_.-]*\$?\z`)
 
 // limits converts the requested resources into engine limits and says which were applied. A limit
 // the engine cannot enforce (cgroup v1 rootless) is dropped and named, or refuses the placement when
@@ -603,7 +670,8 @@ func (d *Container) removeContainer(ctx context.Context, id string, labels map[s
 }
 
 // Reap removes ended job containers whose keep_failed_jobs_for has passed, and every ended one when
-// the pool keeps none.
+// the pool keeps none. While a job runs it also restores the jobs network's rules, which a job
+// placed before they were lost relies on as well.
 func (d *Container) Reap(ctx context.Context, selector map[string]string, leave func(Placement) bool) error {
 	e := d.engine()
 	sel := maps.Clone(selector)
@@ -615,8 +683,10 @@ func (d *Container) Reap(ctx context.Context, selector map[string]string, leave 
 	if err != nil {
 		return err
 	}
+	running := false
 	for _, c := range all {
 		if c.State == "running" || c.State == "created" || c.State == "restarting" {
+			running = true
 			continue
 		}
 		if leave != nil && leave(Placement{ID: c.ID, Labels: c.Labels}) {
@@ -633,6 +703,9 @@ func (d *Container) Reap(ctx context.Context, selector map[string]string, leave 
 		if time.Since(st.State.FinishedAt) >= keepFailedFor(c.Labels) {
 			_ = d.removeContainer(ctx, c.ID, c.Labels)
 		}
+	}
+	if running {
+		return d.restoreFirewall(ctx)
 	}
 	return nil
 }

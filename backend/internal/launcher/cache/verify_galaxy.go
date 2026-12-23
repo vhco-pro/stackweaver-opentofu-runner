@@ -49,7 +49,7 @@ type CollectionVerifier struct {
 
 // Verify implements Verifier. e.Name is the collection's namespace.name and e.Version its version.
 func (v *CollectionVerifier) Verify(ctx context.Context, e runnercontract.CacheEntry, dir string) (*Artifact, error) {
-	if !galaxyName.MatchString(e.Name) || e.Version == "" || strings.ContainsAny(e.Version, "/ ") {
+	if !galaxyName.MatchString(e.Name) || !e.ValidVersion() {
 		return nil, fmt.Errorf("%q %q is not a collection name and version", e.Name, e.Version)
 	}
 	ns, name, _ := strings.Cut(e.Name, ".")
@@ -90,7 +90,7 @@ func (v *CollectionVerifier) Verify(ctx context.Context, e runnercontract.CacheE
 			lastErr = err
 			continue
 		}
-		path := filepath.Join(dir, ns+"-"+name+"-"+e.Version+".tar.gz")
+		path := filepath.Join(dir, "collection.tar.gz")
 		got, size, err := fetchTo(ctx, client, dl.String(), path, s.headers())
 		if err != nil {
 			lastErr = err
@@ -118,7 +118,7 @@ type RoleVerifier struct {
 
 // Verify implements Verifier. e.Name is the role's namespace.name and e.Version its tag.
 func (v *RoleVerifier) Verify(ctx context.Context, e runnercontract.CacheEntry, dir string) (*Artifact, error) {
-	if !galaxyName.MatchString(e.Name) || e.Version == "" || strings.ContainsAny(e.Version, " ") || strings.HasPrefix(e.Version, "-") {
+	if !galaxyName.MatchString(e.Name) || !e.ValidVersion() {
 		return nil, fmt.Errorf("%q %q is not a role name and tag", e.Name, e.Version)
 	}
 	ns, name, _ := strings.Cut(e.Name, ".")
@@ -165,7 +165,7 @@ func (v *RoleVerifier) Verify(ctx context.Context, e runnercontract.CacheEntry, 
 		if err != nil {
 			return nil, fmt.Errorf("resolving the tag %s of %s: %w", e.Version, repo, err)
 		}
-		path := filepath.Join(dir, ns+"."+name+"-"+e.Version+".tar.gz")
+		path := filepath.Join(dir, "role.tar.gz")
 		src := archive(r.GitHubUser, r.GitHubRepo, commit)
 		got, size, err := fetchTo(ctx, client, src, path, nil)
 		if err != nil {

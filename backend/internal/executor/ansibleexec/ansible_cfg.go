@@ -159,12 +159,13 @@ func WithJobSearchPaths(env []string, repoDir, playbookDir, galaxyCollections, g
 		"ANSIBLE_ROLES_PATH", galaxyRoles, filepath.Join(playbookDir, "roles"))
 }
 
-// ansibleDefaultPaths are Ansible's own defaults for the search paths a job with a
-// staged Galaxy install extends. They are spelled out because setting the variable
-// replaces the default.
+// ansibleDefaultPaths are Ansible's own system-wide defaults for the search paths a job
+// with a staged Galaxy install extends. They are spelled out because setting the variable
+// replaces the default. The defaults under the home directory are left out, as they are for
+// callback plugins: a job's own content is in its staged install and its repository.
 var ansibleDefaultPaths = map[string]string{
-	"ANSIBLE_COLLECTIONS_PATH": "~/.ansible/collections:/usr/share/ansible/collections",
-	"ANSIBLE_ROLES_PATH":       "~/.ansible/roles:/usr/share/ansible/roles:/etc/ansible/roles",
+	"ANSIBLE_COLLECTIONS_PATH": "/usr/share/ansible/collections",
+	"ANSIBLE_ROLES_PATH":       "/usr/share/ansible/roles:/etc/ansible/roles",
 }
 
 // withConfiguredAnsiblePath returns env with the search-path variable name set to

@@ -26,10 +26,11 @@ func ruleIndex(script, rule string) int {
 	return -1
 }
 
-// firstRejectIndex is the first REJECT line appended to chain.
+// firstRejectIndex is the first REJECT line of chain in the script's part for tool.
 func firstRejectIndex(script, tool, chain string) int {
+	from := ruleIndex(script, tool+"_restore <<'SW_JOBS_RULES'")
 	for i, line := range strings.Split(script, "\n") {
-		if strings.HasPrefix(line, tool+" -A "+chain+" ") && strings.HasSuffix(line, "-j REJECT") {
+		if i > from && strings.HasPrefix(line, "-A "+chain+" ") && strings.HasSuffix(line, "-j REJECT") {
 			return i
 		}
 	}
@@ -45,12 +46,12 @@ func firstRejectIndex(script, tool, chain string) int {
 // host itself (a single-VM install, a worktree slot).
 func TestFirewallScript_APIAllowMatchesTheOriginalDestination(t *testing.T) {
 	pol := NetworkPolicy{Name: "swc-4_jobs", Deny: []string{"192.168.208.0/20"}, AllowTCP: []string{"172.17.0.1:20422"}}
-	script, err := FirewallScript(pol, []string{"172.31.0.0/16"}, []string{"172.31.0.1"})
+	script, err := FirewallScript(pol, []string{"172.31.0.0/16"}, []string{"172.31.0.1"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	chain := chainName(pol.Name)
-	allow := fmt.Sprintf("iptables -A %s -p tcp -m conntrack --ctorigdst 172.17.0.1 --ctorigdstport 20422 -j ACCEPT", chain)
+	allow := fmt.Sprintf("-A %s -p tcp -m conntrack --ctorigdst 172.17.0.1 --ctorigdstport 20422 -j ACCEPT", chain)
 	at := ruleIndex(script, allow)
 	if at < 0 {
 		t.Fatalf("no allow rule on the connection's original destination:\n%s", script)
@@ -63,15 +64,15 @@ func TestFirewallScript_APIAllowMatchesTheOriginalDestination(t *testing.T) {
 	}
 	// The stack's network and the metadata ranges are still refused for everything else.
 	for _, deny := range []string{"192.168.208.0/20", "169.254.0.0/16", "172.31.0.0/16", "172.31.0.1/32"} {
-		if ruleIndex(script, fmt.Sprintf("iptables -A %s -d %s -j REJECT", chain, deny)) < 0 {
+		if ruleIndex(script, fmt.Sprintf("-A %s -d %s -j REJECT", chain, deny)) < 0 {
 			t.Errorf("no reject of %s:\n%s", deny, script)
 		}
 	}
 	// A host listener is still reached through INPUT, and nothing else on the host is.
-	if ruleIndex(script, fmt.Sprintf("iptables -A %s-IN -d 172.17.0.1 -p tcp --dport 20422 -j ACCEPT", chain)) < 0 {
+	if ruleIndex(script, fmt.Sprintf("-A %s-IN -d 172.17.0.1 -p tcp --dport 20422 -j ACCEPT", chain)) < 0 {
 		t.Errorf("the INPUT-side allow for an API on the host is gone:\n%s", script)
 	}
-	if ruleIndex(script, fmt.Sprintf("iptables -A %s-IN -j REJECT", chain)) < 0 {
+	if ruleIndex(script, fmt.Sprintf("-A %s-IN -j REJECT", chain)) < 0 {
 		t.Errorf("the INPUT-side chain no longer refuses the rest of the host:\n%s", script)
 	}
 }
@@ -79,12 +80,12 @@ func TestFirewallScript_APIAllowMatchesTheOriginalDestination(t *testing.T) {
 // The IPv6 rules follow the same shape.
 func TestFirewallScript_APIAllowMatchesTheOriginalDestinationOnIPv6(t *testing.T) {
 	pol := NetworkPolicy{Name: "swc-4_jobs", Deny: []string{"fd00:10::/64"}, AllowTCP: []string{"[fd00::1]:20422"}}
-	script, err := FirewallScript(pol, []string{"fd00:31::/64"}, nil)
+	script, err := FirewallScript(pol, []string{"fd00:31::/64"}, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	chain := chainName(pol.Name)
-	allow := fmt.Sprintf("ip6tables -A %s -p tcp -m conntrack --ctorigdst fd00::1 --ctorigdstport 20422 -j ACCEPT", chain)
+	allow := fmt.Sprintf("-A %s -p tcp -m conntrack --ctorigdst fd00::1 --ctorigdstport 20422 -j ACCEPT", chain)
 	at := ruleIndex(script, allow)
 	if at < 0 {
 		t.Fatalf("no IPv6 allow rule on the connection's original destination:\n%s", script)
@@ -92,7 +93,7 @@ func TestFirewallScript_APIAllowMatchesTheOriginalDestinationOnIPv6(t *testing.T
 	if reject := firstRejectIndex(script, "ip6tables", chain); reject < 0 || at > reject {
 		t.Fatalf("the IPv6 allow rule (line %d) does not precede the first reject (line %d):\n%s", at, reject, script)
 	}
-	if ruleIndex(script, fmt.Sprintf("ip6tables -A %s-IN -d fd00::1 -p tcp --dport 20422 -j ACCEPT", chain)) < 0 {
+	if ruleIndex(script, fmt.Sprintf("-A %s-IN -d fd00::1 -p tcp --dport 20422 -j ACCEPT", chain)) < 0 {
 		t.Errorf("the IPv6 INPUT-side allow is gone:\n%s", script)
 	}
 }
@@ -103,11 +104,11 @@ func TestFirewallScript_APIAllowMatchesTheOriginalDestinationOnIPv6(t *testing.T
 func TestFirewallScript_DeniesTheAzurePlatformAddressInEveryMode(t *testing.T) {
 	for _, hostIdentity := range []bool{false, true} {
 		pol := NetworkPolicy{Name: "jobs", AllowMetadata: hostIdentity}
-		script, err := FirewallScript(pol, []string{"172.30.0.0/16"}, []string{"172.30.0.1"})
+		script, err := FirewallScript(pol, []string{"172.30.0.0/16"}, []string{"172.30.0.1"}, false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ruleIndex(script, fmt.Sprintf("iptables -A %s -d 168.63.129.16/32 -j REJECT", chainName(pol.Name))) < 0 {
+		if ruleIndex(script, fmt.Sprintf("-A %s -d 168.63.129.16/32 -j REJECT", chainName(pol.Name))) < 0 {
 			t.Errorf("host-identity %t: 168.63.129.16 is not refused:\n%s", hostIdentity, script)
 		}
 	}
@@ -381,24 +382,24 @@ func TestJobsNetworkOptionsFollowTheBackend(t *testing.T) {
 // before it; the replies rule above them concerns established connections, not a new one.
 func TestFirewallScript_RefusesWhatTheHostRewroteWhicheverNetworkItLandsOn(t *testing.T) {
 	pol := NetworkPolicy{Name: "jobs", AllowTCP: []string{"172.17.0.1:20422"}}
-	script, err := FirewallScript(pol, []string{"172.31.0.0/16"}, []string{"172.31.0.1"})
+	script, err := FirewallScript(pol, []string{"172.31.0.0/16"}, []string{"172.31.0.1"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	chain := chainName(pol.Name)
-	allow := ruleIndex(script, fmt.Sprintf("iptables -A %s -p tcp -m conntrack --ctorigdst 172.17.0.1 --ctorigdstport 20422 -j ACCEPT", chain))
-	dnat := ruleIndex(script, fmt.Sprintf("iptables -A %s -m conntrack --ctstate DNAT -j REJECT", chain))
+	allow := ruleIndex(script, fmt.Sprintf("-A %s -p tcp -m conntrack --ctorigdst 172.17.0.1 --ctorigdstport 20422 -j ACCEPT", chain))
+	dnat := ruleIndex(script, fmt.Sprintf("-A %s -m conntrack --ctstate DNAT -j REJECT", chain))
 	if allow < 0 || dnat < allow {
 		t.Fatalf("the refusal of rewritten connections (line %d) must follow the allowed API (line %d):\n%s", dnat, allow, script)
 	}
-	if strings.Contains(script, "ip6tables -A "+chain+" -m conntrack --ctstate DNAT") {
+	if _, v6, ok := strings.Cut(script, "ip6tables_restore <<"); !ok || strings.Contains(v6, "--ctstate DNAT") {
 		t.Errorf("an IPv4 network got an IPv6 rule:\n%s", script)
 	}
-	v6, err := FirewallScript(NetworkPolicy{Name: "jobs"}, []string{"fd00:31::/64"}, nil)
+	v6, err := FirewallScript(NetworkPolicy{Name: "jobs"}, []string{"fd00:31::/64"}, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ruleIndex(v6, fmt.Sprintf("ip6tables -A %s -m conntrack --ctstate DNAT -j REJECT", chain)) < 0 {
+	if ruleIndex(v6, fmt.Sprintf("-A %s -m conntrack --ctstate DNAT -j REJECT", chain)) < 0 {
 		t.Errorf("an IPv6 network does not refuse rewritten connections:\n%s", v6)
 	}
 }
@@ -442,40 +443,40 @@ func TestNFTablesScript_RefusesEveryPodmanBridgeByName(t *testing.T) {
 	}
 }
 
-// Appending keeps the allowed endpoints ahead of the new denial and leaves the rest of the chain in
-// force: a flush would open the network for a moment under jobs already running.
-func TestDenySubnetsScript_AppendsWithoutFlushing(t *testing.T) {
-	chain := chainName("jobs")
-	iptables, err := denySubnetsScript(firewallIPTables, "jobs", []string{"172.29.0.0/16", "fd00:29::/64"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{
-		fmt.Sprintf("iptables -C %[1]s -d 172.29.0.0/16 -j REJECT 2>/dev/null || iptables -A %[1]s -d 172.29.0.0/16 -j REJECT", chain),
-		fmt.Sprintf("if ip6tables -L %[1]s >/dev/null 2>&1; then ip6tables -C %[1]s -d fd00:29::/64 -j REJECT 2>/dev/null || ip6tables -A %[1]s -d fd00:29::/64 -j REJECT; fi", chain),
-	} {
-		if ruleIndex(iptables, want) < 0 {
-			t.Errorf("no %q in:\n%s", want, iptables)
+// The rules are replaced in one transaction: a flush would open the network for a moment under jobs
+// already running. Only a script told to keep current rules compares before it writes.
+func TestFirewallScript_ReplacesInOneTransaction(t *testing.T) {
+	pol := NetworkPolicy{Name: "jobs"}
+	for _, keepCurrent := range []bool{false, true} {
+		script, err := FirewallScript(pol, []string{"10.1.0.0/24", "fd00:1::/64"}, nil, keepCurrent)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	nft, err := denySubnetsScript(firewallNFTables, "jobs", []string{"10.89.7.0/24", "fd00:29::/64"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	table := nftTableName("jobs")
-	for _, want := range []string{"add rule inet " + table + " jobs ip daddr 10.89.7.0/24 reject", "add rule inet " + table + " jobs ip6 daddr fd00:29::/64 reject"} {
-		if !strings.Contains(nft, want) {
-			t.Errorf("no %q in:\n%s", want, nft)
+		_, script, _ = strings.Cut(script, staleRulesFunctions)
+		if strings.Contains(script, " -F ") {
+			t.Errorf("the script flushes a chain:\n%s", script)
 		}
-	}
-	for _, script := range []string{iptables, nft} {
-		if strings.Contains(script, " -F ") || strings.Contains(script, "delete table") || strings.Contains(script, "flush") {
-			t.Errorf("the script removes rules:\n%s", script)
+		if got := strings.Contains(script, "if sw_rules_current; then exit 0; fi"); got != keepCurrent {
+			t.Errorf("keepCurrent %t: compares first = %t:\n%s", keepCurrent, got, script)
 		}
 	}
 }
 
-// firewallEngine answers what closeNewNetworks asks of an engine and records the writers it runs.
+// A jobs network that carries IPv6 is refused where the host has no IPv6 chain of Docker's; one
+// without IPv6 needs none.
+func TestFirewallScript_RefusesIPv6WithoutAChain(t *testing.T) {
+	for subnet, want := range map[string]bool{"10.1.0.0/24": false, "fd00:1::/64": true} {
+		script, err := FirewallScript(NetworkPolicy{Name: "jobs"}, []string{subnet}, nil, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(script, "else return 1\nfi") && strings.Contains(script, "carries IPv6"); got != want {
+			t.Errorf("%s: refuses without the IPv6 chain = %t, want %t:\n%s", subnet, got, want, script)
+		}
+	}
+}
+
+// firewallEngine answers what restoreFirewall asks of an engine and records the writers it runs.
 type firewallEngine struct {
 	mu       sync.Mutex
 	networks []string
@@ -493,6 +494,8 @@ func (f *firewallEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			nets = append(nets, fmt.Sprintf(`{"Name":"net-%[1]s","IPAM":{"Config":[{"Subnet":"%[1]s"}]}}`, s))
 		}
 		_, _ = fmt.Fprintf(w, "[%s]", strings.Join(nets, ","))
+	case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/networks/jobs"):
+		_, _ = io.WriteString(w, `{"Name":"jobs","IPAM":{"Config":[{"Subnet":"172.30.0.0/16","Gateway":"172.30.0.1"}]}}`)
 	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/containers/create"):
 		var cfg containerConfig
 		_ = json.NewDecoder(r.Body).Decode(&cfg)
@@ -519,44 +522,60 @@ func (f *firewallEngine) set(exit int, networks ...string) {
 	f.exit, f.networks = exit, networks
 }
 
-// A placement denies only the networks that appeared since the rules were written, runs no writer
-// when none did, and refuses to place the job if the writer fails, which it then tries again.
-func TestCloseNewNetworksDeniesOnlyWhatAppearedAndFailsClosed(t *testing.T) {
+// A placement brings the rules up to date with the engine's networks every time, and is refused when
+// that fails; the next one tries again.
+func TestPlacementRestoresTheFirewallAndFailsClosed(t *testing.T) {
 	f := &firewallEngine{}
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
 	addr := srv.Listener.Addr().String()
-	e := &engine{socket: addr, http: &http.Client{Transport: &http.Transport{
+	e := tcpEngine(addr)
+	d := &Container{e: e, User: "1001:1001", JobImages: sameJobImage("job:1")}
+	place := func() error {
+		_, err := d.Place(t.Context(), Request{JobID: "j", Attempt: 1, Kind: "tofu"})
+		return err
+	}
+	firewallWriters := func() []string {
+		return slices.DeleteFunc(f.written(), func(cmd string) bool { return !strings.Contains(cmd, "sw_iptables_variant") })
+	}
+
+	// Without rules of ours, as on a rootless engine, there is nothing to restore.
+	f.set(0, "172.18.0.0/16")
+	if err := place(); err != nil || len(firewallWriters()) != 0 {
+		t.Fatalf("without written rules: err %v, writers %q", err, firewallWriters())
+	}
+
+	d.fw = &jobsFirewall{pol: NetworkPolicy{Name: "jobs", FirewallImage: "tools", DenyOtherNetworks: true}, backend: firewallIPTables}
+	f.set(1, "172.18.0.0/16")
+	before := len(f.written())
+	if err := place(); err == nil {
+		t.Fatal("a failed writer let the placement through")
+	}
+	if got := len(f.written()) - before; got != 1 {
+		t.Fatalf("%d containers created, want the writer only", got)
+	}
+	f.set(0, "172.18.0.0/16", "172.29.0.0/16")
+	for range 2 {
+		if err := place(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writers := firewallWriters()
+	if len(writers) != 3 {
+		t.Fatalf("%d writers, want one per placement", len(writers))
+	}
+	for _, want := range []string{"sw_rules_current", "-d 172.18.0.0/16 -j REJECT", "-d 172.29.0.0/16 -j REJECT"} {
+		if !strings.Contains(writers[2], want) {
+			t.Errorf("no %q in the writer:\n%s", want, writers[2])
+		}
+	}
+}
+
+// tcpEngine is an engine client of a test server at addr.
+func tcpEngine(addr string) *engine {
+	return &engine{socket: addr, http: &http.Client{Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
 		},
 	}}}
-	d := &Container{e: e}
-
-	// Before the rules are written, as on a rootless engine, there is nothing to keep up to date.
-	f.set(0, "172.18.0.0/16")
-	if err := d.closeNewNetworks(t.Context()); err != nil || len(f.written()) != 0 {
-		t.Fatalf("without written rules: err %v, writers %q", err, f.written())
-	}
-
-	d.fw = &jobsFirewall{network: "jobs", backend: firewallIPTables, image: "tools", known: map[string]bool{"172.18.0.0/16": true}}
-	if err := d.closeNewNetworks(t.Context()); err != nil || len(f.written()) != 0 {
-		t.Fatalf("with no new network: err %v, writers %q", err, f.written())
-	}
-
-	f.set(1, "172.18.0.0/16", "172.29.0.0/16")
-	if err := d.closeNewNetworks(t.Context()); err == nil {
-		t.Fatal("a failed writer let the placement through")
-	}
-	f.set(0, "172.18.0.0/16", "172.29.0.0/16")
-	if err := d.closeNewNetworks(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	writers := f.written()
-	if len(writers) != 2 || !strings.Contains(writers[1], "172.29.0.0/16") || strings.Contains(writers[1], "172.18.0.0/16") {
-		t.Fatalf("writers = %q, want the failed one and a retry naming only the new network", writers)
-	}
-	if err := d.closeNewNetworks(t.Context()); err != nil || len(f.written()) != 2 {
-		t.Fatalf("after the retry: err %v, writers %q", err, f.written())
-	}
 }
