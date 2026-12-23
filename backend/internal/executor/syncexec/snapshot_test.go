@@ -498,3 +498,44 @@ func TestBuildPlaybookSnapshot_StaysInsideTheClone(t *testing.T) {
 		})
 	}
 }
+
+// Without a requirements file a job installs nothing, and then no play searches the roles directory
+// of the playbook the job runs but that playbook's own.
+func TestResolveSnapshotPaths_LeavesOutTheOtherCopyOfARoleWithoutRequirements(t *testing.T) {
+	repo := t.TempDir()
+	writeFile(t, repo, "plays/site.yml", "- import_playbook: deploy/web.yml\n")
+	writeFile(t, repo, "plays/deploy/web.yml", "- hosts: all\n  roles: [web]\n")
+	writeFile(t, repo, "plays/deploy/roles/web/tasks/main.yml", "[]\n")
+	writeFile(t, repo, "plays/roles/web/tasks/main.yml", "[]\n")
+	for _, tt := range []struct {
+		requirements string
+		want         bool
+	}{{"", false}, {"plays/roles/requirements.yml", true}} {
+		if tt.requirements != "" {
+			writeFile(t, repo, tt.requirements, "roles:\n  - name: acme.base\n")
+		}
+		paths, whole := resolvePlaybookSnapshotPaths(repo, "plays/site.yml")
+		if whole || !slices.Contains(paths, "plays/deploy/roles/web") {
+			t.Errorf("requirements %q: paths = %v (whole %v), want the imported playbook's role", tt.requirements, paths, whole)
+		}
+		if got := slices.Contains(paths, "plays/roles/web"); got != tt.want {
+			t.Errorf("requirements %q: plays/roles/web captured = %v, want %v", tt.requirements, got, tt.want)
+		}
+	}
+}
+
+// A requirements file that is a link inside the repository is captured and installed, so it counts.
+func TestResolveSnapshotPaths_ALinkedRequirementsFileCounts(t *testing.T) {
+	repo := t.TempDir()
+	writeFile(t, repo, "plays/site.yml", "- import_playbook: deploy/web.yml\n")
+	writeFile(t, repo, "plays/deploy/web.yml", "- hosts: all\n  roles: [web]\n")
+	writeFile(t, repo, "plays/roles/web/tasks/main.yml", "[]\n")
+	writeFile(t, repo, "shared/galaxy.yml", "roles:\n  - name: acme.base\n")
+	if err := os.Symlink("../shared/galaxy.yml", filepath.Join(repo, "plays", "requirements.yml")); err != nil {
+		t.Fatal(err)
+	}
+	paths, whole := resolvePlaybookSnapshotPaths(repo, "plays/site.yml")
+	if whole || !slices.Contains(paths, "plays/roles/web") {
+		t.Errorf("paths = %v (whole %v), want plays/roles/web", paths, whole)
+	}
+}

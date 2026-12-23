@@ -8,10 +8,12 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/michielvha/stackweaver/backend/internal/executor"
+	"github.com/michielvha/stackweaver/backend/internal/executor/cachedesc"
 	"gopkg.in/yaml.v3"
 )
 
@@ -141,8 +143,17 @@ func resolvePlaybookSnapshotPaths(repoDir, playbookPath string) (paths []string,
 	// Resolve role names to directories (whole-dir capture) plus their transitive
 	// meta dependencies. Roles not found locally are external (Galaxy) and skipped.
 	entryDir := path.Dir(strings.TrimPrefix(filepath.ToSlash(playbookPath), "/"))
+	shared := []string{"roles"}
+	if slices.ContainsFunc(cachedesc.RequirementsFiles(playbookPath), func(name string) bool {
+		info, err := repo.Stat(filepath.FromSlash(name)) // a linked file is captured and installed too
+		return err == nil && info.Mode().IsRegular()
+	}) {
+		// A job that installs Galaxy content searches the roles directory of the playbook it runs for
+		// every play (ansibleexec.WithJobSearchPaths).
+		shared = append(shared, path.Join(entryDir, "roles"))
+	}
 	for dir, roleNames := range rolesByDir {
-		resolveRoleDirs(repo, entryDir, dir, roleNames, add)
+		resolveRoleDirs(repo, shared, dir, roleNames, add)
 	}
 
 	// Conventional Ansible content, at the repo root and adjacent to each playbook.
@@ -306,16 +317,14 @@ func stringField(m map[string]interface{}, key string) string {
 }
 
 // resolveRoleDirs finds the directories of the roles that the playbooks in playbookDir ask for, adds
-// them whole, and recurses meta/main.yml dependencies. It searches roles/ at the repo root, roles/ in
-// and beside playbookDir, and roles/ in entryDir, the directory of the playbook the job runs: a job
-// with a Galaxy install searches that one for every play (ansibleexec.WithJobSearchPaths). A role of
-// one name can be in more than one of these places, so every match is captured. Roles absent locally
-// are external (Galaxy) and skipped.
+// them whole, and recurses meta/main.yml dependencies. It searches the shared directories, then roles/
+// in and beside playbookDir. A role of one name can be in more than one of these places, so every
+// match is captured. Roles absent locally are external (Galaxy) and skipped.
 //
 // Ansible also looks for a role's dependencies beside that role's real directory, so those of a
 // linked role are searched there too.
-func resolveRoleDirs(repo *os.Root, entryDir, playbookDir string, roleNames map[string]struct{}, add func(string)) {
-	searchRoots := []string{"roles", path.Join(entryDir, "roles"), path.Join(playbookDir, "roles"), playbookDir}
+func resolveRoleDirs(repo *os.Root, shared []string, playbookDir string, roleNames map[string]struct{}, add func(string)) {
+	searchRoots := slices.Concat(shared, []string{path.Join(playbookDir, "roles"), playbookDir})
 
 	type wanted struct{ name, beside string }
 	links := newRepoPaths(repo)
