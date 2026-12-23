@@ -159,7 +159,8 @@ func (s *LinuxScope) Init(ctx context.Context, dir string, environment []string,
 	if s.used.Load() {
 		return ErrIsolationUnconfirmed
 	}
-	return s.command(ctx, dir, []string{"init", "-no-color", "-input=false", "-reconfigure"}, environment, stdout, stderr)
+	// -get=false: guarded apply restores the modules its plan phase installed and fetches none (#1384).
+	return s.command(ctx, dir, []string{"init", "-no-color", "-input=false", "-reconfigure", "-get=false"}, environment, stdout, stderr)
 }
 
 // Run consumes the prepared scope. Only fd 0–2 are provided to the engine.

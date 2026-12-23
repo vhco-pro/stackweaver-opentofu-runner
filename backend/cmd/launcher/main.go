@@ -18,6 +18,7 @@ import (
 	"github.com/michielvha/logger"
 	"github.com/michielvha/stackweaver/backend/internal/executor"
 	"github.com/michielvha/stackweaver/backend/internal/executor/ansibleexec"
+	"github.com/michielvha/stackweaver/backend/internal/executor/gitbroker"
 	"github.com/michielvha/stackweaver/backend/internal/executor/retention"
 	"github.com/michielvha/stackweaver/backend/internal/executor/syncexec"
 	"github.com/michielvha/stackweaver/backend/internal/executor/tofuexec"
@@ -56,6 +57,16 @@ func main() {
 	// anything else runs.
 	if syncexec.IsAskpass() {
 		os.Exit(syncexec.AskpassMain(os.Args[1:]))
+	}
+	// Started by git during tofu init as its credential helper or SSH command (#1384): ask the
+	// executor's broker for one repository's credential and exit.
+	if len(os.Args) > 1 && os.Getenv(gitbroker.EnvSocket) != "" {
+		switch os.Args[1] {
+		case "git-credential":
+			os.Exit(gitbroker.CredentialMain(os.Args[2:], os.Stdin, os.Stdout))
+		case "git-ssh":
+			os.Exit(gitbroker.SSHMain(os.Args[2:]))
+		}
 	}
 	logger.Init(os.Getenv("LOG_LEVEL"))
 
