@@ -14,8 +14,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/ProtonMail/go-crypto/openpgp/armor"
@@ -532,6 +534,51 @@ func TestPopulator_PromotesOnlyWhatVerifiesAndMatchesTheReport(t *testing.T) {
 			}
 			if !tc.uploaded && (len(store.dropped) != 1 || store.poisoned[0] != tc.poisoned) {
 				t.Errorf("dropped %v poisoned %v, want one drop with poisoned=%v", store.dropped, store.poisoned, tc.poisoned)
+			}
+		})
+	}
+}
+
+// verifierFunc is a Verifier of one function.
+type verifierFunc func(ctx context.Context, dir string) (*Artifact, error)
+
+func (f verifierFunc) Verify(ctx context.Context, _ runnercontract.CacheEntry, dir string) (*Artifact, error) {
+	return f(ctx, dir)
+}
+
+// A source that never answers, or that fills the launcher's disk, costs its own entry and not the
+// entries after it.
+func TestPopulator_BoundsOnePromotion(t *testing.T) {
+	for name, c := range map[string]struct {
+		verify verifierFunc
+		reason string
+	}{
+		"a source that stalls": {func(ctx context.Context, _ string) (*Artifact, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}, "took longer than"},
+		"a source without an end": {func(ctx context.Context, dir string) (*Artifact, error) {
+			for i := 0; ctx.Err() == nil; i++ {
+				if err := os.WriteFile(filepath.Join(dir, strconv.Itoa(i)), make([]byte, 64<<10), 0o600); err != nil {
+					return nil, err
+				}
+				time.Sleep(time.Millisecond)
+			}
+			return nil, ctx.Err()
+		}, "larger than"},
+		"a large entry between two checks": {func(_ context.Context, dir string) (*Artifact, error) {
+			return &Artifact{SHA256: "x"}, os.WriteFile(filepath.Join(dir, "a"), make([]byte, 2<<20), 0o600)
+		}, "larger than"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := &recordingStore{}
+			p := &Populator{
+				Store: store, TmpDir: t.TempDir(), Timeout: 2 * time.Second, MaxScratch: 1 << 20, scratchCheck: 10 * time.Millisecond,
+				Verifiers: map[runnercontract.CacheKind]Verifier{runnercontract.CacheKindTofu: c.verify},
+			}
+			err := p.Promote(t.Context(), runnercontract.CachePromotion{ID: "p", Entry: runnercontract.CacheEntry{Kind: runnercontract.CacheKindTofu, Version: "1.10.6"}})
+			if err != nil || len(store.dropped) != 1 || !strings.Contains(store.dropped[0], c.reason) || store.poisoned[0] {
+				t.Errorf("Promote = %v, dropped %v; want the entry dropped because it %s", err, store.dropped, c.reason)
 			}
 		})
 	}

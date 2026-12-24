@@ -222,6 +222,9 @@ func (l *Launcher) recoverPlacement(ctx context.Context, s *supervised) {
 			s.placement.Canceled = true
 			return
 		}
+		if l.refusedAndEnded(ctx, s, err) {
+			return
+		}
 		if err != nil {
 			if !l.waitRecovery(ctx) {
 				return
@@ -266,6 +269,9 @@ func (l *Launcher) recoverPlacement(ctx context.Context, s *supervised) {
 			}
 			return
 		}
+		if l.refusedAndEnded(ctx, s, err) {
+			return
+		}
 		if err != nil {
 			if !l.waitRecovery(ctx) {
 				return
@@ -298,6 +304,24 @@ func (l *Launcher) recoverPlacement(ctx context.Context, s *supervised) {
 	}
 }
 
+// refusedAndEnded reports whether err is the API's refusal of a job this launcher may no longer claim and
+// the job's placement has ended or is gone. While it runs, the launcher holds its slot and leaves it
+// alone. Afterwards there is nothing to hold the slot for, and the job is not this launcher's to report.
+func (l *Launcher) refusedAndEnded(ctx context.Context, s *supervised, err error) bool {
+	refused, ok := errors.AsType[*StatusError](err)
+	if !ok || refused.Code != http.StatusForbidden || s.jobID == "" {
+		return false
+	}
+	brief, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	exit, ended := l.driver.Wait(brief, s.placement)
+	if ended != nil && !errors.Is(ended, driver.ErrNotFound) || exit.Reason == driver.LostNodeReason {
+		return false
+	}
+	l.client.logf("Job %s, which this launcher may no longer claim, has ended; its slot is free", s.jobID)
+	return true
+}
+
 // removeRecovered stops a placement found at start and removes it. It returns once the driver
 // confirms that the placement has ended or is gone, so its caller holds the slot until then, and it
 // tries a failed stop again. When ctx ends, at a hard drain, it stops the placement once more and
@@ -306,13 +330,11 @@ func (l *Launcher) removeRecovered(ctx context.Context, placement driver.Placeme
 	job := placement.Labels[driver.LabelJob]
 	for !l.stopRecovered(ctx, placement) {
 		if !l.waitRecovery(ctx) {
-			_ = l.killRecovered(ctx, placement)
+			_ = l.kill(ctx, placement)
 			break
 		}
 	}
-	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), driverAnswerTime)
-	defer cancel()
-	if err := l.driver.Remove(bounded, placement); err != nil {
+	if err := l.remove(ctx, placement); err != nil {
 		l.client.logf("Removing %s of job %s: %v", placement.ID, job, err)
 	}
 }
@@ -320,7 +342,15 @@ func (l *Launcher) removeRecovered(ctx context.Context, placement driver.Placeme
 // driverAnswerTime is how long an engine or cluster gets to answer, beyond a stop's grace period.
 const driverAnswerTime = 30 * time.Second
 
-func (l *Launcher) killRecovered(ctx context.Context, placement driver.Placement) error {
+// remove removes a placement and bounds how long its engine or cluster may take to answer.
+func (l *Launcher) remove(ctx context.Context, placement driver.Placement) error {
+	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), driverAnswerTime)
+	defer cancel()
+	return l.driver.Remove(bounded, placement)
+}
+
+// kill stops a placement and bounds how long its engine or cluster may take to answer.
+func (l *Launcher) kill(ctx context.Context, placement driver.Placement) error {
 	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), l.cfg.killGrace()+driverAnswerTime)
 	defer cancel()
 	return l.driver.Kill(bounded, placement, l.cfg.killGrace())
@@ -329,7 +359,7 @@ func (l *Launcher) killRecovered(ctx context.Context, placement driver.Placement
 // stopRecovered stops a placement and reports whether the wait for its end is over: the driver
 // confirmed it, or ctx ended after a stop that was accepted.
 func (l *Launcher) stopRecovered(ctx context.Context, placement driver.Placement) bool {
-	err := l.killRecovered(ctx, placement)
+	err := l.kill(ctx, placement)
 	if err == nil || errors.Is(err, driver.ErrStopUnconfirmed) {
 		if _, err = l.driver.Wait(ctx, placement); ctx.Err() != nil {
 			return true

@@ -6,16 +6,26 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/michielvha/stackweaver/backend/internal/launcher/driver"
 )
+
+// networksCreated names the sockets of the fake engines that were asked to create a network.
+var networksCreated sync.Map
+
+// noCgroupLimits makes a fake engine one that cannot limit a container.
+const noCgroupLimits = "no-cgroup-limits"
 
 // fakeEngineSocket is a Docker engine at a unix socket that answers what programming the jobs network
 // asks and keeps the firewall script it is given.
@@ -26,11 +36,16 @@ func fakeEngineSocket(t *testing.T, securityOptions ...string) (socket string, s
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/info"):
-			_, _ = io.WriteString(w, `{"SecurityOptions":["`+strings.Join(securityOptions, `","`)+`"]}`)
+			_, _ = io.WriteString(w, `{"MemoryLimit":`+strconv.FormatBool(!slices.Contains(securityOptions, noCgroupLimits))+`,"SecurityOptions":["`+strings.Join(securityOptions, `","`)+`"]}`)
 		case strings.HasSuffix(r.URL.Path, "/version"):
 			_, _ = io.WriteString(w, `{}`)
 		case strings.HasSuffix(r.URL.Path, "/networks/jobs"):
 			_, _ = io.WriteString(w, `{"Name":"jobs","IPAM":{"Config":[{"Subnet":"172.30.0.0/16","Gateway":"172.30.0.1"}]}}`)
+		case strings.HasSuffix(r.URL.Path, "/networks/create"):
+			networksCreated.Store(socket, true)
+			_, _ = io.WriteString(w, `{"Id":"n"}`)
+		case strings.HasSuffix(r.URL.Path, "/networks/new-jobs"):
+			w.WriteHeader(http.StatusNotFound)
 		case strings.HasSuffix(r.URL.Path, "/networks"):
 			_, _ = io.WriteString(w, `[]`)
 		case strings.HasSuffix(r.URL.Path, "/containers/create"):
@@ -46,7 +61,7 @@ func fakeEngineSocket(t *testing.T, securityOptions ...string) (socket string, s
 			_, _ = io.WriteString(w, `[]`)
 		}
 	})
-	socket = filepath.Join(t.TempDir(), "e.sock")
+	socket = engineSocketPath(t)
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", socket)
 	if err != nil {
 		t.Fatal(err)
@@ -112,4 +127,53 @@ func TestDeniedCIDRs(t *testing.T) {
 	if got, want := strings.Join(deniedCIDRs("203.0.113.0/24", true), ","), "203.0.113.0/24,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,fc00::/7"; got != want {
 		t.Errorf("strict: %s, want %s", got, want)
 	}
+}
+
+// A launcher that its own settings or the engine rule out changes nothing on the engine's host: it
+// creates no network and writes no firewall rules before it refuses to start.
+func TestARefusedLauncherTouchesNoHost(t *testing.T) {
+	for name, c := range map[string]struct {
+		env     map[string]string
+		engine  []string
+		refusal string
+	}{
+		"host identity":      {env: map[string]string{EnvNetworkMode: NetworkHostIdentity}, refusal: "host-identity"},
+		"no enforced limits": {engine: []string{noCgroupLimits}, refusal: "cannot enforce"},
+		"rootless":           {engine: []string{"name=rootless"}, refusal: "rootless"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			socket, script := fakeEngineSocket(t, c.engine...)
+			env := map[string]string{
+				EnvServer: "https://192.0.2.1", "STACKWEAVER_HOSTED": "1", EnvHostedSecret: "secret", EnvHostedStrict: "true", EnvEngines: "tofu",
+				EnvDriver: driver.NameContainer, EnvSocket: socket, EnvNetwork: "new-jobs",
+				EnvJobCPULimit: "2", EnvJobMemoryLimit: "2Gi", EnvJobEphemeralStorageLimit: "8Gi",
+			}
+			maps.Copy(env, c.env)
+			l, err := buildLauncher(t.Context(), bothExecutors(), envOf(env), nil, DriverFromEnv, t.Logf, t.Logf)
+			if err == nil {
+				err = l.checkConfig()
+			}
+			if err == nil || !strings.Contains(err.Error(), c.refusal) {
+				t.Fatalf("start = %v, want a refusal naming %q", err, c.refusal)
+			}
+			if script() != "" {
+				t.Error("the firewall was programmed before the refusal")
+			}
+			if _, created := networksCreated.Load(socket); created {
+				t.Error("the jobs network was created before the refusal")
+			}
+		})
+	}
+}
+
+// engineSocketPath is a path for a fake engine's socket. A socket's path has a length limit, which a
+// test's own directory passes when the test has a long name.
+func engineSocketPath(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, "s")
 }

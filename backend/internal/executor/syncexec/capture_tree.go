@@ -4,7 +4,6 @@ package syncexec
 
 import (
 	"archive/tar"
-	"bytes"
 	"cmp"
 	"compress/gzip"
 	"context"
@@ -46,7 +45,7 @@ func captureTree(ctx context.Context, root, kind string, out io.Writer) ([]byte,
 		return nil, fmt.Errorf("opening the repository: %w", err)
 	}
 	defer func() { _ = repo.Close() }()
-	var buf bytes.Buffer
+	buf := boundedBuffer{limit: archiveLimits.repository}
 	gz := gzip.NewWriter(&buf)
 	t := tree{repo: newRepoPaths(repo), module: kind == models.WorkItemModuleTagSnapshot, tar: tar.NewWriter(gz), out: out}
 	if err := t.addDir(ctx, ".", ".", nil, false); err != nil {

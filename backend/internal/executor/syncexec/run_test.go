@@ -9,8 +9,10 @@ package syncexec
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -337,4 +339,32 @@ func TestExecute_ConfigurationSnapshotAtARequestedCommit(t *testing.T) {
 			t.Errorf("the capture of an absent commit ended %q and uploaded %d byte(s); it must fail without uploading", res.Status, len(api.snapshot))
 		}
 	})
+}
+
+// A sync whose container or pod is told to stop, which nobody canceled, fails with that reason.
+func TestExecute_AnInterruptedSyncIsNotCanceled(t *testing.T) {
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	// The clone's server never answers; the placement is stopped once it is asked.
+	silent, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = silent.Close() })
+	go func() {
+		conn, err := silent.Accept()
+		if err != nil {
+			return
+		}
+		stop()
+		t.Cleanup(func() { _ = conn.Close() })
+	}()
+	api := &fakeAPI{arts: runnercontract.WorkItemArtifacts{
+		ContractVersion: runnercontract.Version, JobID: "wi-stop", Kind: "playbook_snapshot", PlaybookPath: "site.yml",
+		Clone: &runnercontract.CloneSource{URL: "https://" + silent.Addr().String() + "/repo.git", Branch: "main"},
+	}}
+	res := Execute(ctx, executor.NewClient(api.serve(t).URL, "job-token", "runner"), "wi-stop", Options{WorkRoot: t.TempDir()})
+	if res.Status != "failed" || api.complete == nil || api.complete.Status != "failed" || !strings.Contains(api.complete.ErrorMessage, "interrupted") {
+		t.Errorf("result %+v, completion %+v; want a failure that says it was interrupted", res, api.complete)
+	}
 }

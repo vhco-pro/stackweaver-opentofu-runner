@@ -94,16 +94,16 @@ func TestPlacementResourcesMerge(t *testing.T) {
 		},
 		{name: "no defaults and no pool", driver: driver.NameKubernetes, pool: &runnercontract.PoolSettings{}, want: driver.Resources{}},
 		{
-			name: "container driver gets the pool alone", driver: driver.NameContainer, defaults: defaultResources,
-			pool: &runnercontract.PoolSettings{CPULimit: "1", MemoryLimit: "7000K", LimitsRequired: true},
-			want: driver.Resources{CPULimit: "1", MemoryLimit: "7000K", Required: true},
+			name: "a pool's limit replaces the container driver's default", driver: driver.NameContainer, defaults: containerDefaults,
+			pool: &runnercontract.PoolSettings{MemoryLimit: "7000K", LimitsRequired: true},
+			want: with(containerDefaults, func(r *driver.Resources) { r.MemoryLimit, r.Required = "7000K", true }),
 		},
 		{
 			name: "in-process driver gets the pool alone", driver: driver.NameInProcess, defaults: defaultResources,
 			pool: &runnercontract.PoolSettings{MemoryLimit: "512Mi"},
 			want: driver.Resources{MemoryLimit: "512Mi"},
 		},
-		{name: "container driver without a pool", driver: driver.NameContainer, defaults: defaultResources, want: driver.Resources{}},
+		{name: "container driver without a pool", driver: driver.NameContainer, defaults: containerDefaults, want: containerDefaults},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -279,5 +279,18 @@ func TestChainCarriesTheConfiguredValues(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+var containerDefaults = driver.Resources{CPULimit: "2", MemoryLimit: "2Gi", EphemeralStorageLimit: "8Gi"}
+
+// Strict hosted isolation needs limits that hold, so the container driver refuses a placement whose
+// limits its engine cannot enforce, whatever the pool says.
+func TestStrictRequiresEnforcedLimits(t *testing.T) {
+	for _, strict := range []bool{true, false} {
+		l := New(Config{Strict: strict, JobResources: containerDefaults}, newFakeDriver(driver.NameContainer))
+		if got := l.placementResources(&runnercontract.PoolSettings{}).Required; got != strict {
+			t.Errorf("strict %t: required = %t", strict, got)
+		}
 	}
 }

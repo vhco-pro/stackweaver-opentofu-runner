@@ -82,3 +82,16 @@ func containerBindMatches(st containerState, target, source string) bool {
 	}
 	return false
 }
+
+// ContainerRecoveryLookup reports whether the engine has a container, in any state, that was created for
+// a recovery reservation.
+type ContainerRecoveryLookup func(ctx context.Context, allocationID string) (bool, error)
+
+// NewContainerRecoveryLookup returns the lookup on the engine at socket.
+func NewContainerRecoveryLookup(socket string) ContainerRecoveryLookup {
+	e := newEngine(socket)
+	return func(ctx context.Context, allocationID string) (bool, error) {
+		found, err := e.list(ctx, map[string]string{LabelRecoveryPlacement: allocationID})
+		return len(found) > 0, err
+	}
+}

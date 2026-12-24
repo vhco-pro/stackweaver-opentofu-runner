@@ -425,13 +425,19 @@ func (l *Launcher) checkConfig() error {
 	if l.cfg.Strict && l.driver.Name() == driver.NameInProcess {
 		return errors.New("strict hosted isolation (STACKWEAVER_HOSTED_STRICT) forbids the in-process driver: a hosted launcher places every job in a container or pod")
 	}
-	if l.cfg.Strict && l.cfg.NetworkMode == NetworkHostIdentity {
+	return l.cfg.check()
+}
+
+// check refuses what the settings alone rule out. The executable calls it before it builds the
+// driver, which changes the engine's host.
+func (c Config) check() error {
+	if c.Strict && c.NetworkMode == NetworkHostIdentity {
 		return errors.New("strict hosted isolation (STACKWEAVER_HOSTED_STRICT) forbids the host-identity network mode")
 	}
-	if err := (cache.PopulatorConfig{Strict: l.cfg.Strict, VerifyTransparencyLog: l.cfg.VerifyTransparencyLog}).Check(); err != nil {
+	if err := (cache.PopulatorConfig{Strict: c.Strict, VerifyTransparencyLog: c.VerifyTransparencyLog}).Check(); err != nil {
 		return fmt.Errorf("%w: %w", errStrictOffline, err)
 	}
-	if !l.cfg.Hosted && l.cfg.PoolID == "" {
+	if !c.Hosted && c.PoolID == "" {
 		return errors.New("a launcher of an agent pool needs the pool it serves (RUNNER_AGENT_POOL_ID)")
 	}
 	return nil
@@ -541,7 +547,7 @@ func (l *Launcher) loop(ctx context.Context) {
 			state.Status = "busy"
 		}
 		state.Inventory = l.inventoryDue(ctx)
-		listed := l.listed.Swap(nil)
+		listed, claimed := l.listed.Swap(nil), false
 		var resp runnercontract.HeartbeatResponse
 		var err error
 		if free > 0 {
@@ -583,13 +589,13 @@ func (l *Launcher) loop(ctx context.Context) {
 				}
 				if l.claim(ctx, offer) {
 					free--
+					claimed = true
 				}
 			}
 		}
-		if free > 0 && err == nil && len(resp.PendingJobs) > 0 {
-			continue
-		}
-		if free <= 0 || err != nil {
+		// Offers of which none could be claimed, such as a job whose earlier attempt still stops here,
+		// are offered again by the next heartbeat, so that one waits.
+		if free <= 0 || err != nil || len(resp.PendingJobs) > 0 && !claimed {
 			select {
 			case <-ctx.Done():
 			case <-l.done:

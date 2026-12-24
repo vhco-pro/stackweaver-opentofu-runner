@@ -613,7 +613,7 @@ func TestReconcileRecovery_SettledOriginalClaimReleasesItsPlacement(t *testing.T
 					if probes != 1 || launcher.running() != 0 || len(d.killed) != 1 || len(d.removed) != 1 || d.removed[0].Canceled != scenario.canceled {
 						t.Errorf("classified original claim remains reserved or has wrong cancellation: probes=%d running=%d killed=%v removed=%+v", probes, launcher.running(), d.killed, d.removed)
 					}
-				} else if launcher.running() != 1 || len(d.killed) != 0 || len(d.removed) != 0 || d.exits["run-recovery"] != nil {
+				} else if launcher.running() != 1 || len(d.killed) != 0 || len(d.removed) != 0 || (scenario.name != "bare403" && d.exits["run-recovery"] != nil) {
 					t.Error("unclassified outcome or unmatched credentials changed supervision or capacity")
 				}
 			})
@@ -797,6 +797,38 @@ func TestReconcileRecovery_FailedStopOfAnEndedPlacement(t *testing.T) {
 		l.removeRecovered(t.Context(), restartedDestroyPlacement())
 		if len(d.kills) != 1 {
 			t.Errorf("%d stops of a placement that had ended, want 1", len(d.kills))
+		}
+	})
+}
+
+// A job the API refuses keeps its slot while its placement runs. Once the placement has ended, there is
+// nothing left to protect: the slot is free, and the job itself is left alone.
+func TestReconcileRecovery_ARefusedJobFreesItsSlotWhenItEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		api := newReconciliationAPI()
+		api.claims = []runnercontract.ActiveClaim{}
+		api.statusHTTP, api.statusReadyAt = http.StatusForbidden, time.Now().Add(24*time.Hour)
+		api.base.jobOffers = []runnercontract.PendingJob{}
+		d := newFakeDriver("container")
+		d.reattach = true
+		d.listed = []driver.Placement{restartedDestroyPlacement()}
+		launcher, cancel, done := startReconciliationLauncher(t, api, d)
+		defer finishRecoveryLauncher(t, d, cancel, done)
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		if launcher.running() != 1 {
+			t.Fatal("a refused job that still runs lost its slot")
+		}
+		d.end("run-recovery", 0)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if launcher.running() != 0 {
+			t.Error("a refused job that has ended still holds its slot")
+		}
+		api.base.mu.Lock()
+		defer api.base.mu.Unlock()
+		if len(api.base.failed) != 0 {
+			t.Errorf("the launcher reported the refused job: %+v", api.base.failed)
 		}
 	})
 }

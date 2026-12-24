@@ -335,7 +335,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	}
 	cmd.WaitDelay = 60 * time.Second
 
-	fullOutput := &bytes.Buffer{}
+	fullOutput := executor.NewTail(executor.MaxReportedOutput)
 	streamer := &streamWriter{ctx: runCtx, client: c, jobID: job.ID, phase: logPhase, buffer: &bytes.Buffer{}, lastSend: time.Now(), planned: planned}
 	cmd.Stdout, cmd.Stderr = jobOutputWriters(streamer, fullOutput, stdout, stderr)
 	// The log opens with what the organization's cache supplied (AC33).
@@ -365,6 +365,9 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	}
 
 	if stopped {
+		if c.Interrupted(ctx, job.ID, context.Cause(runCtx)) {
+			return failed(fullOutput.String(), executor.ErrInterrupted)
+		}
 		return Result{Status: "canceled", ExitCode: 1, Output: fullOutput.String(), Err: runErr}, ""
 	}
 
@@ -697,15 +700,16 @@ type streamWriter struct {
 	planned []logparser.PlannedResource
 	// final is set before the last flush, which always carries the phase state.
 	final     bool
-	all       bytes.Buffer
-	lastState time.Time
+	log       phaseLog
+	nextState time.Time
 }
 
-// phaseStateEvery bounds how often a phase's whole output is parsed for its state.
+// phaseStateEvery bounds how often a phase's log is parsed for its state. A long log takes a while to
+// parse, so the next parse also waits ten times as long as the last one took.
 const phaseStateEvery = 2 * time.Second
 
 func (w *streamWriter) Write(p []byte) (int, error) {
-	w.all.Write(p)
+	_, _ = w.log.Write(p)
 	n, err := w.buffer.Write(p)
 	if time.Since(w.lastSend) > time.Second || w.buffer.Len() > 4096 {
 		w.flush()
@@ -722,11 +726,11 @@ func (w *streamWriter) flush() {
 	req := runnercontract.JobOutputRequest{Output: w.buffer.String(), Stream: w.phase}
 	w.buffer.Reset()
 	w.lastSend = time.Now()
-	if w.final || time.Since(w.lastState) >= phaseStateEvery {
-		w.lastState = time.Now()
-		if parsed, err := logparser.ParseApplyLogs(w.all.String(), w.planned); err == nil {
+	if began := time.Now(); w.final || began.After(w.nextState) {
+		if parsed, err := logparser.ParseApplyLogs(w.log.String(), w.planned); err == nil {
 			req.PhaseState = &runnercontract.PhaseState{Phase: w.phase, Resources: parsed.Resources, Summary: parsed.Summary}
 		}
+		w.nextState = time.Now().Add(max(phaseStateEvery, 10*time.Since(began)))
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(w.ctx), 10*time.Second)
 	defer cancel()

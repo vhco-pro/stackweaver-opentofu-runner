@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -150,5 +151,34 @@ func TestOutputReportsTheDriversPlacementAndDigest(t *testing.T) {
 	_ = c.Output(t.Context(), "job-1", runnercontract.JobOutputRequest{Output: "x", Stream: "stdout"})
 	if len(seen) != 1 || seen[0].PlacementID != "inprocess-job-1-1" || seen[0].Node != "host-a" {
 		t.Errorf("in-process executor reported %+v, want the driver's placement", seen)
+	}
+}
+
+// A job whose placement is told to stop was canceled only when the API says so.
+func TestInterruptedAsksTheAPI(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		code  int
+		body  string
+		cause error
+		want  bool
+	}{
+		{"still running", http.StatusOK, `{"status":"running"}`, context.Canceled, true},
+		{"canceled meanwhile", http.StatusOK, `{"status":"canceled"}`, context.Canceled, false},
+		{"no answer", http.StatusBadGateway, ``, context.Canceled, true},
+		{"stopped by the API", http.StatusOK, `{"status":"running"}`, ErrJobStopped, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(c.code)
+				_, _ = io.WriteString(w, c.body)
+			}))
+			t.Cleanup(srv.Close)
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			if got := NewClient(srv.URL, "tok", "r1").Interrupted(ctx, "run-x", c.cause); got != c.want {
+				t.Errorf("Interrupted = %t, want %t", got, c.want)
+			}
+		})
 	}
 }

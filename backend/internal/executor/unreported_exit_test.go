@@ -46,7 +46,8 @@ func TestExitCode_AnUnreportedCompletionLeavesTheReportToTheLauncher(t *testing.
 		{"failed, the API unreachable", unreachable, "failed", ExitUnreported},
 		{"completed, the API unreachable", unreachable, "completed", ExitUnreported},
 		{"failed, the API refusing", answering(http.StatusInternalServerError), "failed", ExitUnreported},
-		{"canceled, the API unreachable", unreachable, "canceled", ExitStopped},
+		{"canceled, the API unreachable", unreachable, "canceled", ExitUnreported},
+		{"canceled, reported", answering(http.StatusOK), "canceled", ExitStopped},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)

@@ -134,7 +134,11 @@ type engineInfo struct {
 	MemoryLimit     bool
 	CPUShares       bool
 	NCPU            int
+	// LoggingDriver is the log driver of a container that names none.
+	LoggingDriver string
 }
+
+func (i engineInfo) enforcesLimits() bool { return i.CgroupVersion == "2" || i.MemoryLimit }
 
 func (e *engine) info(ctx context.Context) (engineInfo, error) {
 	var out engineInfo
@@ -173,7 +177,13 @@ type hostConfig struct {
 	PidsLimit      *int64 `json:",omitempty"`
 	Runtime        string `json:",omitempty"`
 	ExtraHosts     []string
-	Init           *bool `json:",omitempty"`
+	Init           *bool      `json:",omitempty"`
+	LogConfig      *logConfig `json:",omitempty"`
+}
+
+type logConfig struct {
+	Type   string
+	Config map[string]string
 }
 
 type mountSpec struct {
@@ -290,6 +300,11 @@ func (e *engine) stop(ctx context.Context, id string, grace time.Duration) error
 	return err
 }
 
+// removeStopped removes a container that is not running; the engine refuses one that is.
+func (e *engine) removeStopped(ctx context.Context, id string) error {
+	return e.do(ctx, http.MethodDelete, "/containers/"+id, url.Values{"v": {"1"}}, nil, nil)
+}
+
 func (e *engine) remove(ctx context.Context, id string) error {
 	return e.do(ctx, http.MethodDelete, "/containers/"+id, url.Values{"force": {"1"}, "v": {"1"}}, nil, nil)
 }
@@ -309,6 +324,7 @@ type containerState struct {
 		Labels map[string]string
 	}
 	State struct {
+		Status    string
 		Running   bool
 		Pid       int
 		ExitCode  int

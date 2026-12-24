@@ -56,6 +56,8 @@ type fakeAPI struct {
 	drain            bool     // the heartbeat answers Drain, as after POST /runners/:id/actions/drain
 	reapRunners      []string // the heartbeat names these lost runners of the pool for reaping
 	heartbeats       int
+	// keepOffering offers the same work again, as the API does until it is claimed.
+	keepOffering bool
 	// onStart runs when a job is claimed (POST /start), before the claim is answered.
 	onStart func(job string)
 	srv     *httptest.Server
@@ -116,7 +118,10 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var out []runnercontract.PendingJob
 		if req.AvailableCapacity > 0 {
 			n := min(req.AvailableCapacity, len(f.offers))
-			out, f.offers = f.offers[:n], f.offers[n:]
+			out = f.offers[:n]
+			if !f.keepOffering {
+				f.offers = f.offers[n:]
+			}
 		}
 		if req.Inventory != nil {
 			f.inventory = req.Inventory

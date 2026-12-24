@@ -43,6 +43,7 @@ type containerRecoveryHostConfig struct {
 type containerRecoveryHost struct {
 	cfg     containerRecoveryHostConfig
 	inspect driver.ContainerRecoveryInspector
+	placed  driver.ContainerRecoveryLookup
 	vault   *retention.Store
 	root    *os.Root
 	mu      sync.Mutex
@@ -57,6 +58,8 @@ type containerRecoveryAllocation struct {
 	Group       string `json:"group,omitempty"`
 	StoppedAt   string `json:"stopped_at,omitempty"`
 	Driver      string `json:"driver,omitempty"`
+	// ReservedAt is zero in a record written before it existed.
+	ReservedAt time.Time `json:"reserved_at,omitzero"`
 }
 
 type containerRecoveryController interface {
@@ -102,7 +105,7 @@ func openContainerRecoveryHost(cfg containerRecoveryHostConfig, vault *retention
 		_ = root.Close()
 		return nil, nil, err
 	}
-	host := &containerRecoveryHost{cfg: cfg, inspect: driver.NewContainerRecoveryInspector(cfg.EngineSocket), vault: vault, root: root}
+	host := &containerRecoveryHost{cfg: cfg, inspect: driver.NewContainerRecoveryInspector(cfg.EngineSocket), placed: driver.NewContainerRecoveryLookup(cfg.EngineSocket), vault: vault, root: root}
 	return host, func() {
 		_ = dir.Close()
 		_ = root.Close()
@@ -126,16 +129,38 @@ func (h *containerRecoveryHost) Reserve(ctx context.Context, req driver.Containe
 	switch {
 	case err == nil && allocation.RunID == req.JobID && allocation.Attempt == req.Attempt && allocation.Driver == req.Driver:
 		slot.ID = allocation.ID
+		if allocation.ContainerID == "" {
+			// Asked for again, so its container is about to be created.
+			allocation.ReservedAt = time.Now().UTC()
+			return slot, h.saveAllocation(allocation)
+		}
 		return slot, nil
-	case !errors.Is(err, os.ErrNotExist):
+	case !errors.Is(err, os.ErrNotExist) && (err != nil || !h.abandoned(ctx, allocation)):
 		return driver.ContainerRecoverySlot{}, errors.Join(driver.ErrContainerRecoveryUnavailable, err)
 	}
-	allocation = containerRecoveryAllocation{ID: uuid.NewString(), RunID: req.JobID, Attempt: req.Attempt, Driver: req.Driver}
+	allocation = containerRecoveryAllocation{ID: uuid.NewString(), RunID: req.JobID, Attempt: req.Attempt, Driver: req.Driver, ReservedAt: time.Now().UTC()}
 	if err := h.saveAllocation(allocation); err != nil {
 		return driver.ContainerRecoverySlot{}, err
 	}
 	slot.ID = allocation.ID
 	return slot, nil
+}
+
+// abandonedAfter is how long a launcher may take from its reservation to its container, which follow each
+// other at once.
+const abandonedAfter = 2 * time.Minute
+
+// abandoned reports whether a reservation never got a container: its launcher could not create one, or
+// stopped first. Nothing ran and nothing was retained for it, so the slot is free. A container that
+// appears for it later may see the next reservation's placement record, because both mount the same
+// control directory. It still starts nothing: it is not attached, and the supervisor compares the
+// claim's placement with the container that the record names.
+func (h *containerRecoveryHost) abandoned(ctx context.Context, a containerRecoveryAllocation) bool {
+	if a.Driver != driver.NameContainer || a.ContainerID != "" || time.Since(a.ReservedAt) < abandonedAfter {
+		return false
+	}
+	placed, err := h.placed(ctx, a.ID)
+	return err == nil && !placed
 }
 
 func (h *containerRecoveryHost) Attach(ctx context.Context, allocationID, containerID string, attempt int) error {

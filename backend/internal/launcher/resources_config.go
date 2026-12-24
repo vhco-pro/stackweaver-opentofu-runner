@@ -3,6 +3,7 @@
 package launcher
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math/big"
@@ -13,7 +14,8 @@ import (
 )
 
 // The job resource variables: the requests and limits of every job pod a Kubernetes-driver
-// launcher places (hosted job pod resources). The binary has no defaults for them; the operator
+// launcher places (hosted job pod resources), and the limits of every job container of a
+// container-driver launcher. The binary has no defaults for them; the operator
 // sets them in the launcher's environment.
 const (
 	EnvJobCPURequest              = "RUNNER_JOB_CPU_REQUEST"
@@ -62,9 +64,9 @@ var jobResourcePairs = [][2]string{
 }
 
 // jobResourcesFromEnv reads the six job resource variables into cfg.JobResources. A variable that
-// is absent, empty or only whitespace is unset. A set one applies to the Kubernetes driver only:
-// any other driver refuses it, naming each set variable with its value. On the Kubernetes driver
-// each value must be a valid setting (driver.ParseSetting), a request must not exceed its limit,
+// is absent, empty or only whitespace is unset. The Kubernetes driver takes all six and the container
+// driver the three limits; a driver refuses the others, naming each set variable with its value. Each
+// value must be a valid setting (driver.ParseSetting), a request must not exceed its limit,
 // and in effective hosted strict mode all three limits must be set. Every problem is reported in
 // one error. It runs before the driver is built and before toolchain discovery, so a refused value
 // never starts a driver or registers.
@@ -79,16 +81,22 @@ func jobResourcesFromEnv(cfg *Config, getenv func(string) string) error {
 			}
 		}
 	}
-	if firstOf(getenv(EnvDriver), driver.NameInProcess) != driver.NameKubernetes {
-		if len(names) == 0 {
-			return nil
+	name := firstOf(getenv(EnvDriver), driver.NameInProcess)
+	var refused []string
+	for _, pair := range jobResourcePairs {
+		if set[pair[0]] != "" && name != driver.NameKubernetes {
+			refused = append(refused, fmt.Sprintf("%s=%q", pair[0], set[pair[0]]))
 		}
-		quoted := make([]string, len(names))
-		for i, name := range names {
-			quoted[i] = fmt.Sprintf("%s=%q", name, set[name])
+		if set[pair[1]] != "" && name != driver.NameKubernetes && name != driver.NameContainer {
+			refused = append(refused, fmt.Sprintf("%s=%q", pair[1], set[pair[1]]))
 		}
-		return fmt.Errorf("%s: the job resource variables apply to the Kubernetes driver only (%s=%s)",
-			strings.Join(quoted, ", "), EnvDriver, driver.NameKubernetes)
+	}
+	if len(refused) > 0 {
+		return fmt.Errorf("%s: the job requests apply to the Kubernetes driver and the job limits to the Kubernetes driver and the container driver (%s=%s)",
+			strings.Join(refused, ", "), EnvDriver, name)
+	}
+	if name == driver.NameInProcess {
+		return nil
 	}
 	var problems []string
 	values := map[string]*big.Rat{}
@@ -129,8 +137,9 @@ func jobResourcesFromEnv(cfg *Config, getenv func(string) string) error {
 	return nil
 }
 
-// placementResources are a claim's resources on the given driver. The container and in-process
-// drivers get the pool's settings alone, as their own conversion reads them. The Kubernetes driver
+// placementResources are a claim's resources on the given driver. The in-process driver gets the
+// pool's settings alone. On the container driver a pool limit replaces the launcher's default. The
+// Kubernetes driver
 // starts from the launcher's defaults: a pool limit that is set replaces that limit, forwarded as
 // the pool's string except that a readable memory value's uppercase K is written as k; a request
 // above its effective limit, compared exactly, takes the limit's string; and for a pool value the
@@ -138,10 +147,15 @@ func jobResourcesFromEnv(cfg *Config, getenv func(string) string) error {
 // so no request reaches the pod uncompared with its limit.
 func placementResources(driverName string, defaults driver.Resources, pool *runnercontract.PoolSettings) driver.Resources {
 	if driverName != driver.NameKubernetes {
-		if pool == nil {
-			return driver.Resources{}
+		var r driver.Resources
+		if driverName == driver.NameContainer {
+			r = defaults
 		}
-		return driver.Resources{CPULimit: pool.CPULimit, MemoryLimit: pool.MemoryLimit, Required: pool.LimitsRequired}
+		if pool != nil {
+			r.CPULimit, r.MemoryLimit = cmp.Or(pool.CPULimit, r.CPULimit), cmp.Or(pool.MemoryLimit, r.MemoryLimit)
+			r.Required = pool.LimitsRequired
+		}
+		return r
 	}
 	r := defaults
 	if pool == nil {
@@ -176,5 +190,10 @@ func placementResources(driverName string, defaults driver.Resources, pool *runn
 
 // placementResources are the resources of this launcher's next claim for a job of pool.
 func (l *Launcher) placementResources(pool *runnercontract.PoolSettings) driver.Resources {
-	return placementResources(l.driver.Name(), l.cfg.JobResources, pool)
+	r := placementResources(l.driver.Name(), l.cfg.JobResources, pool)
+	// Strict hosted isolation needs the limits at start, so they have to hold.
+	if l.cfg.Strict && l.driver.Name() == driver.NameContainer {
+		r.Required = true
+	}
+	return r
 }

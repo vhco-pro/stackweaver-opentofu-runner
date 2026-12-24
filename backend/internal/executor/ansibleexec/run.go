@@ -55,7 +55,7 @@ type Result struct {
 }
 
 // maxPlaybookSnapshotBytes matches the API cap on a compressed playbook archive.
-const maxPlaybookSnapshotBytes = 32 << 20
+const maxPlaybookSnapshotBytes = runnercontract.MaxPlaybookSnapshotBytes
 
 // Execute runs one Ansible job end to end: it fetches the artifacts, runs the play and reports the
 // completion, and returns what it reported.
@@ -118,6 +118,12 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	defer stop(nil)
 	go c.WatchCancellation(jobCtx, job.ID, interval, stop)
 	stopped := func() bool { return jobCtx.Err() != nil }
+	endStopped := func() Result {
+		if c.Interrupted(ctx, job.ID, context.Cause(jobCtx)) {
+			return failed(executor.ErrInterrupted.Error())
+		}
+		return Result{Status: "canceled"}
+	}
 	events := apiSink{client: c, jobID: job.ID}
 
 	// The deployment's mirrors, proxy and CA, for the clone, the Galaxy install and the play alike.
@@ -160,7 +166,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		cancelDL()
 		if err != nil {
 			if stopped() {
-				return Result{Status: "canceled"}
+				return endStopped()
 			}
 			var statusError *executor.StatusError
 			if errors.Is(err, executor.ErrDownloadContentChanged) || errors.As(err, &statusError) && statusError.Code == http.StatusPreconditionFailed {
@@ -241,7 +247,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		Cache:       galaxyCache,
 	})
 	if stopped() {
-		return Result{Status: "canceled"}
+		return endStopped()
 	}
 	if galaxyErr != nil {
 		return failed("Failed to install the Galaxy requirements: " + galaxyErr.Error())
@@ -353,17 +359,17 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	// the playbook (roles/, group_vars/, files/) from the playbook's own directory.
 	cmd.Dir = repoDir
 	cmd.Env = env
-	var stderr bytes.Buffer
+	stderr := executor.NewTail(executor.MaxReportedOutput)
 	stdoutW := &streamWriter{client: c, jobID: job.ID, stream: "stdout"}
 	stderrW := &streamWriter{client: c, jobID: job.ID, stream: "stderr"}
 	cmd.Stdout = stdoutW
-	cmd.Stderr = io.MultiWriter(&stderr, stderrW)
+	cmd.Stderr = io.MultiWriter(stderr, stderrW)
 
 	err = executor.Run(runCtx, cmd)
 	stdoutW.flush(jobCtx)
 	stderrW.flush(jobCtx)
 	if stopped() {
-		return Result{Status: "canceled"}
+		return endStopped()
 	}
 	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 		return failed(fmt.Sprintf("job timeout exceeded (%ds): ansible-playbook was killed", arts.JobConfig.TimeoutSeconds))
@@ -582,20 +588,36 @@ type streamWriter struct {
 
 	mu     sync.Mutex
 	buffer bytes.Buffer
+	// skipping drops the rest of a line that was too long.
+	skipping bool
 }
+
+// maxLineBytes is the longest line sent: the API refuses a larger output body.
+const maxLineBytes = 4 << 20
+
+const longLine = "[a line longer than 4 MiB was omitted]\n"
 
 func (w *streamWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.buffer.Write(p)
-	for {
-		line, err := w.buffer.ReadString('\n')
-		if err != nil {
-			// No complete line yet: keep it for the next write.
-			w.buffer.WriteString(line)
-			break
+	for rest := p; len(rest) > 0; {
+		part, after, ended := bytes.Cut(rest, []byte("\n"))
+		rest = after
+		if !w.skipping {
+			w.buffer.Write(part)
 		}
-		w.send(context.Background(), line)
+		if w.buffer.Len() > maxLineBytes {
+			w.buffer = bytes.Buffer{}
+			w.skipping = true
+			w.send(context.Background(), longLine)
+		}
+		if ended {
+			if !w.skipping {
+				w.send(context.Background(), w.buffer.String()+"\n")
+			}
+			w.buffer.Reset()
+			w.skipping = false
+		}
 	}
 	return len(p), nil
 }

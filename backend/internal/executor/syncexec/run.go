@@ -16,8 +16,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -134,6 +136,9 @@ func run(ctx context.Context, c *executor.Client, jobID string, arts *runnercont
 
 	err = runKind(jobCtx, c, jobID, arts, cl, workDir, secrets, env, out, result)
 	if cause := context.Cause(jobCtx); errors.Is(cause, executor.ErrJobStopped) || ctx.Err() != nil {
+		if c.Interrupted(ctx, jobID, cause) {
+			return failed(executor.ErrInterrupted)
+		}
 		return Result{Status: "canceled", ErrorMessage: "the work item was stopped"}, result
 	}
 	if timed.Err() != nil {
@@ -323,49 +328,39 @@ func inventoryFile(repo, rel string) (string, error) {
 	return file, nil
 }
 
-// refuseOutsideLinks fails when a symbolic link of the clone repo resolves to a path outside it, or
-// into its .git.
+// refuseOutsideLinks fails when a symbolic link of the clone repo leads outside it, or into its .git.
 func refuseOutsideLinks(repo string) error {
-	return filepath.WalkDir(repo, func(path string, d os.DirEntry, err error) error {
+	root, err := os.OpenRoot(repo)
+	if err != nil {
+		return fmt.Errorf("reading the clone: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+	paths := newRepoPaths(root)
+	return fs.WalkDir(root.FS(), ".", func(name string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return fmt.Errorf("reading the clone: %w", err)
 		}
-		if d.IsDir() && d.Name() == ".git" {
-			return filepath.SkipDir
+		if d.IsDir() && isGitDir(d.Name()) {
+			return fs.SkipDir
 		}
-		if d.Type()&os.ModeSymlink == 0 || insideClone(repo, path) {
+		if d.Type()&fs.ModeSymlink == 0 {
 			return nil
 		}
-		// A link to nothing is no way out as long as what it names is in the repository.
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			target, err := os.Readlink(path)
-			if err != nil {
-				return fmt.Errorf("reading the clone: %w", err)
-			}
-			// The directory it names is followed as it stands, ".." after a link included.
-			dir := filepath.Dir(path) + "/" + target[:strings.LastIndex(target, "/")+1]
-			if !filepath.IsAbs(target) && insideClone(repo, dir) {
-				return nil
-			}
+		if _, ok := paths.follow(name); ok {
+			return nil
 		}
-		rel, _ := filepath.Rel(repo, path)
-		return fmt.Errorf("the symbolic link %s leaves the repository; remove it or point it at a file of the repository", filepath.ToSlash(rel))
+		target, err := root.Readlink(filepath.FromSlash(name))
+		if err != nil {
+			return fmt.Errorf("reading the clone: %w", err)
+		}
+		// A link to nothing is no way out as long as what it names is in the repository. When that is a
+		// link itself, it is judged on its own.
+		dir, last := path.Split(filepath.ToSlash(target))
+		if _, _, ok := paths.walk(path.Dir(name), dir); ok && !path.IsAbs(target) && last != ".." && !isGitDir(last) {
+			return nil
+		}
+		return fmt.Errorf("the symbolic link %s leaves the repository; remove it or point it at a file of the repository", name)
 	})
-}
-
-// insideClone reports whether path, once every link in it is followed, is in the clone repo and not
-// in its .git.
-func insideClone(repo, path string) bool {
-	root, err := filepath.EvalSymlinks(repo)
-	if err != nil {
-		return false
-	}
-	real, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return false
-	}
-	rel, err := filepath.Rel(root, real)
-	return err == nil && filepath.IsLocal(rel) && rel != ".git" && !strings.HasPrefix(rel, ".git"+string(filepath.Separator))
 }
 
 func branchOf(src *runnercontract.CloneSource) string {
