@@ -24,12 +24,12 @@ func prefetchBudgetEntry(ctx context.Context, client *Client, directory, payload
 	sum := sha256.Sum256([]byte(payload))
 	digest := hex.EncodeToString(sum[:])
 	descriptor := &runnercontract.CacheDescriptor{
-		OrganizationID: "11111111-1111-4111-8111-111111111111",
-		Entries:        []runnercontract.CacheEntryRef{{CacheEntry: runnercontract.CacheEntry{Kind: runnercontract.CacheKindProvider, SHA256: digest}}},
+		OrganizationID: "11111111-1111-4111-8111-111111111111", AgentPoolID: "aaaaaaaa-1111-4111-8111-111111111111",
+		Entries: []runnercontract.CacheEntryRef{{CacheEntry: runnercontract.CacheEntry{Kind: runnercontract.CacheKindProvider, SHA256: digest}}},
 	}
 	readThrough := &cache.ReadThrough{Dir: directory, Source: clientSource{client}}
-	orgDirectory, err := readThrough.Prepare(ctx, descriptor)
-	return filepath.Join(orgDirectory, "provider", digest), err
+	poolDirectory, err := readThrough.Prepare(ctx, descriptor)
+	return filepath.Join(poolDirectory, "provider", digest), err
 }
 
 func TestLauncherPrefetch_RetriesInterruptedBody(t *testing.T) {

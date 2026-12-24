@@ -39,16 +39,71 @@ func (s *fakeSource) Fetch(_ context.Context, org string, kind runnercontract.Ca
 }
 
 func descriptor(org string, entries ...runnercontract.CacheEntry) *runnercontract.CacheDescriptor {
-	d := &runnercontract.CacheDescriptor{OrganizationID: org}
+	d := &runnercontract.CacheDescriptor{OrganizationID: org, AgentPoolID: poolA}
 	for _, e := range entries {
 		d.Entries = append(d.Entries, runnercontract.CacheEntryRef{CacheEntry: e})
 	}
 	return d
 }
 
-const orgA = "11111111-1111-1111-1111-111111111111"
+const (
+	orgA  = "11111111-1111-1111-1111-111111111111"
+	poolA = "aaaaaaaa-1111-1111-1111-111111111111"
+	poolB = "bbbbbbbb-1111-1111-1111-111111111111"
+)
 
-func TestReadThrough_PlacesOnlyVerifiedEntriesUnderTheOrganization(t *testing.T) {
+// A job's mount is its pool's directory: neither what another pool's jobs left on the node nor what
+// the layout without pools holds is in it, and a descriptor without a pool prepares none.
+func TestReadThrough_MountsOnlyThePoolsEntries(t *testing.T) {
+	mine, others, old := []byte("pool A's provider"), []byte("pool B's provider"), []byte("a provider of the old layout")
+	entry := func(b []byte) runnercontract.CacheEntry {
+		return runnercontract.CacheEntry{Kind: runnercontract.CacheKindProvider, SHA256: digest(b)}
+	}
+	src := &fakeSource{objects: map[string][]byte{orgA + "/provider/" + digest(mine): mine, orgA + "/provider/" + digest(others): others}}
+	rt := &ReadThrough{Dir: t.TempDir(), Source: src}
+	legacy := filepath.Join(rt.Dir, orgA, "provider")
+	if err := os.MkdirAll(legacy, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacy, digest(old)), old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	forB := descriptor(orgA, entry(others))
+	forB.AgentPoolID = poolB
+	if _, err := rt.Prepare(t.Context(), forB); err != nil {
+		t.Fatal(err)
+	}
+
+	prepared, err := rt.PrepareJob(t.Context(), descriptor(orgA, entry(mine)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(rt.Dir, prepared.Subpath); prepared.Dir != want || prepared.Subpath != orgA+"/"+poolA {
+		t.Errorf("mounts %s, subpath %s; want the pool's directory", prepared.Dir, prepared.Subpath)
+	}
+	var mounted []string
+	if err := filepath.WalkDir(prepared.Dir, func(path string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			mounted = append(mounted, filepath.Base(path))
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(mounted) != 1 || mounted[0] != digest(mine) {
+		t.Errorf("the mount holds %v, want only %s", mounted, digest(mine))
+	}
+
+	for _, pool := range []string{"", "..", "not-a-pool"} {
+		d := descriptor(orgA, entry(mine))
+		d.AgentPoolID = pool
+		if prepared, err := rt.PrepareJob(t.Context(), d); err == nil {
+			t.Errorf("pool %q prepared the mount %q", pool, prepared.Dir)
+		}
+	}
+}
+
+func TestReadThrough_PlacesOnlyVerifiedEntriesUnderThePool(t *testing.T) {
 	good := []byte("tofu 1.10.0 linux_amd64 zip")
 	forged := []byte("not what the key says")
 	src := &fakeSource{objects: map[string][]byte{
@@ -65,8 +120,8 @@ func TestReadThrough_PlacesOnlyVerifiedEntriesUnderTheOrganization(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if dir != filepath.Join(rt.Dir, orgA) {
-		t.Errorf("the mount source is %s, want the organization's directory", dir)
+	if dir != filepath.Join(rt.Dir, orgA, poolA) {
+		t.Errorf("the mount source is %s, want the pool's directory", dir)
 	}
 	got, err := os.ReadFile(filepath.Join(dir, "tofu", digest(good))) //nolint:gosec // G304: the test's own directory
 	if err != nil || !bytes.Equal(got, good) {

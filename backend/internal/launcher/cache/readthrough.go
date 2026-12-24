@@ -14,6 +14,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"sync"
@@ -39,9 +40,9 @@ type retryableSource interface {
 }
 
 // ReadThrough is the launcher-owned node-local copy of the caches of the organizations whose jobs
-// the launcher runs (decision 19), laid out <Dir>/<organization>/<kind>/<sha256>. Only the launcher
-// writes it: it fetches what a claimed job's descriptor names and the node lacks, verifies the
-// sha256 before placing the file, and mounts the organization's directory read-only into the job.
+// the launcher runs (decision 19), laid out <Dir>/<organization>/<pool>/<kind>/<sha256>. Only the
+// launcher writes it: it fetches what a claimed job's descriptor names and the node lacks, verifies
+// the sha256 before placing the file, and mounts the pool's directory read-only into the job.
 type ReadThrough struct {
 	Dir    string
 	Source Source
@@ -59,7 +60,7 @@ func (r *ReadThrough) logf(format string, args ...any) {
 	}
 }
 
-// Prepare makes every entry of d present and verified under its organization's directory and
+// Prepare makes every entry of d present and verified under its pool's directory and
 // returns that directory, the source of the job's read-only mount. An entry the API does not hold,
 // or whose body does not hash to its key, is left out: the executor fetches what it lacks through
 // its blob route, and verifies everything it reads either way.
@@ -70,11 +71,13 @@ func (r *ReadThrough) Prepare(ctx context.Context, d *runnercontract.CacheDescri
 
 // Preparation is the cache mount and the optional remote-acquisition state for one job.
 type Preparation struct {
-	Dir             string
+	Dir string
+	// Subpath is Dir below the read-through's directory, for a mount of the volume that holds it.
+	Subpath         string
 	RemoteExhausted bool
 }
 
-// PrepareJob warms the organization cache without delaying a claim behind another
+// PrepareJob warms the pool's part of the cache without delaying a claim behind another
 // job's prefetch. The mount remains usable during warm-up because entries are published
 // by verified atomic rename and readers verify the local bytes.
 func (r *ReadThrough) PrepareJob(ctx context.Context, d *runnercontract.CacheDescriptor) (Preparation, error) {
@@ -84,9 +87,13 @@ func (r *ReadThrough) PrepareJob(ctx context.Context, d *runnercontract.CacheDes
 	if _, err := uuid.Parse(d.OrganizationID); err != nil {
 		return Preparation{}, fmt.Errorf("the cache descriptor names organization %q: %w", d.OrganizationID, err)
 	}
-	prepared := Preparation{Dir: filepath.Join(r.Dir, d.OrganizationID)}
+	if _, err := uuid.Parse(d.AgentPoolID); err != nil {
+		return Preparation{}, fmt.Errorf("the cache descriptor names pool %q: %w", d.AgentPoolID, err)
+	}
+	subpath := path.Join(d.OrganizationID, d.AgentPoolID)
+	prepared := Preparation{Dir: filepath.Join(r.Dir, filepath.FromSlash(subpath)), Subpath: subpath}
 	if err := os.MkdirAll(prepared.Dir, 0o755); err != nil { //nolint:gosec // G301: the job reads it through a read-only mount
-		return Preparation{}, fmt.Errorf("creating the organization's cache directory: %w", err)
+		return Preparation{}, fmt.Errorf("creating the pool's cache directory: %w", err)
 	}
 	if !r.mu.TryLock() {
 		return prepared, ctx.Err()
@@ -97,11 +104,11 @@ func (r *ReadThrough) PrepareJob(ctx context.Context, d *runnercontract.CacheDes
 		if !e.Kind.Valid() || !validDigest(e.SHA256) {
 			continue
 		}
-		path := filepath.Join(prepared.Dir, string(e.Kind), e.SHA256)
-		keep[path] = true
-		if fileHashes(path, e.SHA256) {
+		file := filepath.Join(prepared.Dir, string(e.Kind), e.SHA256)
+		keep[file] = true
+		if fileHashes(file, e.SHA256) {
 			now := time.Now()
-			_ = os.Chtimes(path, now, now)
+			_ = os.Chtimes(file, now, now)
 			continue
 		}
 		if prepared.RemoteExhausted {
@@ -109,8 +116,8 @@ func (r *ReadThrough) PrepareJob(ctx context.Context, d *runnercontract.CacheDes
 		}
 		// An absent or altered copy is never used. Fetch it while this job
 		// still has remote acquisition available.
-		_ = os.Remove(path)
-		exhausted, err := r.fetch(ctx, d.OrganizationID, e.CacheEntry, path)
+		_ = os.Remove(file)
+		exhausted, err := r.fetch(ctx, d.OrganizationID, e.CacheEntry, file)
 		prepared.RemoteExhausted = exhausted
 		if err != nil {
 			if ctx.Err() != nil {

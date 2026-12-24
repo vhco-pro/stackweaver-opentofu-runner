@@ -170,24 +170,24 @@ func TestContainerMountsACacheDirectoryWithAColonInItsPath(t *testing.T) {
 // An engine that keeps the subpath gets the volume mount as asked, and nothing else.
 func TestContainerMountsTheCacheVolumeSubpathWhereTheEngineKeepsIt(t *testing.T) {
 	f := &cacheEngine{honoursSubpath: true, keepsBinds: true, volume: map[string]any{"Name": "cache", "Driver": "local", "Mountpoint": "/var/lib/docker/volumes/cache/_data"}}
-	cfg := placeWithCache(t, f, &CacheMount{Volume: "cache", Subpath: "org-1"})
+	cfg := placeWithCache(t, f, &CacheMount{Volume: "cache", Subpath: "org-1/pool-1"})
 	if len(f.created) != 1 || len(cfg.HostConfig.Binds) != 0 {
 		t.Fatalf("created %d containers, binds %v; want one container and the volume mount", len(f.created), cfg.HostConfig.Binds)
 	}
 	if !slices.ContainsFunc(cfg.HostConfig.Mounts, func(m mountSpec) bool {
-		return m.Target == CacheMountPath && m.VolumeOptions != nil && m.VolumeOptions.Subpath == "org-1" && m.ReadOnly
+		return m.Target == CacheMountPath && m.VolumeOptions != nil && m.VolumeOptions.Subpath == "org-1/pool-1" && m.ReadOnly
 	}) || !cacheEnv(cfg) {
-		t.Errorf("mounts %v env %v, want the organization's subpath read-only", cfg.HostConfig.Mounts, cfg.Env)
+		t.Errorf("mounts %v env %v, want the pool's subpath read-only", cfg.HostConfig.Mounts, cfg.Env)
 	}
 }
 
 // Podman's Docker-compatible API takes no volume subpath and would mount every organization's
-// cache. The job gets its organization's directory bound read-only from the local volume's path on
+// cache. The job gets its pool's directory bound read-only from the local volume's path on
 // the engine's host instead, and the container created with the whole volume is never started.
 func TestContainerBindsTheVolumeSubdirectoryWhereTheEngineDropsTheSubpath(t *testing.T) {
 	f := &cacheEngine{keepsBinds: true, volume: map[string]any{"Name": "cache", "Driver": "local", "Mountpoint": "/home/u/.local/share/containers/storage/volumes/cache/_data"}}
-	cfg := placeWithCache(t, f, &CacheMount{Volume: "cache", Subpath: "org-1"})
-	if want := []string{"/home/u/.local/share/containers/storage/volumes/cache/_data/org-1:" + CacheMountPath + ":ro,z"}; !slices.Equal(cfg.HostConfig.Binds, want) {
+	cfg := placeWithCache(t, f, &CacheMount{Volume: "cache", Subpath: "org-1/pool-1"})
+	if want := []string{"/home/u/.local/share/containers/storage/volumes/cache/_data/org-1/pool-1:" + CacheMountPath + ":ro,z"}; !slices.Equal(cfg.HostConfig.Binds, want) {
 		t.Errorf("binds = %v, want %v", cfg.HostConfig.Binds, want)
 	}
 	if slices.ContainsFunc(cfg.HostConfig.Mounts, func(m mountSpec) bool { return m.Target == CacheMountPath }) {
@@ -202,7 +202,7 @@ func TestContainerBindsTheVolumeSubdirectoryWhereTheEngineDropsTheSubpath(t *tes
 }
 
 // Where neither the subpath nor a bound subdirectory can be trusted, the job gets no cache mount and
-// reads its entries through its blob route: a subpath that is not one path element, a volume of
+// reads its entries through its blob route: a subpath that is not a plain path, a volume of
 // another driver, or an engine that does not report the bound directory.
 func TestContainerLeavesTheCacheOutWhenNeitherMountCanBeTrusted(t *testing.T) {
 	local := map[string]any{"Name": "cache", "Driver": "local", "Mountpoint": "/var/lib/containers/storage/volumes/cache/_data"}
@@ -211,7 +211,9 @@ func TestContainerLeavesTheCacheOutWhenNeitherMountCanBeTrusted(t *testing.T) {
 		sub string
 	}{
 		"a subpath leaving the volume":   {&cacheEngine{keepsBinds: true, volume: local}, "../other"},
-		"a nested subpath":               {&cacheEngine{keepsBinds: true, volume: local}, "org-1/tofu"},
+		"a nested one leaving it":        {&cacheEngine{keepsBinds: true, volume: local}, "org-1/../org-2"},
+		"an absolute subpath":            {&cacheEngine{keepsBinds: true, volume: local}, "/org-1"},
+		"an empty path element":          {&cacheEngine{keepsBinds: true, volume: local}, "org-1//pool-1"},
 		"a volume of another driver":     {&cacheEngine{keepsBinds: true, volume: map[string]any{"Name": "cache", "Driver": "nfs", "Mountpoint": "/mnt/x"}}, "org-1"},
 		"a volume the engine cannot see": {&cacheEngine{keepsBinds: true}, "org-1"},
 		"an engine hiding the bind":      {&cacheEngine{volume: local}, "org-1"},
