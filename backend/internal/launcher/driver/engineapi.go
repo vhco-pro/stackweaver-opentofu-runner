@@ -282,7 +282,12 @@ func (e *engine) wait(ctx context.Context, id string) (int, error) {
 }
 
 func (e *engine) stop(ctx context.Context, id string, grace time.Duration) error {
-	return e.do(ctx, http.MethodPost, "/containers/"+id+"/stop", url.Values{"t": {fmt.Sprint(int(grace.Seconds()))}}, nil, nil)
+	err := e.do(ctx, http.MethodPost, "/containers/"+id+"/stop", url.Values{"t": {fmt.Sprint(int(grace.Seconds()))}}, nil, nil)
+	var ae *APIError
+	if errors.As(err, &ae) && ae.Code == http.StatusNotModified {
+		return nil // it has stopped already
+	}
+	return err
 }
 
 func (e *engine) remove(ctx context.Context, id string) error {
