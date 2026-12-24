@@ -86,12 +86,14 @@ func keepOutputTail(s string, limit int) string {
 type apiSink struct {
 	client *executor.Client
 	jobID  string
+	mask   *outputMask
 }
 
 // Emit posts ev to the job's events endpoint. An answer other than 2xx is logged and not returned:
 // like the queue runner on a failed event insert, the job carries on. An error is returned only
 // when the request could not be made at all.
 func (s apiSink) Emit(ctx context.Context, ev Event) error {
+	ev.Task, ev.Stdout, ev.Stderr = s.mask.text(ev.Task), s.mask.text(ev.Stdout), s.mask.lines(ev.Stderr)
 	req, err := eventRequest(ev)
 	if err != nil {
 		return err
