@@ -111,5 +111,5 @@ func (l *Launcher) prepareCache(ctx context.Context, jobID string, d *runnercont
 		l.client.logf("Preparing the cache of job %s failed, the job reads it through the API: %v", jobID, err)
 		return nil, false
 	}
-	return &driver.CacheMount{Dir: prepared.Dir, Volume: l.cfg.CacheVolume, Subpath: d.OrganizationID}, prepared.RemoteExhausted
+	return &driver.CacheMount{Dir: prepared.Dir, Volume: l.cfg.CacheVolume, Subpath: prepared.Subpath}, prepared.RemoteExhausted
 }

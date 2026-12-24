@@ -34,7 +34,7 @@ func TestReadThroughExhaustionSuppressesLaterRemoteEntriesForOnlyOneJob(t *testi
 	later := cacheProvider("later")
 	const localBody = "already verified"
 	local := cacheProvider(localBody)
-	localDir := filepath.Join(root, orgA, string(local.Kind))
+	localDir := filepath.Join(root, orgA, poolA, string(local.Kind))
 	if err := os.MkdirAll(localDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +121,7 @@ func TestReadThroughBusyWarmupDoesNotBlockAnotherJob(t *testing.T) {
 	}()
 	select {
 	case got := <-second:
-		if got.err != nil || got.directory != filepath.Join(root, orgA) {
+		if got.err != nil || got.directory != filepath.Join(root, orgA, poolA) {
 			t.Fatalf("second job did not receive its organization mount: %+v", got)
 		}
 		if info, err := os.Stat(got.directory); err != nil || !info.IsDir() {

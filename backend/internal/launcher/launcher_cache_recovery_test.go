@@ -56,7 +56,7 @@ func TestLauncherPrefetchExhaustionReachesPlacedExecutor(t *testing.T) {
 							ContractVersion: runnercontract.Version, TimeoutSeconds: 600,
 						}
 						if next.prefetch {
-							token.Cache = &runnercontract.CacheDescriptor{OrganizationID: org, Entries: []runnercontract.CacheEntryRef{{CacheEntry: runnercontract.CacheEntry{
+							token.Cache = &runnercontract.CacheDescriptor{OrganizationID: org, AgentPoolID: "aaaaaaaa-1111-1111-1111-111111111111", Entries: []runnercontract.CacheEntryRef{{CacheEntry: runnercontract.CacheEntry{
 								Kind: runnercontract.CacheKindCollection, SHA256: hexDigest([]byte("missing collection")),
 							}}}}
 						}

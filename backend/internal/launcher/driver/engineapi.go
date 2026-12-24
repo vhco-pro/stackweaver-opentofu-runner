@@ -340,10 +340,11 @@ func (s containerState) boundReadOnly(target, source string) bool {
 	return false
 }
 
-// volumeSubdir is the path on the engine's host of sub inside a local volume, when sub is one plain
-// path element (an organization's ID): a bind of it shows exactly what a volume subpath would.
+// volumeSubdir is the path on the engine's host of sub inside a local volume, when sub is a plain
+// relative path (an organization's ID and a pool's): a bind of it shows exactly what a volume subpath
+// would.
 func (e *engine) volumeSubdir(ctx context.Context, volume, sub string) (string, bool) {
-	if sub == "" || sub == "." || sub == ".." || strings.ContainsAny(sub, "/\\:") {
+	if sub == "." || sub == ".." || strings.HasPrefix(sub, "../") || path.IsAbs(sub) || path.Clean(sub) != sub || strings.ContainsAny(sub, "\\:") {
 		return "", false
 	}
 	var v struct {
@@ -360,7 +361,7 @@ func (e *engine) volumeSubdir(ctx context.Context, volume, sub string) (string, 
 }
 
 // subpathHonoured reports whether a created container's mount at target carries subpath, so an
-// engine that ignored the field is never trusted with a volume shared by every organization.
+// engine that ignored the field is never trusted with a volume shared by every pool.
 func (s containerState) subpathHonoured(target, subpath string) bool {
 	for _, m := range s.HostConfig.Mounts {
 		if m.Target == target {

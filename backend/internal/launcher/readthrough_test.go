@@ -19,16 +19,16 @@ func hexDigest(b []byte) string {
 }
 
 // A claimed job's cache descriptor is prepared in the launcher's node-local copy, under its runner
-// token, and the organization's directory is handed to the driver to mount read-only (#933, D7,
+// token, and the pool's directory is handed to the driver to mount read-only (#933, D7,
 // decision 19, AC33).
 func TestClaimPreparesTheNodeLocalCache(t *testing.T) {
-	const org = "11111111-1111-1111-1111-111111111111"
+	const org, pool = "11111111-1111-1111-1111-111111111111", "aaaaaaaa-1111-1111-1111-111111111111"
 	body := []byte("tofu 1.10.6 zip")
 	sum := hexDigest(body)
 	api := newFakeAPI(t, runnercontract.CapabilityJobToken, runnercontract.CapabilityClaimRecovery)
 	api.caches = map[string]*runnercontract.CacheDescriptor{
-		"run-1": {OrganizationID: org, Entries: []runnercontract.CacheEntryRef{{CacheEntry: runnercontract.CacheEntry{Kind: runnercontract.CacheKindTofu, SHA256: sum}}}},
-		"run-2": {OrganizationID: org, Entries: []runnercontract.CacheEntryRef{{CacheEntry: runnercontract.CacheEntry{Kind: runnercontract.CacheKindTofu, SHA256: sum}}}},
+		"run-1": {OrganizationID: org, AgentPoolID: pool, Entries: []runnercontract.CacheEntryRef{{CacheEntry: runnercontract.CacheEntry{Kind: runnercontract.CacheKindTofu, SHA256: sum}}}},
+		"run-2": {OrganizationID: org, AgentPoolID: pool, Entries: []runnercontract.CacheEntryRef{{CacheEntry: runnercontract.CacheEntry{Kind: runnercontract.CacheKindTofu, SHA256: sum}}}},
 	}
 	api.cacheObjects = map[string][]byte{org + "/tofu/" + sum: body}
 	d := newFakeDriver("container")
@@ -46,11 +46,11 @@ func TestClaimPreparesTheNodeLocalCache(t *testing.T) {
 
 	for _, req := range d.placements() {
 		c := req.Cache
-		if c == nil || c.Dir != filepath.Join(cfg.CacheDir, org) || c.Volume != cfg.CacheVolume || c.Subpath != org {
+		if c == nil || c.Dir != filepath.Join(cfg.CacheDir, org, pool) || c.Volume != cfg.CacheVolume || c.Subpath != org+"/"+pool {
 			t.Fatalf("%s placed with cache %+v", req.JobID, c)
 		}
 	}
-	got, err := os.ReadFile(filepath.Join(cfg.CacheDir, org, "tofu", sum)) //nolint:gosec // G304: the test's directory
+	got, err := os.ReadFile(filepath.Join(cfg.CacheDir, org, pool, "tofu", sum)) //nolint:gosec // G304: the test's directory
 	if err != nil || string(got) != string(body) {
 		t.Errorf("the entry was not placed: %v", err)
 	}

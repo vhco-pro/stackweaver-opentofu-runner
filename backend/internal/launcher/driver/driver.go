@@ -79,17 +79,17 @@ type Mount struct {
 	ReadOnly bool
 }
 
-// CacheMountPath is where a job reads its organization's node-local cache (#933, D7, decision 19),
+// CacheMountPath is where a job reads its pool's node-local cache (#933, D7, decision 19),
 // mounted read-only; the executor finds it through STACKWEAVER_CACHE_DIR.
 const CacheMountPath = "/var/cache/stackweaver"
 
-// CacheMount is the launcher's node-local copy of the job's organization's cache.
+// CacheMount is the launcher's node-local copy of the job's pool's part of its organization's cache.
 type CacheMount struct {
-	// Dir is the organization's directory on the launcher's filesystem: what the in-process driver
+	// Dir is the pool's directory on the launcher's filesystem: what the in-process driver
 	// hands the executor, and the container driver's bind source when Volume is empty.
 	Dir string
-	// Volume is the launcher's named volume holding every organization's directory; the container
-	// driver mounts its Subpath, so a job sees its organization's entries and no other.
+	// Volume is the launcher's named volume holding every pool's directory; the container driver
+	// mounts its Subpath, so a job sees its pool's entries and no other.
 	Volume  string
 	Subpath string
 }
