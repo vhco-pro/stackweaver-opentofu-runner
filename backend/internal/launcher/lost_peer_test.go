@@ -404,7 +404,12 @@ func TestLostPeerSweepListsEveryPeerAtOnce(t *testing.T) {
 // with none, on recovery or when a drain runs out.
 func TestStoppingARunningPodNeverShortensItsGrace(t *testing.T) {
 	for name, stop := range map[string]func(*Launcher, driver.Placement){
-		"recovery": func(l *Launcher, p driver.Placement) { l.removeRecovered(context.Background(), p) },
+		"recovery": func(l *Launcher, p driver.Placement) {
+			// The pod outlives the wait for its end, which a drain cuts short.
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			l.removeRecovered(ctx, p)
+		},
 		"hard drain": func(l *Launcher, p driver.Placement) {
 			l.stopPlacement(context.Background(), &supervised{jobID: "run-apply", placement: p})
 		},

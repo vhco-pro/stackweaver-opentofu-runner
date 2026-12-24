@@ -53,3 +53,13 @@ func TestJobUser(t *testing.T) {
 		}
 	}
 }
+
+// Docker answers 304 to the stop of a container that has already stopped.
+func TestKillTakesAStoppedContainerForStopped(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotModified) }))
+	t.Cleanup(srv.Close)
+	d := &Container{e: tcpEngine(srv.Listener.Addr().String())}
+	if err := d.Kill(t.Context(), Placement{ID: "c"}, 0); err != nil {
+		t.Errorf("Kill = %v", err)
+	}
+}

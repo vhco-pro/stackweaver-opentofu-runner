@@ -117,7 +117,7 @@ func (api *reconciliationAPI) roundTrip(request *http.Request) (*http.Response, 
 	return response, nil
 }
 
-func startReconciliationLauncher(t *testing.T, api *reconciliationAPI, placementDriver driver.Driver) (*Launcher, context.CancelFunc, <-chan error) {
+func startReconciliationLauncher(t *testing.T, api *reconciliationAPI, placementDriver driver.Driver, prepare ...func(*Launcher)) (*Launcher, context.CancelFunc, <-chan error) {
 	t.Helper()
 	launcher := New(Config{
 		ServerURL: "http://control.example.test", RegistrationToken: "registration-token", PoolID: "pool-1",
@@ -128,6 +128,9 @@ func startReconciliationLauncher(t *testing.T, api *reconciliationAPI, placement
 	}, placementDriver)
 	launcher.goos = "linux"
 	launcher.client.http.Transport = claimRecoveryRoundTrip(api.roundTrip)
+	for _, f := range prepare {
+		f(launcher)
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- launcher.Run(ctx) }()
@@ -658,6 +661,142 @@ func TestReconcileRecovery_UnknownActiveIdentityRetainsOneReservation(t *testing
 		defer api.base.mu.Unlock()
 		if api.base.tokenCalls != 0 || len(api.base.failed) != 0 || launcher.running() != 1 {
 			t.Errorf("unknown active phase changed or duplicated the original reservation: tokens=%d failed=%v running=%d", api.base.tokenCalls, api.base.failed, launcher.running())
+		}
+	})
+}
+
+// slowStopDriver stops a placement only when the test says so: the first failures calls of Kill
+// fail, and a killed placement ends once ended is closed, as a pod does after its grace period.
+type slowStopDriver struct {
+	*fakeDriver
+	failures int
+	kills    int
+	ended    chan struct{}
+}
+
+func (d *slowStopDriver) Kill(context.Context, driver.Placement, time.Duration) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.kills++
+	if d.kills <= d.failures {
+		return errors.New("the engine does not answer")
+	}
+	return nil
+}
+
+func (d *slowStopDriver) Wait(ctx context.Context, p driver.Placement) (driver.Exit, error) {
+	if p.ID != "surviving-destroy" {
+		return d.fakeDriver.Wait(ctx, p)
+	}
+	select {
+	case <-d.ended:
+		return driver.Exit{}, driver.ErrNotFound
+	case <-ctx.Done():
+		return driver.Exit{}, ctx.Err()
+	}
+}
+
+// A restarted launcher that stops a canceled job keeps the job's slot until the job has ended, and
+// tries a failed stop again, so it never runs more jobs than its limit (#1512).
+func TestReconcileRecovery_StoppedPlacementKeepsItsSlotUntilItEnds(t *testing.T) {
+	for _, failures := range []int{0, 3} {
+		t.Run(fmt.Sprintf("%d failed stops", failures), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				api := newReconciliationAPI()
+				api.claims = []runnercontract.ActiveClaim{}
+				api.statusReadyAt = time.Now().Add(time.Hour)
+				api.statusValue = "canceled"
+				d := &slowStopDriver{fakeDriver: newFakeDriver("container"), failures: failures, ended: make(chan struct{})}
+				d.reattach = true
+				d.listed = []driver.Placement{restartedDestroyPlacement()}
+				var lines func() []string
+				launcher, cancel, done := startReconciliationLauncher(t, api, d, func(l *Launcher) {
+					l.cfg.Capacity = 1
+					lines = logLines(l)
+				})
+				defer finishRecoveryLauncher(t, d.fakeDriver, cancel, done)
+				time.Sleep(30 * time.Second)
+				synctest.Wait()
+				if len(d.placements()) != 0 || launcher.running() != 1 {
+					t.Errorf("%d jobs placed and %d counted while the old one still runs, want 0 and 1", len(d.placements()), launcher.running())
+				}
+				d.mu.Lock()
+				kills := d.kills
+				d.mu.Unlock()
+				if kills != failures+1 {
+					t.Errorf("%d stops tried, want %d", kills, failures+1)
+				}
+				if logged := strings.Join(lines(), "\n"); strings.Contains(logged, "the engine does not answer") != (failures > 0) {
+					t.Errorf("log = %q", logged)
+				}
+				close(d.ended)
+				time.Sleep(5 * time.Second)
+				synctest.Wait()
+				if len(d.placements()) != 1 {
+					t.Errorf("%d jobs placed once the old one ended, want 1", len(d.placements()))
+				}
+			})
+		})
+	}
+}
+
+// silentStopDriver accepts a stop and a removal and never answers them. Its placement runs on, or
+// has ended although the stop is not answered.
+type silentStopDriver struct {
+	*fakeDriver
+	hasEnded bool
+	kills    []time.Time
+}
+
+func (d *silentStopDriver) Kill(ctx context.Context, _ driver.Placement, _ time.Duration) error {
+	d.kills = append(d.kills, time.Now())
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (d *silentStopDriver) Remove(ctx context.Context, _ driver.Placement) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (d *silentStopDriver) Wait(ctx context.Context, _ driver.Placement) (driver.Exit, error) {
+	if d.hasEnded {
+		return driver.Exit{}, nil
+	}
+	<-ctx.Done()
+	return driver.Exit{}, ctx.Err()
+}
+
+// An engine that never answers a stop holds neither the retry nor a drain.
+func TestReconcileRecovery_UnansweredStopIsBounded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := &silentStopDriver{fakeDriver: newFakeDriver("container")}
+		l := New(Config{ServerURL: "http://control.example.test", KillGrace: time.Second, IdleBeat: time.Second}, d)
+		lines := logLines(l)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+		defer cancel()
+		start := time.Now()
+		l.removeRecovered(ctx, restartedDestroyPlacement())
+		if took := time.Since(start); took < 5*time.Minute || took > 7*time.Minute {
+			t.Errorf("the drain ended after %s, want soon after 5m", took)
+		}
+		if n := len(lines()); n < 2 {
+			t.Errorf("%d attempts logged, want the stop repeated", n)
+		}
+		if last := d.kills[len(d.kills)-1]; len(d.kills) < 3 || last.Before(start.Add(5*time.Minute)) {
+			t.Errorf("%d stops, the last after %s, want one more once the drain began", len(d.kills), last.Sub(start))
+		}
+	})
+}
+
+// A placement that has ended is found so, also when the engine fails its stop.
+func TestReconcileRecovery_FailedStopOfAnEndedPlacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := &silentStopDriver{fakeDriver: newFakeDriver("container"), hasEnded: true}
+		l := New(Config{ServerURL: "http://control.example.test", KillGrace: time.Second, IdleBeat: time.Second}, d)
+		l.removeRecovered(t.Context(), restartedDestroyPlacement())
+		if len(d.kills) != 1 {
+			t.Errorf("%d stops of a placement that had ended, want 1", len(d.kills))
 		}
 	})
 }
