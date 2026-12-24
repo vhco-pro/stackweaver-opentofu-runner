@@ -12,7 +12,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -63,14 +62,17 @@ func Execute(ctx context.Context, c *executor.Client, job Job, opts Options) Res
 	c.RequireVerifiedPlaybookSnapshots()
 	var arts runnercontract.AnsibleArtifacts
 	var res Result
+	mask := &outputMask{}
 	if err := c.Artifacts(ctx, job.ID, &arts, func() int { return arts.ContractVersion }); err != nil {
 		if errors.Is(err, runnercontract.ErrUnknownVersion) {
 			c.ReportRefusal(ctx, job.ID, "stderr", err)
 		}
 		res = Result{Status: "failed", ErrorMessage: "Failed to download job artifacts: " + err.Error()}
 	} else {
-		res = run(ctx, c, job, &arts, opts)
+		mask = newOutputMask(&arts)
+		res = run(ctx, c, job, &arts, mask, opts)
 	}
+	res.ErrorMessage = mask.lines(res.ErrorMessage)
 	// The completion is reported even after a stop: a canceled job still records how it ended.
 	reportCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), executor.ControlRetryBudget)
 	defer cancel()
@@ -87,7 +89,7 @@ func Execute(ctx context.Context, c *executor.Client, job Job, opts Options) Res
 // run executes the job. It watches the job's status and stops whichever step is running, a
 // snapshot download or a Galaxy install as much as the play, when the API says the job is over for
 // this executor.
-func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.AnsibleArtifacts, opts Options) Result {
+func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.AnsibleArtifacts, mask *outputMask, opts Options) Result {
 	failed := func(msg string) Result { return Result{Status: "failed", ErrorMessage: msg} }
 
 	root := opts.WorkRoot
@@ -124,7 +126,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		}
 		return Result{Status: "canceled"}
 	}
-	events := apiSink{client: c, jobID: job.ID}
+	events := apiSink{client: c, jobID: job.ID, mask: mask}
 
 	// The deployment's mirrors, proxy and CA, for the clone, the Galaxy install and the play alike.
 	// Its Galaxy tokens are added to the Galaxy install alone.
@@ -239,11 +241,13 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	if arts.Cache != nil {
 		galaxyCache.Entries = arts.Cache.Entries
 	}
+	galaxyTokenEnv := executor.GalaxyTokenEnv(arts.Mirror)
+	mask.addEnv(galaxyTokenEnv)
 	galaxyCollections, galaxyRoles, galaxyErr := InstallGalaxyRequirements(jobCtx, events, GalaxyInstall{
 		JobDir:      workDir,
 		RepoDir:     repoDir,
 		PlaybookDir: playbookDir,
-		Env:         slices.Concat(toolEnv, executor.GalaxyTokenEnv(arts.Mirror)),
+		Env:         slices.Concat(toolEnv, galaxyTokenEnv),
 		Cache:       galaxyCache,
 	})
 	if stopped() {
@@ -341,6 +345,8 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	if msg != "" {
 		return failed(msg)
 	}
+	// The environment now holds what the job's identity was exchanged for, a Vault token for one.
+	mask.addEnv(env)
 	if galaxyStaged {
 		env = WithJobSearchPaths(env, repoDir, playbookDir, galaxyCollections, galaxyRoles)
 	}
@@ -360,10 +366,10 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	cmd.Dir = repoDir
 	cmd.Env = env
 	stderr := executor.NewTail(executor.MaxReportedOutput)
-	stdoutW := &streamWriter{client: c, jobID: job.ID, stream: "stdout"}
-	stderrW := &streamWriter{client: c, jobID: job.ID, stream: "stderr"}
+	stdoutW := &streamWriter{client: c, jobID: job.ID, stream: "stdout", mask: mask}
+	stderrW := &streamWriter{client: c, jobID: job.ID, stream: "stderr", mask: mask, tail: stderr}
 	cmd.Stdout = stdoutW
-	cmd.Stderr = io.MultiWriter(stderr, stderrW)
+	cmd.Stderr = stderrW
 
 	err = executor.Run(runCtx, cmd)
 	stdoutW.flush(jobCtx)
@@ -585,6 +591,13 @@ type streamWriter struct {
 	client *executor.Client
 	jobID  string
 	stream string
+	// mask hides the job's secret values, on whole lines, so that a value split over two writes or
+	// cut from the tail is not missed.
+	mask *outputMask
+	// tail, when set, keeps the end of what was sent. It is set for stderr.
+	tail *executor.Tail
+	// rests is what may follow of a secret value the last line of stderr ended in.
+	rests []string
 
 	mu     sync.Mutex
 	buffer bytes.Buffer
@@ -633,6 +646,12 @@ func (w *streamWriter) flush(ctx context.Context) {
 }
 
 func (w *streamWriter) send(ctx context.Context, line string) {
+	if w.tail == nil {
+		line = w.mask.line(line)
+	} else {
+		line, w.rests = w.mask.wrapped(line, w.rests)
+		_, _ = w.tail.Write([]byte(line))
+	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	if err := w.client.Output(ctx, w.jobID, runnercontract.JobOutputRequest{Output: line, Stream: w.stream}); err != nil {
