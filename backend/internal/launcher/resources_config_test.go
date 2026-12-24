@@ -178,11 +178,30 @@ func TestStrictHostedNeedsAllThreeLimits(t *testing.T) {
 
 func ptrTo(s string) *string { return &s }
 
-// A container or in-process launcher refuses any resource variable set, naming each with its
-// value, before toolchain discovery; blank values and the existing RUNNER_JOB_* variables are
-// accepted (AC-16, AC-06).
-func TestNonKubernetesDriversRefuseResourceVariables(t *testing.T) {
-	for _, drv := range []string{driver.NameContainer, driver.NameInProcess} {
+// A container launcher takes the three limits as its jobs' defaults and refuses the requests, which a
+// container engine does not have. Strict hosted isolation needs every limit.
+func TestContainerDriverTakesTheLimits(t *testing.T) {
+	stubToolchains(t, "tofu", "ansible")
+	limits := map[string]string{EnvDriver: driver.NameContainer, EnvJobCPULimit: "2", EnvJobMemoryLimit: "2Gi", EnvJobEphemeralStorageLimit: "8Gi"}
+	cfg, err := configFrom(t, limits)
+	if err != nil || cfg.JobResources != (driver.Resources{CPULimit: "2", MemoryLimit: "2Gi", EphemeralStorageLimit: "8Gi"}) {
+		t.Errorf("resources = %+v (%v), want the three limits", cfg.JobResources, err)
+	}
+	withRequest := maps.Clone(limits)
+	withRequest[EnvJobMemoryRequest] = "1Gi"
+	_, err = configFrom(t, withRequest)
+	mustContain(t, err, EnvJobMemoryRequest+`="1Gi"`, "Kubernetes driver")
+	_, err = configFrom(t, map[string]string{EnvDriver: driver.NameContainer, EnvJobMemoryLimit: "lots"})
+	mustContain(t, err, EnvJobMemoryLimit+`="lots"`)
+	_, err = configFrom(t, map[string]string{EnvDriver: driver.NameContainer, EnvHosted: "1", EnvHostedSecret: "s", EnvHostedStrict: "1", EnvJobCPULimit: "2"})
+	mustContain(t, err, EnvJobMemoryLimit, EnvJobEphemeralStorageLimit)
+}
+
+// An in-process launcher refuses any resource variable set, naming each with its value, before
+// toolchain discovery; blank values and the existing RUNNER_JOB_* variables are accepted (AC-16,
+// AC-06).
+func TestInProcessDriverRefusesResourceVariables(t *testing.T) {
+	for _, drv := range []string{driver.NameInProcess} {
 		t.Run(drv, func(t *testing.T) {
 			// Refusal cases: no toolchain on PATH, so the refusal must come before discovery.
 			stubToolchains(t)

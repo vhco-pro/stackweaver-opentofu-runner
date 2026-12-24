@@ -52,6 +52,12 @@ func TestContainerJobEnv(t *testing.T) {
 	if !slices.Contains(env, "STACKWEAVER_NETWORK_GUARD=1") {
 		t.Errorf("platform network: env %v lacks the network guard", env)
 	}
+	if !slices.Contains(env, "STACKWEAVER_USER_GUARD=1") {
+		t.Errorf("env %v lacks the user guard", env)
+	}
+	if rootEnv := (&Container{AllowRoot: true}).jobEnv(req, nil, nil); !slices.Contains(rootEnv, "STACKWEAVER_USER_GUARD=0") {
+		t.Errorf("a launcher that allows root does not turn the user guard off: %v", rootEnv)
+	}
 	if !slices.ContainsFunc(env, func(kv string) bool {
 		return strings.HasPrefix(kv, EnvLimitsReport+"=") && strings.Contains(kv, "cpu=1")
 	}) {

@@ -120,7 +120,7 @@ func (l *Launcher) watch(ctx context.Context, s *supervised, timeout time.Durati
 
 // stopRunning stops a placement the watch loop keeps waiting on, so its exit still ends the watch.
 func (l *Launcher) stopRunning(ctx context.Context, s *supervised) {
-	if err := l.driver.Kill(context.WithoutCancel(ctx), s.placement, l.cfg.killGrace()); errors.Is(err, driver.ErrStopUnconfirmed) {
+	if err := l.kill(ctx, s.placement); errors.Is(err, driver.ErrStopUnconfirmed) {
 		l.client.logf("Waiting for job %s to finish (%v)", s.jobID, err)
 	}
 }
@@ -128,7 +128,7 @@ func (l *Launcher) stopRunning(ctx context.Context, s *supervised) {
 // stopPlacement retains the worker when cancellation could not confirm executor exit.
 func (l *Launcher) stopPlacement(ctx context.Context, s *supervised) {
 	bg := context.WithoutCancel(ctx)
-	if err := l.driver.Kill(bg, s.placement, l.cfg.killGrace()); errors.Is(err, driver.ErrStopUnconfirmed) {
+	if err := l.kill(bg, s.placement); errors.Is(err, driver.ErrStopUnconfirmed) {
 		// The job can still be shutting down child processes. Keep the launcher alive
 		// until that cleanup completes.
 		l.client.logf("Waiting for job %s to finish (%v)", s.jobID, err)
@@ -137,7 +137,7 @@ func (l *Launcher) stopPlacement(ctx context.Context, s *supervised) {
 			return
 		}
 	}
-	_ = l.driver.Remove(bg, s.placement)
+	_ = l.remove(bg, s.placement)
 }
 
 // digestPollInterval is how often a placement's image digest is read until it is reported.
@@ -168,6 +168,9 @@ func (l *Launcher) ended(ctx context.Context, s *supervised, exit driver.Exit, e
 	case exit.Code == exitCompleted || exit.Code == exitFailed || exit.Code == exitStopped:
 	default:
 		reason = fmt.Sprintf("the job's process ended with exit code %d without reporting", exit.Code)
+		if exit.NeverRan {
+			reason, s.unplaced = "the job never started", true
+		}
 		detail := exit.Reason
 		if l.cfg.Strict && detail != "" {
 			// A word such as OOMKilled or ErrImagePull is the job's to know, the cluster's text is not.
@@ -183,7 +186,7 @@ func (l *Launcher) ended(ctx context.Context, s *supervised, exit driver.Exit, e
 	if reason != "" {
 		l.deliverFailure(ctx, s, reason)
 	}
-	if rerr := l.driver.Remove(bg, s.placement); rerr != nil {
+	if rerr := l.remove(bg, s.placement); rerr != nil {
 		l.client.logf("Removing the placement of job %s: %v", s.jobID, rerr)
 	}
 }

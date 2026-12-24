@@ -188,6 +188,8 @@ type Exit struct {
 	Code int
 	// Reason is the driver's word for an abnormal end (OOMKilled, Evicted), empty otherwise.
 	Reason string
+	// NeverRan is a placement the cluster never started and that is gone: its job can be placed again.
+	NeverRan bool
 }
 
 // ErrNotFound is returned for a placement that no longer exists.

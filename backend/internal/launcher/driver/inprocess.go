@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -141,12 +142,26 @@ func (d *InProcess) Place(ctx context.Context, req Request) (Placement, error) {
 	}
 	go func() {
 		defer close(j.done)
-		j.code = run(ctx, inv)
+		j.code = d.runJob(ctx, run, inv)
 		cancel()
 		// The job's end is reported only once what it left behind is gone.
 		d.release(ctx)
 	}()
 	return p, nil
+}
+
+// runJob runs a job's executor. A panic in it ends that job alone: every other job of the launcher
+// runs in this process too.
+func (d *InProcess) runJob(ctx context.Context, run ExecutorFunc, inv Invocation) (code int) {
+	defer func() {
+		if r := recover(); r != nil {
+			code = exitCodeUnreported
+			if d.Logf != nil {
+				d.Logf("The executor of job %s panicked: %v\n%s", inv.JobID, r, debug.Stack())
+			}
+		}
+	}()
+	return run(ctx, inv)
 }
 
 // sweepTimeout bounds one sweep of leftover processes; sweepRetry spaces the retries of one that

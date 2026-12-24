@@ -4,7 +4,6 @@ package syncexec
 
 import (
 	"archive/tar"
-	"bytes"
 	"compress/gzip"
 	"context"
 	"errors"
@@ -36,7 +35,7 @@ func capturePaths(ctx context.Context, root string, paths []string) ([]byte, err
 	if err := c.add(ctx, paths); err != nil {
 		return nil, fmt.Errorf("reading the repository: %w", err)
 	}
-	var buf bytes.Buffer
+	buf := boundedBuffer{limit: archiveLimits.playbook}
 	if err := c.write(ctx, &buf); err != nil {
 		return nil, fmt.Errorf("writing the archive: %w", err)
 	}

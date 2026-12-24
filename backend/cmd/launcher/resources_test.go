@@ -310,13 +310,13 @@ func TestStrictLauncherRefusesWithoutLimits(t *testing.T) {
 	requireRefused(t, runLauncher(t, withLimits, ""), api, notInCluster)
 }
 
-// A container-driver launcher with a resource variable exits before registering, naming it; without
+// A container-driver launcher with a resource request exits before registering, naming it; without
 // it, it registers with the API (AC-16).
-func TestContainerLauncherRefusesResourceVariables(t *testing.T) {
+func TestContainerLauncherRefusesResourceRequests(t *testing.T) {
 	refusing := newCountingAPI(t, true)
 	env := append(baseEnv(t, refusing.srv.URL, launcher.EnvDriver+"=container"), poolEnv()...)
 	// The launcher logs JSON, so the value's quotes arrive escaped.
-	requireRefused(t, runLauncher(t, append(env, launcher.EnvJobMemoryLimit+"=1Gi"), ""), refusing, launcher.EnvJobMemoryLimit+`=\"1Gi\"`)
+	requireRefused(t, runLauncher(t, append(env, launcher.EnvJobMemoryRequest+"=1Gi"), ""), refusing, launcher.EnvJobMemoryRequest+`=\"1Gi\"`)
 
 	accepting := newCountingAPI(t, true)
 	env = append(baseEnv(t, accepting.srv.URL, launcher.EnvDriver+"=container"), poolEnv()...)

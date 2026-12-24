@@ -3,9 +3,16 @@
 package executor
 
 import (
+	"encoding/json"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+
+	"github.com/michielvha/stackweaver/core/runnercontract"
 )
 
 // With the guard on, an answering metadata endpoint refuses the job; nothing answering lets it run
@@ -41,5 +48,40 @@ func TestGuardRefusesAReachableMetadataEndpoint(t *testing.T) {
 	t.Setenv(EnvNetworkGuard, "")
 	if err := GuardNetwork(t.Context()); err != nil {
 		t.Errorf("GuardNetwork with the guard off = %v", err)
+	}
+}
+
+// With the guard on, an executor that runs as root refuses its job.
+func TestGuardRefusesRoot(t *testing.T) {
+	if err := guardUser(0); err != nil {
+		t.Errorf("without the guard: %v", err)
+	}
+	t.Setenv(EnvUserGuard, "1")
+	if err := guardUser(0); err == nil || !strings.Contains(err.Error(), "root") {
+		t.Errorf("uid 0 = %v, want it refused", err)
+	}
+	if err := guardUser(1001); err != nil {
+		t.Errorf("uid 1001 = %v, want it to run", err)
+	}
+}
+
+// Preflight refuses a job that runs as root and reports it failed with the reason.
+func TestPreflightRefusesRoot(t *testing.T) {
+	t.Setenv(EnvUserGuard, "1")
+	geteuid = func() int { return 0 }
+	t.Cleanup(func() { geteuid = os.Geteuid })
+	var completed runnercontract.JobCompleteRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/complete") {
+			_ = json.NewDecoder(r.Body).Decode(&completed)
+		}
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	t.Cleanup(srv.Close)
+	if NewClient(srv.URL, "token", "runner-1").Preflight(t.Context(), "job-1", "stdout") {
+		t.Error("Preflight let a job run as root")
+	}
+	if completed.Status != "failed" || !strings.Contains(completed.ErrorMessage, "root") {
+		t.Errorf("reported %q %q, want it failed because it runs as root", completed.Status, completed.ErrorMessage)
 	}
 }

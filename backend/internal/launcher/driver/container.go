@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math/big"
 	"net/http"
 	"regexp"
 	"slices"
@@ -70,6 +71,8 @@ type Container struct {
 	e *engine
 	// fw is what EnsureNetwork wrote to the host firewall; nil where it wrote nothing.
 	fw *jobsFirewall
+	// waitBackoff is the first pause between failed wait calls; zero means a second.
+	waitBackoff time.Duration
 }
 
 func (d *Container) engine() *engine {
@@ -82,13 +85,20 @@ func (d *Container) engine() *engine {
 // jobEnv is a job container's environment before the placement's own variables: the request's,
 // the writable temporary home, the placement's report, and the network guard, which makes the
 // executor refuse a network where a metadata address is reachable. A host-identity launcher leaves
-// the guard out, because there the node's identity is what jobs are meant to reach (D5). The
+// the guard out, because there the node's identity is what jobs are meant to reach (D5). The user
+// guard makes the executor refuse to run as root, whatever uid the image maps its user to. The
 // report carries the limits report and the placement's warnings, each a line the executor writes
 // into the job's output before the job starts.
 func (d *Container) jobEnv(req Request, applied, warnings []string) []string {
 	env := append(append([]string{}, req.Env...), "HOME=/tmp", "TMPDIR=/tmp", "STACKWEAVER_PLACED=1")
 	if !d.HostIdentity {
 		env = append(env, "STACKWEAVER_NETWORK_GUARD=1")
+	}
+	// Set either way, so that a value in the image never counts.
+	if d.AllowRoot {
+		env = append(env, "STACKWEAVER_USER_GUARD=0")
+	} else {
+		env = append(env, "STACKWEAVER_USER_GUARD=1")
 	}
 	lines := appendNonEmpty(nil, LimitsReport(req.Resources, applied))
 	lines = append(lines, warnings...)
@@ -180,6 +190,14 @@ func (d *Container) Place(ctx context.Context, req Request) (Placement, error) {
 		return Placement{}, unavailableIf(err, engineFailed)
 	}
 
+	tmpfs, err := tmpfsOptions(req.Resources.EphemeralStorageLimit)
+	if err != nil {
+		return Placement{}, err
+	}
+	if limit := req.Resources.EphemeralStorageLimit; limit != "" {
+		applied = append(applied, "ephemeral-storage="+limit)
+	}
+
 	labels := maps.Clone(req.Labels)
 	if labels == nil {
 		labels = map[string]string{}
@@ -195,7 +213,8 @@ func (d *Container) Place(ctx context.Context, req Request) (Placement, error) {
 		Labels: labels,
 		User:   user,
 		HostConfig: hostConfig{
-			Tmpfs:          map[string]string{"/tmp": "rw,exec,nosuid,nodev"},
+			Tmpfs:          map[string]string{"/tmp": tmpfs},
+			LogConfig:      d.jobLogConfig(ctx),
 			NetworkMode:    d.Network,
 			CapDrop:        []string{"ALL"},
 			SecurityOpt:    []string{"no-new-privileges:true"},
@@ -225,6 +244,13 @@ func (d *Container) Place(ctx context.Context, req Request) (Placement, error) {
 			cfg.Env = append(cfg.Env, "STACKWEAVER_CACHE_DIR="+CacheMountPath)
 		}
 	}
+	// The executor's volume goes with a placement that fails, wherever it fails.
+	placed := false
+	defer func() {
+		if vol := labels[labelExecutorVolume]; vol != "" && !placed {
+			_ = d.engine().removeVolume(context.WithoutCancel(ctx), vol)
+		}
+	}()
 	command := d.executorCommand(req)
 	if image == jobImage {
 		cfg.Entrypoint = command[:1]
@@ -243,13 +269,7 @@ func (d *Container) Place(ctx context.Context, req Request) (Placement, error) {
 	}
 
 	// Last before the job's container, because the pulls and the copy can take minutes.
-	dropVolume := func() {
-		if vol := labels[labelExecutorVolume]; vol != "" {
-			_ = e.removeVolume(context.WithoutCancel(ctx), vol)
-		}
-	}
 	if err := d.restoreFirewall(ctx); err != nil {
-		dropVolume()
 		return Placement{}, &UnavailableError{Err: err}
 	}
 	// Reserved after everything that can refuse the placement, because only a container releases it.
@@ -257,11 +277,9 @@ func (d *Container) Place(ctx context.Context, req Request) (Placement, error) {
 	if d.Recovery != nil && isContainerMutation(req) {
 		recoverySlot, err = d.Recovery.Reserve(ctx, ContainerRecoveryRequest{JobID: req.JobID, Attempt: req.Attempt, Image: image, User: user})
 		if err != nil {
-			dropVolume()
 			return Placement{}, err
 		}
 		if err := recoverySlot.apply(&cfg); err != nil {
-			dropVolume()
 			return Placement{}, err
 		}
 	}
@@ -285,6 +303,7 @@ func (d *Container) Place(ctx context.Context, req Request) (Placement, error) {
 		}
 		return Placement{}, err
 	}
+	placed = true
 	if recoverySlot.ID != "" {
 		if err := d.Recovery.Attach(ctx, recoverySlot.ID, id, req.Attempt); err != nil {
 			// The guarded executor cannot start without the sealed placement
@@ -444,6 +463,10 @@ func (d *Container) executorCommand(req Request) []string {
 // injectExecutor copies the executor at path out of the job image source into a fresh volume.
 func (d *Container) injectExecutor(ctx context.Context, req Request, source, path string) (string, error) {
 	e := d.engine()
+	copyLabels := map[string]string{LabelManaged: "true", labelRole: roleCopy}
+	// A copy whose launcher stopped before removing it stays behind.
+	removeStaleOneShots(ctx, e, copyLabels, staleOneShotAge)
+	copyLabels[LabelJob] = req.JobID
 	vol := containerName(req) + "-executor"
 	if err := e.createVolume(ctx, vol, map[string]string{LabelManaged: "true", LabelJob: req.JobID}); err != nil {
 		return "", fmt.Errorf("creating the stackweaver-executor volume: %w", err)
@@ -455,7 +478,7 @@ func (d *Container) injectExecutor(ctx context.Context, req Request, source, pat
 		Entrypoint: []string{"/bin/sh", "-c"},
 		Cmd:        []string{fmt.Sprintf("cp %s %s/stackweaver-executor && chmod 0555 %s/stackweaver-executor", path, ExecutorMountPath, ExecutorMountPath)},
 		User:       "0",
-		Labels:     map[string]string{LabelManaged: "true", LabelJob: req.JobID},
+		Labels:     copyLabels,
 		HostConfig: hostConfig{
 			Mounts:      []mountSpec{{Type: "volume", Source: vol, Target: ExecutorMountPath}},
 			NetworkMode: "none",
@@ -467,14 +490,17 @@ func (d *Container) injectExecutor(ctx context.Context, req Request, source, pat
 		_ = e.removeVolume(ctx, vol)
 		return "", fmt.Errorf("creating the stackweaver-executor copy: %w", err)
 	}
-	defer func() { _ = e.remove(context.WithoutCancel(ctx), id) }()
-	if err := e.start(ctx, id); err != nil {
-		_ = e.removeVolume(ctx, vol)
-		return "", fmt.Errorf("starting the stackweaver-executor copy: %w", err)
+	code, err := 0, e.start(ctx, id)
+	if err != nil {
+		err = fmt.Errorf("starting the stackweaver-executor copy: %w", err)
+	} else if code, err = e.wait(ctx, id); err != nil || code != 0 {
+		err = fmt.Errorf("copying stackweaver-executor into the job image failed (exit %d): %w", code, err)
 	}
-	if code, err := e.wait(ctx, id); err != nil || code != 0 {
-		_ = e.removeVolume(ctx, vol)
-		return "", fmt.Errorf("copying stackweaver-executor into the job image failed (exit %d): %w", code, err)
+	// The container goes first, because the engine keeps a volume that a container still names.
+	_ = e.remove(context.WithoutCancel(ctx), id)
+	if err != nil {
+		_ = e.removeVolume(context.WithoutCancel(ctx), vol)
+		return "", err
 	}
 	return vol, nil
 }
@@ -548,27 +574,20 @@ func (d *Container) limits(ctx context.Context, r Resources) (applied []string, 
 	if err != nil {
 		return nil, 0, 0, fmt.Errorf("reading the engine's capabilities: %w", err)
 	}
-	enforce := info.CgroupVersion == "2" || info.MemoryLimit
-	if !enforce {
+	if !info.enforcesLimits() {
 		if r.Required {
-			return nil, 0, 0, errors.New("the pool requires enforced limits and this engine cannot enforce them (cgroup v2 with delegation is needed)")
+			return nil, 0, 0, errors.New("enforced limits are required and this engine cannot enforce them (cgroup v2 with delegation is needed)")
 		}
 		return nil, 0, 0, nil
 	}
 	if r.CPULimit != "" {
-		cpus, perr := strconv.ParseFloat(strings.TrimSuffix(r.CPULimit, "m"), 64)
-		if perr != nil {
-			return nil, 0, 0, fmt.Errorf("parsing the CPU limit %q: %w", r.CPULimit, perr)
+		if nanoCPUs, err = wholeUnits(CPU, r.CPULimit, 1e9); err != nil {
+			return nil, 0, 0, err
 		}
-		if strings.HasSuffix(r.CPULimit, "m") {
-			cpus /= 1000
-		}
-		nanoCPUs = int64(cpus * 1e9)
 		applied = append(applied, "cpu="+r.CPULimit)
 	}
 	if r.MemoryLimit != "" {
-		memory, err = parseBytes(r.MemoryLimit)
-		if err != nil {
+		if memory, err = wholeUnits(Memory, r.MemoryLimit, 1); err != nil {
 			return nil, 0, 0, err
 		}
 		applied = append(applied, "memory="+r.MemoryLimit)
@@ -576,26 +595,47 @@ func (d *Container) limits(ctx context.Context, r Resources) (applied []string, 
 	return applied, nanoCPUs, memory, nil
 }
 
-// parseBytes reads a Kubernetes-style quantity (512Mi, 2Gi, 1G, 1048576).
-func parseBytes(s string) (int64, error) {
-	units := []struct {
-		suffix string
-		mult   int64
-	}{{"Ki", 1 << 10}, {"Mi", 1 << 20}, {"Gi", 1 << 30}, {"Ti", 1 << 40}, {"K", 1e3}, {"M", 1e6}, {"G", 1e9}, {"T", 1e12}}
-	for _, u := range units {
-		if n, ok := strings.CutSuffix(s, u.suffix); ok {
-			v, err := strconv.ParseFloat(n, 64)
-			if err != nil {
-				return 0, fmt.Errorf("parsing the memory limit %q: %w", s, err)
-			}
-			return int64(v * float64(u.mult)), nil
+// wholeUnits is a pool's or the launcher's own limit of a resource in units of which perOne make one
+// core or byte.
+func wholeUnits(kind ResourceKind, limit string, perOne int64) (int64, error) {
+	v, ok := ParsePool(kind, limit)
+	if !ok {
+		var err error
+		if v, err = ParseSetting(kind, limit); err != nil {
+			return 0, fmt.Errorf("reading the job limit %q: %w", limit, err)
 		}
 	}
-	v, err := strconv.ParseInt(s, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("parsing the memory limit %q: %w", s, err)
+	n := new(big.Rat).Mul(v, big.NewRat(perOne, 1))
+	whole := new(big.Int).Quo(n.Num(), n.Denom())
+	if !whole.IsInt64() {
+		return 0, fmt.Errorf("the job limit %q is beyond the 64-bit range", limit)
 	}
-	return v, nil
+	return whole.Int64(), nil
+}
+
+// tmpfsOptions are the mount options of a job container's /tmp, its only writable directory, which
+// holds the job's files in memory. Without a storage limit the kernel allows it half the host's.
+func tmpfsOptions(storageLimit string) (string, error) {
+	const options = "rw,exec,nosuid,nodev"
+	if storageLimit == "" {
+		return options, nil
+	}
+	size, err := wholeUnits(EphemeralStorage, storageLimit, 1)
+	if err != nil {
+		return "", err
+	}
+	return options + ",size=" + strconv.FormatInt(size, 10), nil
+}
+
+// jobLogConfig bounds a job container's log on an engine that writes json-file logs, which grow
+// without end otherwise. The job's output goes to the API, so the log is there for inspection only.
+// Any other log driver keeps the engine's settings, as does an engine that does not say.
+func (d *Container) jobLogConfig(ctx context.Context) *logConfig {
+	info, err := d.engine().info(ctx)
+	if err != nil || info.LoggingDriver != "json-file" {
+		return nil
+	}
+	return &logConfig{Type: "json-file", Config: map[string]string{"max-size": "10m", "max-file": "3"}}
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -607,28 +647,72 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-// Wait blocks until the container stops.
+// maxWaitBackoff bounds the pause between failed wait calls.
+const maxWaitBackoff = 15 * time.Second
+
+// Wait blocks until the container stops. Its call stays open for as long as the job runs, and an
+// engine that restarts or drops it says nothing about the container, so only the engine's answer
+// about the container or the end of ctx ends the wait.
 func (d *Container) Wait(ctx context.Context, p Placement) (Exit, error) {
-	code, err := d.engine().wait(ctx, p.ID)
-	if err != nil {
+	for pause := cmp.Or(d.waitBackoff, time.Second); ; pause = min(2*pause, maxWaitBackoff) {
+		code, err := d.engine().wait(ctx, p.ID)
+		if err == nil {
+			if exit, ended := d.exitOf(ctx, p.ID, code); ended {
+				return exit, nil
+			}
+		}
 		if isNotFound(err) {
 			return Exit{}, ErrNotFound
 		}
-		return Exit{}, err
+		var refused *APIError
+		if ctx.Err() != nil || errors.As(err, &refused) && refused.Code < http.StatusInternalServerError {
+			return Exit{}, cmp.Or(err, ctx.Err())
+		}
+		select {
+		case <-ctx.Done():
+			return Exit{}, cmp.Or(err, ctx.Err())
+		case <-time.After(pause):
+		}
 	}
+}
+
+// exitOf is how a container ended that the engine says is not running, or false when it only had not
+// started yet. A container stays unstarted when its launcher stopped between creating and starting it,
+// and the engine answers 0 for it. Its job may be placed again once the engine has removed it as one
+// that does not run: that request is refused when a late start came first.
+func (d *Container) exitOf(ctx context.Context, id string, code int) (Exit, bool) {
 	exit := Exit{Code: code}
-	if st, err := d.engine().inspect(ctx, p.ID); err == nil && st.State.OOMKilled {
+	st, err := d.engine().inspect(ctx, id)
+	switch {
+	case err != nil:
+	case st.State.OOMKilled:
 		exit.Reason = "OOMKilled"
+	case st.State.Status == "created":
+		exit = Exit{Code: exitCodeUnreported, Reason: "NotStarted: the launcher stopped before it started the job's container"}
+		if st.Config.Labels[LabelRecoveryPlacement] != "" {
+			return exit, true // the recovery controller decides about its removal
+		}
+		if d.engine().removeStopped(ctx, id) != nil {
+			return Exit{}, false
+		}
+		exit.NeverRan = true
+		if vol := st.Config.Labels[labelExecutorVolume]; vol != "" {
+			_ = d.engine().removeVolume(ctx, vol)
+		}
 	}
-	return exit, nil
+	return exit, true
 }
 
 // Kill stops the container: SIGTERM, which the executor turns into a cancellation it reports, then
 // SIGKILL after grace.
 func (d *Container) Kill(ctx context.Context, p Placement, grace time.Duration) error {
 	err := d.engine().stop(ctx, p.ID, grace)
-	if isNotFound(err) {
+	switch {
+	case isNotFound(err):
 		return nil
+	case errors.Is(err, context.DeadlineExceeded):
+		// The engine has the request and carries it out; it only did not say so in time.
+		return fmt.Errorf("%w: %w", ErrStopUnconfirmed, err)
 	}
 	return err
 }
@@ -647,7 +731,11 @@ func (d *Container) Remove(ctx context.Context, p Placement) error {
 	if err == nil && !p.Canceled && keepFailedFor(st.Config.Labels) > 0 && st.State.ExitCode != 0 {
 		return nil
 	}
-	return d.removeContainer(ctx, p.ID, st.Config.Labels)
+	labels := st.Config.Labels
+	if err != nil {
+		labels = p.Labels // the engine could not say; the placement still names its volume
+	}
+	return d.removeContainer(ctx, p.ID, labels)
 }
 
 func (d *Container) removeContainer(ctx context.Context, id string, labels map[string]string) error {
@@ -669,6 +757,10 @@ func (d *Container) removeContainer(ctx context.Context, id string, labels map[s
 	return nil
 }
 
+// unstartedAfter is how long a container may wait between its creation and its start, which follow each
+// other at once in Place.
+const unstartedAfter = 5 * time.Minute
+
 // Reap removes ended job containers whose keep_failed_jobs_for has passed, and every ended one when
 // the pool keeps none. While a job runs it also restores the jobs network's rules, which a job
 // placed before they were lost relies on as well.
@@ -685,7 +777,7 @@ func (d *Container) Reap(ctx context.Context, selector map[string]string, leave 
 	}
 	running := false
 	for _, c := range all {
-		if c.State == "running" || c.State == "created" || c.State == "restarting" {
+		if c.State == "running" || c.State == "restarting" || c.State == "created" && time.Since(time.Unix(c.Created, 0)) < unstartedAfter {
 			running = true
 			continue
 		}

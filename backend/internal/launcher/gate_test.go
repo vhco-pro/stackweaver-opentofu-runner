@@ -3,6 +3,7 @@
 package launcher
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -134,5 +135,42 @@ func TestAnUnplacedApplyFails(t *testing.T) {
 	defer api.mu.Unlock()
 	if len(api.unplaced) != 0 || api.failedBy["run-1"] != "swj-run-1" {
 		t.Errorf("unplaced %v, reported with %s; want a failure with the job's token", api.unplaced, api.failedBy["run-1"])
+	}
+}
+
+// A placement that never started goes back to its pool, as one that could not be made does.
+func TestAPlacementThatNeverStartedIsReportedUnplaced(t *testing.T) {
+	api := newFakeAPI(t, runnercontract.CapabilityJobToken, runnercontract.CapabilityClaimRecovery)
+	api.offer(runnercontract.PendingJob{JobID: "run-1", JobType: "tofu_run"})
+	d := newFakeDriver("kubernetes")
+	l := New(testConfig(api), d)
+	l.goos = "linux"
+	runLauncher(t, l)
+	eventually(t, "the job placed", func() bool { return len(d.placements()) == 1 })
+	d.exitCh(driver.Placement{Labels: map[string]string{driver.LabelJob: "run-1"}}) <- driver.Exit{Code: 2, Reason: "Unschedulable: no room", NeverRan: true}
+	eventually(t, "the job reported", func() bool { _, _, failed, _ := api.snapshot(); return len(failed) == 1 })
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if len(api.unplaced) != 1 || api.failed["run-1"] != "the job never started (Unschedulable: no room)" {
+		t.Errorf("unplaced %v, reported %q; want it returned to its pool with the reason", api.unplaced, api.failed["run-1"])
+	}
+}
+
+// An answer whose offers cannot be claimed is not asked for again at once.
+func TestUnclaimableOffersDoNotSpinTheHeartbeat(t *testing.T) {
+	api := newFakeAPI(t, runnercontract.CapabilityJobToken, runnercontract.CapabilityClaimRecovery)
+	api.keepOffering = true
+	api.offer(runnercontract.PendingJob{JobID: "", JobType: "tofu_run"})
+	cfg := testConfig(api)
+	cfg.IdleBeat = 100 * time.Millisecond
+	l := New(cfg, newFakeDriver("container"))
+	l.goos = "linux"
+	ctx, stop := context.WithTimeout(t.Context(), time.Second)
+	defer stop()
+	_ = l.Run(ctx)
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if api.heartbeats > 30 {
+		t.Errorf("%d heartbeats in a second for an offer that cannot be claimed", api.heartbeats)
 	}
 }

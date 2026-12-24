@@ -15,6 +15,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -28,6 +29,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/michielvha/stackweaver/backend/internal/executor"
 	"github.com/michielvha/stackweaver/core/runnercontract"
@@ -56,6 +58,7 @@ init)
   [ -f .terraform.lock.hcl ] && cp .terraform.lock.hcl "$rec/init_lock"
   echo "OpenTofu has been successfully initialized!" ;;
 plan)
+  [ -f "$rec/hang" ] && { touch "$rec/hanging"; exec sleep 60; }
   [ -f "$rec/leave" ] && sleep "$(cat "$rec/leave")" >/dev/null 2>&1 &
   for a in "$@"; do case "$a" in -out=*) out="${a#-out=}" ;; -var-file=*) cp "${a#-var-file=}" "$rec/varfile" ;; esac; done
   echo "saved-plan-for-$STUB_RUN" > "$out"
@@ -548,5 +551,30 @@ func TestExecute_CredentialsLiveInTheShreddedSecretDir(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Dir(varFile)); !os.IsNotExist(err) {
 		t.Errorf("the secret directory outlived the phase (stat error %v)", err)
+	}
+}
+
+// A plan whose container or pod is told to stop, which nobody canceled, fails with that reason.
+func TestExecute_AnInterruptedPlanIsNotCanceled(t *testing.T) {
+	h := newTofuHarness(t, "run-interrupted")
+	h.prepare(t)
+	if err := os.WriteFile(filepath.Join(h.record, "hang"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	go func() {
+		for ctx.Err() == nil {
+			if _, err := os.Stat(filepath.Join(h.record, "hanging")); err == nil {
+				stop()
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	res := Execute(ctx, h.client, Job{ID: "run-interrupted", RunType: "plan"}, Options{Console: io.Discard})
+	h.api.mu.Lock()
+	defer h.api.mu.Unlock()
+	if res.Status != "failed" || h.api.completed == nil || h.api.completed.Status != "failed" || !strings.Contains(h.api.completed.ErrorMessage, "interrupted") {
+		t.Errorf("result %q, completion %+v; want a failure that says it was interrupted", res.Status, h.api.completed)
 	}
 }

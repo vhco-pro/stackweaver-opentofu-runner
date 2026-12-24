@@ -185,6 +185,10 @@ func (c *Client) callStatus(ctx context.Context, method, path, bearer string, in
 	return resp.StatusCode, nil
 }
 
+// nameInUseWait is the longest wait before a launcher asks again for a name that is in use. One that
+// replaces a crashed launcher has to have the name before the API gives up that launcher's jobs.
+const nameInUseWait = 10 * time.Second
+
 // retry runs fn until it succeeds or ctx ends, waiting by the backoff between attempts, and calls
 // onErr with each failure so the launcher can log it.
 func (c *Client) retry(ctx context.Context, fn func() error, onErr func(attempt int, err error)) error {
@@ -196,10 +200,14 @@ func (c *Client) retry(ctx context.Context, fn func() error, onErr func(attempt 
 		if onErr != nil {
 			onErr(attempt, err)
 		}
+		wait := c.backoff.next(attempt)
+		if refused, ok := errors.AsType[*StatusError](err); ok && refused.ErrorCode == runnercontract.ErrorCodeLauncherNameInUse {
+			wait = min(wait, nameInUseWait)
+		}
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("giving up: %w (last error: %w)", ctx.Err(), err)
-		case <-time.After(c.backoff.next(attempt)):
+		case <-time.After(wait):
 		}
 	}
 }

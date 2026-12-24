@@ -354,12 +354,16 @@ func (d *Kubernetes) pollInterval() time.Duration {
 // launcher stopped placing and never released) ends with exitCodeUnreported and the reason, so
 // the launcher reports the job failed rather than waiting for its timeout.
 func exitOf(p k8s.Pod, pullTimeout time.Duration) (Exit, bool) {
-	pullExpired := podAge(p) > pullTimeout
+	pullExpired := pullAge(p) > pullTimeout
 	for _, cs := range p.Status.ContainerStatuses {
 		if cs.Name == "executor" && cs.State.Terminated != nil {
 			reason := ""
 			if r := cs.State.Terminated.Reason; r != "" && r != "Completed" && r != "Error" {
 				reason = r
+			}
+			// An eviction kills the process too, and only the pod says that it was one.
+			if p.Status.Phase == "Failed" && p.Status.Reason != "" {
+				reason = strings.TrimSuffix(p.Status.Reason+": "+p.Status.Message, ": ")
 			}
 			return Exit{Code: cs.State.Terminated.ExitCode, Reason: reason}, true
 		}
@@ -390,12 +394,49 @@ func exitOf(p k8s.Pod, pullTimeout time.Duration) (Exit, bool) {
 		}
 		return Exit{Code: exitCodeUnreported, Reason: reason}, true
 	}
+	if deadline, err := time.Parse(time.RFC3339, p.DeletionTimestamp); err == nil && time.Since(deadline) > lostNodeAfter && !isApply(p) {
+		return Exit{Code: exitCodeUnreported, Reason: LostNodeReason}, true
+	}
+	if c := condition(p, "PodScheduled"); p.Spec.NodeName == "" && c.Status == "False" && c.Reason == "Unschedulable" {
+		if since, err := time.Parse(time.RFC3339, c.LastTransitionTime); err == nil && time.Since(since) > max(unschedulableAfter, pullTimeout) {
+			return Exit{Code: exitCodeUnreported, Reason: c.Reason + ": " + c.Message, NeverRan: true}, true
+		}
+	}
 	if gatedBy(p, k8s.SchedulingGateJobObjects) {
 		if created, err := time.Parse(time.RFC3339, p.CreationTimestamp); err == nil && time.Since(created) > gateAbandonedAfter {
 			return Exit{Code: exitCodeUnreported, Reason: "the pod was never released for scheduling: its launcher stopped while placing it"}, true
 		}
 	}
 	return Exit{}, false
+}
+
+// unschedulableAfter is how long a job pod may wait for a node, at least: a cluster that adds nodes
+// needs some minutes. A longer placement timeout extends it.
+const unschedulableAfter = 15 * time.Minute
+
+// lostNodeAfter is how long after the end of its grace a deleted pod may still be listed before its
+// node counts as lost. A node that works confirms a deletion within its grace. One that is cut off may
+// still run the job, so an apply is never given up this way: that would free its workspace for the next
+// one. It ends at its timeout.
+const lostNodeAfter = 2 * time.Minute
+
+// LostNodeReason is the reason of an exit that nothing confirmed: the job may still run on a node that is
+// cut off.
+const LostNodeReason = "NodeLost: the pod was deleted and its node never confirmed that it stopped"
+
+func isApply(p k8s.Pod) bool {
+	runType := p.Labels[k8s.LabelRunType]
+	return runType == "apply" || runType == "apply-destroy"
+}
+
+// condition is the pod's condition of a type, empty when it has none.
+func condition(p k8s.Pod, kind string) k8s.PodCondition {
+	for _, c := range p.Status.Conditions {
+		if c.Type == kind {
+			return c
+		}
+	}
+	return k8s.PodCondition{}
 }
 
 // gatedBy reports whether a pod still carries the named scheduling gate.
@@ -430,6 +471,17 @@ func isPulling(p k8s.Pod) bool {
 	return false
 }
 
+// pullAge is how long the pod has had to pull its images: since it got its node, or since it was
+// created when it does not say.
+func pullAge(p k8s.Pod) time.Duration {
+	if c := condition(p, "PodScheduled"); c.Status == "True" {
+		if since, err := time.Parse(time.RFC3339, c.LastTransitionTime); err == nil {
+			return time.Since(since)
+		}
+	}
+	return podAge(p)
+}
+
 // podAge is how long ago the pod was created; a pod without a readable creation time counts as
 // old, so a pull error on it ends its job as it always did.
 func podAge(p k8s.Pod) time.Duration {
@@ -441,28 +493,51 @@ func podAge(p k8s.Pod) time.Duration {
 }
 
 // Wait polls the pod until its executor ends.
-func (d *Kubernetes) Wait(ctx context.Context, p Placement) (Exit, error) {
+func (d *Kubernetes) Wait(ctx context.Context, p Placement) (exit Exit, err error) {
 	t := time.NewTicker(d.pollInterval())
 	defer t.Stop()
+	defer func() {
+		// A wait that gave up says nothing about the pod, so a later one still has to know of the stop.
+		if err == nil || errors.Is(err, ErrNotFound) {
+			d.mu.Lock()
+			delete(d.killed, p.ID)
+			d.mu.Unlock()
+		}
+	}()
+	// unpulled is the end of a pod that never got its image, from when its deletion was asked for.
+	var unpulled *Exit
 	for {
 		var pod k8s.Pod
 		err := d.Client.Get(ctx, k8s.Pods, d.Namespace, p.ID, &pod)
 		if errors.Is(err, k8s.ErrNotFound) {
-			d.mu.Lock()
-			killed := d.killed[p.ID]
-			d.mu.Unlock()
-			if killed {
+			if d.wasKilled(p.ID) {
 				return Exit{Code: exitCodeStopped}, nil
+			}
+			if unpulled != nil {
+				return *unpulled, nil
 			}
 			return Exit{}, ErrNotFound
 		}
 		if err == nil {
-			if exit, done := exitOf(pod, d.placementTimeout()); done {
-				// A pod that never got its image has nothing to inspect, and would keep pulling.
-				if isPulling(pod) {
-					_ = d.Kill(context.WithoutCancel(ctx), p, 0)
+			exit, done := exitOf(pod, d.placementTimeout())
+			if done && exit.NeverRan {
+				// The job may be placed again only once this pod can no longer start. The cluster refuses
+				// the delete if the pod got a node since it was read, and it is then read again.
+				done = d.Client.DeleteUnchanged(ctx, k8s.Pods, d.Namespace, pod.ObjectMeta) == nil
+			}
+			if done && exit.Reason == LostNodeReason && d.wasKilled(p.ID) {
+				return Exit{Code: exitCodeStopped}, nil
+			}
+			if done {
+				if !isPulling(pod) {
+					return exit, nil
 				}
-				return exit, nil
+				// A pod that never got its image has nothing to inspect, and would keep pulling. The kubelet
+				// may still finish the pull and start it, so it counts as ended only when the cluster has let
+				// go of it. With no grace that comes before the node confirms, and leaves a few seconds in
+				// which the executor could start; the API serves an ended job no data.
+				unpulled = &exit
+				_ = d.deletePod(ctx, p.ID, 0)
 			}
 		}
 		select {
@@ -471,6 +546,12 @@ func (d *Kubernetes) Wait(ctx context.Context, p Placement) (Exit, error) {
 		case <-t.C:
 		}
 	}
+}
+
+func (d *Kubernetes) wasKilled(id string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.killed[id]
 }
 
 // ImageDigest is the digest of the image the pod's executor runs, from its container status once
@@ -503,7 +584,11 @@ func (d *Kubernetes) Kill(ctx context.Context, p Placement, grace time.Duration)
 	}
 	d.killed[p.ID] = true
 	d.mu.Unlock()
-	err := d.Client.Delete(ctx, k8s.Pods, d.Namespace, p.ID, int(grace.Seconds()))
+	return d.deletePod(ctx, p.ID, grace)
+}
+
+func (d *Kubernetes) deletePod(ctx context.Context, id string, grace time.Duration) error {
+	err := d.Client.Delete(ctx, k8s.Pods, d.Namespace, id, int(grace.Seconds()))
 	if errors.Is(err, k8s.ErrNotFound) {
 		return nil
 	}
@@ -523,18 +608,43 @@ func (d *Kubernetes) Remove(ctx context.Context, p Placement) error {
 	}
 	if err != nil {
 		// Whether it has ended is not known: with grace it can finish if it still runs.
-		return d.Kill(ctx, p, removeGrace)
+		return d.deletePod(ctx, p.ID, removeGrace)
 	}
 	exit, done := exitOf(pod, d.placementTimeout())
 	switch {
 	case done && !p.Canceled && exit.Code != 0 && keptFor(pod) > 0:
-		return nil
+		return d.deleteSecretsOf(ctx, pod)
 	case !done && pod.DeletionTimestamp != "":
 		return nil // already being deleted with its grace
 	case !done:
-		return d.Kill(ctx, p, removeGrace) // a stop that did not reach it
+		return d.deletePod(ctx, p.ID, removeGrace) // a stop that did not reach it
 	}
-	return d.Kill(ctx, p, 0)
+	return d.deletePod(ctx, p.ID, 0)
+}
+
+// deleteSecretsOf removes the Secrets of an ended pod that stays for inspection. They hold its job's
+// token and pull credentials, which an ended job no longer needs.
+func (d *Kubernetes) deleteSecretsOf(ctx context.Context, pod k8s.Pod) error {
+	if pod.Status.Phase != "Failed" && pod.Status.Phase != "Succeeded" {
+		return nil // its node has not confirmed that it ended
+	}
+	var list struct {
+		Items []struct {
+			Metadata k8s.ObjectMeta `json:"metadata"`
+		} `json:"items"`
+	}
+	if err := d.Client.List(ctx, k8s.Secrets, d.Namespace, podSelector(nil), &list); err != nil {
+		return err
+	}
+	var errs []error
+	for _, s := range list.Items {
+		if slices.ContainsFunc(s.Metadata.OwnerReferences, func(o k8s.OwnerReference) bool { return o.Kind == "Pod" && o.Name == pod.Name && o.UID == pod.UID }) {
+			if err := d.Client.Delete(ctx, k8s.Secrets, d.Namespace, s.Metadata.Name, 0); err != nil && !errors.Is(err, k8s.ErrNotFound) {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func keptFor(p k8s.Pod) time.Duration {
@@ -564,7 +674,7 @@ func (d *Kubernetes) Reap(ctx context.Context, selector map[string]string, leave
 		}
 		finished := finishedAt(pod)
 		if exit.Code == 0 || finished.IsZero() || time.Since(finished) >= keptFor(pod) {
-			_ = d.Kill(ctx, Placement{ID: pod.Name}, 0)
+			_ = d.deletePod(ctx, pod.Name, 0)
 		}
 	}
 	for _, res := range []k8s.Resource{k8s.Secrets, k8s.ServiceAccounts} {

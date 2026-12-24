@@ -3,14 +3,17 @@
 package cache
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/michielvha/stackweaver/core/runnercontract"
@@ -62,7 +65,21 @@ type Populator struct {
 	// TmpDir is where verifiers work; empty means the system's.
 	TmpDir string
 	Logf   func(format string, args ...any)
+	// Timeout and MaxScratch bound one promotion's time and what it may write to TmpDir; zero means
+	// DefaultPromotionTimeout and DefaultMaxScratch. The populator serves every organization of its
+	// launcher, one promotion at a time.
+	Timeout    time.Duration
+	MaxScratch int64
+
+	scratchCheck time.Duration
 }
+
+const (
+	DefaultPromotionTimeout = 10 * time.Minute
+	// DefaultMaxScratch leaves room for the largest artifact beside the clone it is made from. The
+	// chart's launcher has a larger /tmp.
+	DefaultMaxScratch int64 = 2 << 30
+)
 
 // PopulatorConfig is the deployment's verification setting and the strictness it is checked
 // against (AC76).
@@ -100,7 +117,7 @@ func (p *Populator) Promote(ctx context.Context, pr runnercontract.CachePromotio
 		return err
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
-	a, err := v.Verify(ctx, e, dir)
+	a, err := p.verify(ctx, v, e, dir)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -115,6 +132,53 @@ func (p *Populator) Promote(ctx context.Context, pr runnercontract.CachePromotio
 		return p.Store.DropCachePromotion(ctx, pr, reason, true)
 	}
 	return p.Store.UploadCacheEntry(ctx, pr, a)
+}
+
+// verify runs v within the promotion's bounds.
+func (p *Populator) verify(ctx context.Context, v Verifier, e runnercontract.CacheEntry, dir string) (*Artifact, error) {
+	timeout, limit := cmp.Or(p.Timeout, DefaultPromotionTimeout), cmp.Or(p.MaxScratch, DefaultMaxScratch)
+	tooLarge := fmt.Errorf("the entry and its source are larger than %d MiB", limit>>20)
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	timer := time.AfterFunc(timeout, func() { stop(fmt.Errorf("fetching and verifying the entry took longer than %s", timeout)) })
+	defer timer.Stop()
+	go func() {
+		t := time.NewTicker(cmp.Or(p.scratchCheck, time.Second))
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if size := dirSize(dir); size > limit {
+					stop(tooLarge)
+				}
+			}
+		}
+	}()
+	a, err := v.Verify(ctx, e, dir)
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
+	}
+	if err == nil && dirSize(dir) > limit {
+		return nil, tooLarge
+	}
+	return a, err
+}
+
+// dirSize is the size of the files under dir, of those that can be read.
+func dirSize(dir string) int64 {
+	var size int64
+	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil //nolint:nilerr // a file that went away meanwhile counts for nothing
+		}
+		if info, err := d.Info(); err == nil {
+			size += info.Size()
+		}
+		return nil
+	})
+	return size
 }
 
 // httpClient is what verifiers fetch with: bounded, so a hung source cannot stall the populator.

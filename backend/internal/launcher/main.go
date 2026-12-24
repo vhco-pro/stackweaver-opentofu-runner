@@ -334,8 +334,17 @@ func DriverFromEnv(ctx context.Context, b Binary, cfg Config, getenv func(string
 			}
 			d.KeepFailedFor = keep
 		}
+		if cfg.Strict {
+			enforced, err := d.EnforcesLimits(ctx)
+			if err != nil {
+				return nil, fmt.Errorf("reading the engine's capabilities: %w", err)
+			}
+			if !enforced {
+				return nil, errors.New("strict hosted isolation (STACKWEAVER_HOSTED_STRICT) needs job limits, and this engine cannot enforce them (cgroup v2 with delegation is needed)")
+			}
+		}
 		if network := strings.TrimSpace(getenv(EnvNetwork)); network != "" {
-			pol := driver.NetworkPolicy{Name: network, FirewallImage: cfg.FirewallImage, DenyOtherNetworks: true, AllowMetadata: d.HostIdentity}
+			pol := driver.NetworkPolicy{Name: network, FirewallImage: cfg.FirewallImage, DenyOtherNetworks: true, AllowMetadata: d.HostIdentity, RequireFirewall: cfg.Strict}
 			pol.Deny = deniedCIDRs(getenv(EnvDenyCIDRs), cfg.Strict)
 			allow, err := allowedEndpoints(ctx, apiEndpoint(ctx, cfg.ServerURL), getenv(EnvAllowTCP))
 			if err != nil {
@@ -343,11 +352,11 @@ func DriverFromEnv(ctx context.Context, b Binary, cfg Config, getenv func(string
 			}
 			pol.AllowTCP = allow
 			programmed, err := d.EnsureNetwork(ctx, pol)
+			if errors.Is(err, driver.ErrNoFirewall) {
+				return nil, fmt.Errorf("strict hosted isolation (STACKWEAVER_HOSTED_STRICT) needs a firewalled jobs network, and a rootless engine cannot firewall %s", network)
+			}
 			if err != nil {
 				return nil, fmt.Errorf("preparing the jobs network: %w", err)
-			}
-			if !programmed && cfg.Strict {
-				return nil, fmt.Errorf("strict hosted isolation (STACKWEAVER_HOSTED_STRICT) needs a firewalled jobs network, and a rootless engine cannot firewall %s", network)
 			}
 			if !programmed {
 				logger.Warnf("The jobs network %s is not firewalled on this engine (rootless): jobs refuse to start where a metadata address is reachable", network)
@@ -505,6 +514,9 @@ func buildLauncher(ctx context.Context, b Binary, getenv func(string) string, ar
 		warnf("launcher: %s", w)
 	}
 	cfg.Single = cfg.Single || SingleFromArgs(args)
+	if err := cfg.check(); err != nil {
+		return nil, err
+	}
 	d, err := newDriver(ctx, b, cfg, getenv)
 	if err != nil {
 		return nil, err

@@ -27,6 +27,8 @@ type fakeKube struct {
 	// another writer would act between a read and the launcher's write.
 	beforePatch func(path string)
 	beforePost  func(path string)
+	// beforeDelete runs before a DELETE is applied, under the lock.
+	beforeDelete func(path string)
 	// failPatch answers a PATCH with a server error when it returns true.
 	failPatch func(path string) bool
 }
@@ -130,6 +132,20 @@ func (f *fakeKube) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if _, ok := f.objects[p]; !ok {
 			http.NotFound(w, r)
 			return
+		}
+		if f.beforeDelete != nil {
+			f.beforeDelete(p)
+		}
+		var opts struct {
+			Preconditions map[string]string `json:"preconditions"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&opts)
+		for k, want := range opts.Preconditions {
+			if got, _ := f.objects[p]["metadata"].(map[string]any)[k].(string); got != want {
+				w.WriteHeader(http.StatusConflict)
+				writeJSON(w, map[string]any{"kind": "Status", "message": "the object has been modified", "code": http.StatusConflict})
+				return
+			}
 		}
 		delete(f.objects, p)
 		f.order = append(f.order, r.Method+" "+p)

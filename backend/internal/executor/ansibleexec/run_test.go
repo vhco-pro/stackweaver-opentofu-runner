@@ -6,6 +6,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -779,5 +780,50 @@ func TestRunAnsiblePlaybook_GalaxyWritesNoCache(t *testing.T) {
 				t.Errorf("the job wrote %d entries into the cache it reads", len(entries))
 			}
 		})
+	}
+}
+
+// A job whose container or pod is told to stop, which nobody canceled, fails with that reason.
+func TestExecute_AnInterruptedJobIsNotCanceled(t *testing.T) {
+	newJobStubs(t)
+	newGalaxyStub(t).hang(t)
+	capturedAt := time.Now().UTC()
+	cp := &fakeControlPlane{
+		artifacts: map[string]any{
+			"playbook_path":   "site.yml",
+			"playbook_source": map[string]any{"mode": "cached", "commit": "abc1234", "captured_at": capturedAt},
+		},
+		snapshot: testSnapshot(t, map[string]string{"site.yml": "- hosts: all\n", "requirements.yml": "---\ncollections: []\n"}),
+	}
+	client, _ := newTestClient(t, cp)
+	ctx, stop := context.WithTimeout(t.Context(), 2*time.Second)
+	defer stop()
+	res := Execute(ctx, client, Job{ID: uuid.NewString()}, Options{WorkRoot: t.TempDir(), StatusInterval: 50 * time.Millisecond})
+	if res.Status != "failed" || cp.completion["status"] != "failed" || !strings.Contains(fmt.Sprint(cp.completion["error_message"]), "interrupted") {
+		t.Errorf("result %+v, completion %v; want a failure that says it was interrupted", res, cp.completion)
+	}
+}
+
+// A line too long for the API is replaced by a note, and the lines after it still arrive.
+func TestStreamWriterBoundsALine(t *testing.T) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req runnercontract.JobOutputRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		got = append(got, req.Output)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(srv.Close)
+	w := &streamWriter{client: executor.NewClient(srv.URL, "tok", "r1"), jobID: "j", stream: "stdout"}
+	for range 32 {
+		_, _ = w.Write([]byte(strings.Repeat("x", 1<<20)))
+		if n := w.buffer.Cap(); n > 4*maxLineBytes {
+			t.Fatalf("an endless line holds %d bytes", n)
+		}
+	}
+	_, _ = w.Write([]byte("\nnext\nlast"))
+	w.flush(t.Context())
+	if len(got) != 3 || !strings.Contains(got[0], "omitted") || got[1] != "next\n" || got[2] != "last" {
+		t.Errorf("sent %d lines, the first %.80q; want a note, next and last", len(got), got)
 	}
 }

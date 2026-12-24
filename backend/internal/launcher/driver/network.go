@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/netip"
@@ -54,6 +55,9 @@ type NetworkPolicy struct {
 	// AllowMetadata leaves MetadataCIDRs open: the host-identity network mode, where jobs use the
 	// node's identity (D5). Every other denial stays, AlwaysDenyCIDRs included.
 	AllowMetadata bool
+	// RequireFirewall refuses an engine that cannot firewall the network, before anything is created
+	// (ErrNoFirewall).
+	RequireFirewall bool
 
 	// firewall overrides the backend the engine is detected to use; tests set it.
 	firewall firewallBackend
@@ -141,6 +145,15 @@ func createJobsNetwork(ctx context.Context, e *engine, name string, backend fire
 	return e.createNetwork(ctx, name, labels, jobsNetworkOptions(backend, rootless))
 }
 
+// ErrNoFirewall refuses a rootless engine for a network whose policy requires a firewall.
+var ErrNoFirewall = errors.New("a rootless engine cannot firewall the jobs network")
+
+// EnforcesLimits reports whether the engine can hold a container to its CPU and memory limits.
+func (d *Container) EnforcesLimits(ctx context.Context) (bool, error) {
+	info, err := d.engine().info(ctx)
+	return info.enforcesLimits(), err
+}
+
 // EnsureNetwork creates the jobs network if it is missing and, on a rootful engine, programs the
 // host firewall for it: a chain under Docker's DOCKER-USER on Docker's iptables backend, an
 // nftables table of our own on every other engine. A rootless engine cannot touch the host
@@ -154,6 +167,9 @@ func (d *Container) EnsureNetwork(ctx context.Context, pol NetworkPolicy) (bool,
 		return false, err
 	}
 	rootless := slices.ContainsFunc(info.SecurityOptions, func(o string) bool { return strings.Contains(o, "rootless") })
+	if rootless && pol.RequireFirewall {
+		return false, ErrNoFirewall
+	}
 	backend, podman, err := detectFirewall(ctx, e)
 	if err != nil {
 		return false, err
@@ -662,6 +678,9 @@ const labelRole = "sh.stackweaver.role"
 
 // roleFirewall is the firewall writer's role.
 const roleFirewall = "firewall"
+
+// roleCopy is the role of the container that copies the executor into a job's volume.
+const roleCopy = "executor-copy"
 
 // staleOneShotAge is how long a helper container may sit unstarted or ended before the next one
 // removes it: well past a create-to-remove cycle, so another launcher's writer is never touched.

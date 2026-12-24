@@ -520,13 +520,13 @@ func (c *Client) Complete(ctx context.Context, jobID string, req runnercontract.
 }
 
 // ExitCode returns the outcome after confirmed delivery, ExitStopped after a terminal
-// disposition, or ExitUnreported so the launcher can recover a missing completion.
-// Cancellation also retains the existing stopped exit.
+// disposition, or ExitUnreported so the launcher can recover a missing completion, a canceled one
+// included: the launcher's report leaves a job that was canceled as it is.
 func (c *Client) ExitCode(status string) int {
 	if c.retired.Load() {
 		return ExitStopped
 	}
-	if status != "canceled" && !c.reported.Load() {
+	if !c.reported.Load() {
 		return ExitUnreported
 	}
 	return ExitCode(status)
@@ -845,7 +845,10 @@ func (c *Client) ReportRefusal(ctx context.Context, jobID, stream string, err er
 // Preflight runs what an executor checks before it starts a job, and on a refusal reports it as
 // the job's output and failure. It reports whether the job may run.
 func (c *Client) Preflight(ctx context.Context, jobID, stream string) bool {
-	err := GuardNetwork(ctx)
+	err := guardUser(geteuid())
+	if err == nil {
+		err = GuardNetwork(ctx)
+	}
 	if err == nil {
 		report := c.limitsReport
 		if report == "" {
@@ -861,4 +864,19 @@ func (c *Client) Preflight(ctx context.Context, jobID, stream string) bool {
 	defer cancel()
 	_ = c.Complete(reportCtx, jobID, runnercontract.JobCompleteRequest{Status: "failed", ExitCode: 1, ErrorMessage: err.Error()})
 	return false
+}
+
+// ErrInterrupted is why a job failed that nobody canceled: its container or pod was told to stop, as
+// a drained node, a stopped container or a launcher that shuts down does.
+var ErrInterrupted = errors.New("interrupted: the job's container or pod was stopped before the job ended")
+
+// Interrupted reports whether a job that stopped for cause was interrupted rather than canceled. A
+// launcher stops the placement of a canceled job too, often before this executor's own status poll
+// sees the cancel, so the API is asked once more; without its answer the job counts as interrupted.
+func (c *Client) Interrupted(ctx context.Context, jobID string, cause error) bool {
+	if errors.Is(cause, ErrJobStopped) {
+		return false
+	}
+	stop, err := c.Status(context.WithoutCancel(ctx), jobID)
+	return err != nil || !stop
 }
