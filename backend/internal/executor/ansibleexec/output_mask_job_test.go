@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/michielvha/stackweaver/backend/internal/executor"
+	"github.com/michielvha/stackweaver/backend/internal/executor/outputmask"
 )
 
 // What a job reports, its output lines, its events and its error, holds none of the values the job
@@ -145,8 +146,8 @@ exit 2
 func TestAPISink_MasksEvents(t *testing.T) {
 	cp := &fakeControlPlane{}
 	client, _ := newTestClient(t, cp)
-	mask := &outputMask{}
-	mask.add("hub-token-1")
+	mask := &outputmask.Mask{}
+	mask.Add("hub-token-1")
 	sink := apiSink{client: client, jobID: testJobID, mask: mask}
 	if err := sink.Emit(t.Context(), Event{Event: "warning", Task: "with hub-token-1", Stdout: "out hub-token-1", Stderr: "err hub-tok\nen-1 end"}); err != nil {
 		t.Fatal(err)

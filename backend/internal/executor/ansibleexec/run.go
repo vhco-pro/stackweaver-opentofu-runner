@@ -7,7 +7,6 @@
 package ansibleexec
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,6 +23,7 @@ import (
 	"github.com/michielvha/logger"
 	"github.com/michielvha/stackweaver/backend/internal/executor"
 	"github.com/michielvha/stackweaver/backend/internal/executor/identity"
+	"github.com/michielvha/stackweaver/backend/internal/executor/outputmask"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 	"github.com/michielvha/stackweaver/core/services/ansible"
 )
@@ -62,17 +62,17 @@ func Execute(ctx context.Context, c *executor.Client, job Job, opts Options) Res
 	c.RequireVerifiedPlaybookSnapshots()
 	var arts runnercontract.AnsibleArtifacts
 	var res Result
-	mask := &outputMask{}
+	mask := &outputmask.Mask{}
 	if err := c.Artifacts(ctx, job.ID, &arts, func() int { return arts.ContractVersion }); err != nil {
 		if errors.Is(err, runnercontract.ErrUnknownVersion) {
 			c.ReportRefusal(ctx, job.ID, "stderr", err)
 		}
 		res = Result{Status: "failed", ErrorMessage: "Failed to download job artifacts: " + err.Error()}
 	} else {
-		mask = newOutputMask(&arts)
+		mask = newJobMask(&arts)
 		res = run(ctx, c, job, &arts, mask, opts)
 	}
-	res.ErrorMessage = mask.lines(res.ErrorMessage)
+	res.ErrorMessage = mask.Lines(res.ErrorMessage)
 	// The completion is reported even after a stop: a canceled job still records how it ended.
 	reportCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), executor.ControlRetryBudget)
 	defer cancel()
@@ -89,7 +89,7 @@ func Execute(ctx context.Context, c *executor.Client, job Job, opts Options) Res
 // run executes the job. It watches the job's status and stops whichever step is running, a
 // snapshot download or a Galaxy install as much as the play, when the API says the job is over for
 // this executor.
-func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.AnsibleArtifacts, mask *outputMask, opts Options) Result {
+func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.AnsibleArtifacts, mask *outputmask.Mask, opts Options) Result {
 	failed := func(msg string) Result { return Result{Status: "failed", ErrorMessage: msg} }
 
 	root := opts.WorkRoot
@@ -242,13 +242,15 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		galaxyCache.Entries = arts.Cache.Entries
 	}
 	galaxyTokenEnv := executor.GalaxyTokenEnv(arts.Mirror)
-	mask.addEnv(galaxyTokenEnv)
+	mask.AddEnv(toolEnv)
+	mask.AddEnv(galaxyTokenEnv)
 	galaxyCollections, galaxyRoles, galaxyErr := InstallGalaxyRequirements(jobCtx, events, GalaxyInstall{
 		JobDir:      workDir,
 		RepoDir:     repoDir,
 		PlaybookDir: playbookDir,
 		Env:         slices.Concat(toolEnv, galaxyTokenEnv),
 		Cache:       galaxyCache,
+		Mask:        mask,
 	})
 	if stopped() {
 		return endStopped()
@@ -346,7 +348,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		return failed(msg)
 	}
 	// The environment now holds what the job's identity was exchanged for, a Vault token for one.
-	mask.addEnv(env)
+	mask.AddEnv(env)
 	if galaxyStaged {
 		env = WithJobSearchPaths(env, repoDir, playbookDir, galaxyCollections, galaxyRoles)
 	}
@@ -372,8 +374,8 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	cmd.Stderr = stderrW
 
 	err = executor.Run(runCtx, cmd)
-	stdoutW.flush(jobCtx)
-	stderrW.flush(jobCtx)
+	stdoutW.flush()
+	stderrW.flush()
 	if stopped() {
 		return endStopped()
 	}
@@ -593,66 +595,42 @@ type streamWriter struct {
 	stream string
 	// mask hides the job's secret values, on whole lines, so that a value split over two writes or
 	// cut from the tail is not missed.
-	mask *outputMask
+	mask *outputmask.Mask
 	// tail, when set, keeps the end of what was sent. It is set for stderr.
 	tail *executor.Tail
 	// rests is what may follow of a secret value the last line of stderr ended in.
 	rests []string
 
-	mu     sync.Mutex
-	buffer bytes.Buffer
-	// skipping drops the rest of a line that was too long.
-	skipping bool
+	mu    sync.Mutex
+	lines executor.LineSplitter
 }
-
-// maxLineBytes is the longest line sent: the API refuses a larger output body.
-const maxLineBytes = 4 << 20
-
-const longLine = "[a line longer than 4 MiB was omitted]\n"
 
 func (w *streamWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	for rest := p; len(rest) > 0; {
-		part, after, ended := bytes.Cut(rest, []byte("\n"))
-		rest = after
-		if !w.skipping {
-			w.buffer.Write(part)
-		}
-		if w.buffer.Len() > maxLineBytes {
-			w.buffer = bytes.Buffer{}
-			w.skipping = true
-			w.send(context.Background(), longLine)
-		}
-		if ended {
-			if !w.skipping {
-				w.send(context.Background(), w.buffer.String()+"\n")
-			}
-			w.buffer.Reset()
-			w.skipping = false
-		}
-	}
-	return len(p), nil
+	return w.splitter().Write(p)
 }
 
 // flush sends a last line that has no newline.
-func (w *streamWriter) flush(ctx context.Context) {
+func (w *streamWriter) flush() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.buffer.Len() > 0 {
-		w.send(ctx, w.buffer.String())
-		w.buffer.Reset()
-	}
+	w.splitter().Flush()
 }
 
-func (w *streamWriter) send(ctx context.Context, line string) {
+func (w *streamWriter) splitter() *executor.LineSplitter {
+	w.lines.Line = w.send
+	return &w.lines
+}
+
+func (w *streamWriter) send(line string) {
 	if w.tail == nil {
-		line = w.mask.line(line)
+		line = w.mask.Line(line)
 	} else {
-		line, w.rests = w.mask.wrapped(line, w.rests)
+		line, w.rests = w.mask.StderrLine(line, w.rests)
 		_, _ = w.tail.Write([]byte(line))
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := w.client.Output(ctx, w.jobID, runnercontract.JobOutputRequest{Output: line, Stream: w.stream}); err != nil {
 		logger.Debugf("Failed to stream output of job %s: %v", w.jobID, err)

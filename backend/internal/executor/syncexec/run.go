@@ -27,6 +27,7 @@ import (
 
 	"github.com/michielvha/logger"
 	"github.com/michielvha/stackweaver/backend/internal/executor"
+	"github.com/michielvha/stackweaver/backend/internal/executor/outputmask"
 	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 	"github.com/michielvha/stackweaver/core/services/ansible"
@@ -68,7 +69,10 @@ func Execute(ctx context.Context, c *executor.Client, jobID string, opts Options
 			return res
 		}
 	} else {
-		res, result = run(ctx, c, jobID, &arts, opts)
+		mask := newSyncMask(&arts)
+		res, result = run(ctx, c, jobID, &arts, mask, opts)
+		res.ErrorMessage = mask.Lines(res.ErrorMessage)
+		result.Stderr = mask.Lines(result.Stderr)
 	}
 	reportCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), executor.ControlRetryBudget)
 	defer cancel()
@@ -79,7 +83,7 @@ func Execute(ctx context.Context, c *executor.Client, jobID string, opts Options
 }
 
 // run executes the work item's kind and returns its outcome and result.
-func run(ctx context.Context, c *executor.Client, jobID string, arts *runnercontract.WorkItemArtifacts, opts Options) (Result, *runnercontract.WorkResult) {
+func run(ctx context.Context, c *executor.Client, jobID string, arts *runnercontract.WorkItemArtifacts, mask *outputmask.Mask, opts Options) (Result, *runnercontract.WorkResult) {
 	result := &runnercontract.WorkResult{}
 	failed := func(err error) (Result, *runnercontract.WorkResult) {
 		return Result{Status: "failed", ErrorMessage: err.Error()}, result
@@ -113,7 +117,7 @@ func run(ctx context.Context, c *executor.Client, jobID string, arts *runnercont
 	}
 	go c.WatchCancellation(jobCtx, jobID, interval, stop)
 
-	out := &outputStream{ctx: jobCtx, client: c, jobID: jobID, last: time.Now()}
+	out := &outputStream{ctx: jobCtx, client: c, jobID: jobID, mask: mask, last: time.Now()}
 	defer out.Close(ctx)
 
 	mirror, err := executor.MirrorEnv(arts.Mirror, secrets.Dir())
@@ -126,6 +130,7 @@ func run(ctx context.Context, c *executor.Client, jobID string, arts *runnercont
 	for k, v := range mirror {
 		env = append(env, k+"="+v)
 	}
+	mask.AddEnv(env)
 	askpass := opts.Askpass
 	if askpass == "" {
 		if askpass, err = os.Executable(); err != nil {
@@ -134,7 +139,7 @@ func run(ctx context.Context, c *executor.Client, jobID string, arts *runnercont
 	}
 	cl := &cloner{askpass: askpass, ssh: "ssh", env: env, secretDir: secrets.Dir()}
 
-	err = runKind(jobCtx, c, jobID, arts, cl, workDir, secrets, env, out, result)
+	err = runKind(jobCtx, c, jobID, arts, cl, workDir, secrets, mask, env, out, result)
 	if cause := context.Cause(jobCtx); errors.Is(cause, executor.ErrJobStopped) || ctx.Err() != nil {
 		if c.Interrupted(ctx, jobID, cause) {
 			return failed(executor.ErrInterrupted)
@@ -152,7 +157,7 @@ func run(ctx context.Context, c *executor.Client, jobID string, arts *runnercont
 }
 
 // runKind runs the step of the work item's kind.
-func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runnercontract.WorkItemArtifacts, cl *cloner, workDir string, secrets *executor.SecretDir, env []string, out io.Writer, result *runnercontract.WorkResult) error {
+func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runnercontract.WorkItemArtifacts, cl *cloner, workDir string, secrets *executor.SecretDir, mask *outputmask.Mask, env []string, out io.Writer, result *runnercontract.WorkResult) error {
 	repo := filepath.Join(workDir, "repo")
 	cloneInto := func() error {
 		_, _ = fmt.Fprintf(out, "Cloning %s (branch %s)\n", arts.Clone.URL, branchOf(arts.Clone))
@@ -220,6 +225,11 @@ func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runner
 		if err != nil {
 			return err
 		}
+		content, err := os.ReadFile(file) //nolint:gosec // G304: a file of this work item's own clone
+		if err != nil {
+			return fmt.Errorf("reading the inventory file: %w", err)
+		}
+		mask.AddInventory(string(content))
 		// Azure Workload Identity reads the subscription from the environment: the inventory file's
 		// own, else the organization's.
 		var credentials []string
@@ -390,20 +400,36 @@ type outputStream struct {
 	ctx    context.Context //nolint:containedctx // the stream lives exactly as long as the work item
 	client *executor.Client
 	jobID  string
+	// mask hides the work item's secrets, on whole lines, so that a value split over two writes is
+	// not missed.
+	mask *outputmask.Mask
 
-	mu   sync.Mutex
-	buf  bytes.Buffer
-	last time.Time
+	mu    sync.Mutex
+	lines executor.LineSplitter
+	// rests is what the mask carries from line to line.
+	rests []string
+	buf   bytes.Buffer
+	last  time.Time
 }
 
 func (o *outputStream) Write(p []byte) (int, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.buf.Write(p)
+	o.lines.Line = o.takeLocked
+	_, _ = o.lines.Write(p)
 	if time.Since(o.last) > time.Second || o.buf.Len() > 4096 {
 		o.flushLocked(o.ctx)
 	}
 	return len(p), nil
+}
+
+// takeLocked masks a line and adds it to what is sent next, which stays within what the API takes.
+func (o *outputStream) takeLocked(line string) {
+	line, o.rests = o.mask.StderrLine(line, o.rests)
+	if o.buf.Len()+len(line) > executor.MaxLineBytes {
+		o.flushLocked(o.ctx)
+	}
+	o.buf.WriteString(line)
 }
 
 func (o *outputStream) flushLocked(ctx context.Context) {
@@ -423,5 +449,7 @@ func (o *outputStream) Close(ctx context.Context) {
 	defer o.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
+	o.ctx, o.lines.Line = ctx, o.takeLocked
+	o.lines.Flush()
 	o.flushLocked(ctx)
 }

@@ -154,7 +154,7 @@ func (in GalaxyInstall) seedFromCache(ctx context.Context, files []requirementsF
 		args := append([]string{"collection", "install", "--offline", "--no-deps", "-p", stageCollections}, tarballs...)
 		if output, err := executor.CombinedOutput(ctx, in.galaxyCommand(ctx, args...)); err != nil {
 			// A partial seed is discarded: the requirements install the lot from their sources.
-			logger.Warnf("Installing the cached collections failed, installing from the sources: %v: %s", err, output)
+			logger.Warnf("Installing the cached collections failed, installing from the sources: %v: %s", err, in.Mask.Lines(string(output)))
 			_ = os.RemoveAll(stageCollections)
 			_ = os.MkdirAll(stageCollections, 0o755) //nolint:gosec // workspace directories need 0o755 for compatibility
 		} else {
@@ -167,7 +167,7 @@ func (in GalaxyInstall) seedFromCache(ctx context.Context, files []requirementsF
 		list := filepath.Join(dir, "cached-roles.yml")
 		if err := os.WriteFile(list, []byte(strings.Join(roleLines, "")), 0o600); err == nil {
 			if output, err := executor.CombinedOutput(ctx, in.galaxyCommand(ctx, "role", "install", "-r", list, "-p", stageRoles)); err != nil {
-				logger.Warnf("Installing the cached roles failed, installing from the sources: %v: %s", err, output)
+				logger.Warnf("Installing the cached roles failed, installing from the sources: %v: %s", err, in.Mask.Lines(string(output)))
 				out.roles = map[string]bool{}
 			}
 		}

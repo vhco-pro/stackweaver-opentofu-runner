@@ -1,12 +1,15 @@
 // Copyright (c) 2026 VH & Co BV. Licensed under the Business Source License 1.1. See LICENSE for details.
 
-package ansibleexec
+// Package outputmask hides secret values in what an executor reports.
+package outputmask
 
 import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"regexp"
 	"slices"
@@ -14,7 +17,7 @@ import (
 	"sync"
 	"unicode/utf16"
 
-	"github.com/michielvha/stackweaver/core/runnercontract"
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -28,130 +31,162 @@ const (
 	minMaskedLineLen = 8
 )
 
-// outputMask hides the secret values a job was given in everything the job reports: its output
-// lines, its events and its error. Ansible prints a value when it fails on it, and a task prints
+// Mask hides the secret values a job or a sync was given in everything it reports, such as its output
+// lines and its error. The zero value hides nothing until values are added. Ansible prints a value when it fails on it, and a task prints
 // its arguments, so what a job reports is masked where it leaves the executor. It is a safety net: a
 // value the play transforms first, for example by encoding it, is not recognised.
-type outputMask struct {
+type Mask struct {
 	mu    sync.RWMutex
 	forms []string // every form of every value, longest first
 }
 
-// newOutputMask masks the values of the variables the job's artifacts name as secret, its
-// credentials and the secrets among its environment variables.
-func newOutputMask(arts *runnercontract.AnsibleArtifacts) *outputMask {
-	m := &outputMask{}
-	for _, name := range arts.SecretExtraVars {
-		m.add(leafTexts(arts.ExtraVars[name])...)
+// secretKeys are the ends of the names of variables and settings that hold a secret.
+var secretKeys = []string{"password", "_pass", "secret", "token", "private_key", "secret_key", "access_key", "api_key"}
+
+// secretSetting finds a named secret in text that is not YAML, such as an INI inventory: a value in
+// quotes or up to the next space, where a comma or a brace can end it or be part of it, and one that
+// takes the rest of its line.
+var secretSetting, secretWord, secretLine = func() (setting, word, line *regexp.Regexp) {
+	name := `[\w.-]*(?:` + strings.Join(secretKeys, "|") + `)["']?[ \t]*[=:][ \t]*`
+	return regexp.MustCompile(`(?i)` + name + `("[^"\n]*"|'[^'\n]*'|[^\s,}]+)`), regexp.MustCompile(`(?i)` + name + `([^\s"']\S*)`), regexp.MustCompile(`(?im)^[ \t]*["']?` + name + `(.+)$`)
+}()
+
+// AddFile masks the secrets in a file Ansible reads: the settings of a YAML or JSON file whose name
+// says that they hold one, or the whole of a file that holds a single value, such as a token.
+func (m *Mask) AddFile(content string) {
+	if !m.addSettings(content) {
+		m.Add(content)
 	}
-	if c := arts.Credential; c != nil {
-		m.add(c.Password, c.SSHKey, c.VaultToken, c.BecomePassword)
-	}
-	for _, vault := range arts.Vaults {
-		m.add(vault.Password)
-	}
-	if arts.GCPServiceAccount != "" {
-		var account struct {
-			PrivateKey string `json:"private_key"`
-		}
-		_ = json.Unmarshal([]byte(arts.GCPServiceAccount), &account)
-		m.add(arts.GCPServiceAccount, account.PrivateKey)
-	}
-	// The Galaxy servers an ansible.cfg names carry their credentials in it.
-	for line := range strings.Lines(arts.AnsibleCfg) {
-		i := strings.IndexAny(line, "=:")
-		if i < 0 {
-			continue
-		}
-		switch strings.ToLower(strings.TrimSpace(line[:i])) {
-		case "token", "password", "client_secret":
-			m.add(line[i+1:])
-		}
-	}
-	m.addURLs(arts.AnsibleCfg)
-	// The password of a machine credential can reach the job in the inventory only.
-	var inventory any
-	if json.Unmarshal([]byte(arts.InventoryContent), &inventory) == nil {
-		m.addInventory(inventory)
-	}
-	for name, value := range arts.EnvironmentVars {
-		m.addEnv([]string{name + "=" + value})
-	}
-	return m
 }
 
-// addInventory masks the connection passwords in an inventory's variables.
-func (m *outputMask) addInventory(v any) {
+// AddInventory masks the secrets in an inventory file, by the names of their variables.
+func (m *Mask) AddInventory(content string) {
+	if m.addSettings(content) {
+		return
+	}
+	var secrets []string
+	for _, pattern := range []*regexp.Regexp{secretSetting, secretWord, secretLine} {
+		for _, match := range pattern.FindAllStringSubmatch(content, -1) {
+			if value := strings.TrimSpace(match[1]); !strings.Contains(value, "{{") {
+				secrets = append(secrets, strings.Trim(value, `"'`))
+			}
+		}
+	}
+	m.Add(secrets...)
+}
+
+// addSettings masks the secrets in a YAML or JSON list or map, and in the URLs of any file. It
+// reports whether content is a list or a map.
+func (m *Mask) addSettings(content string) bool {
+	m.AddURLs(content)
+	// The decoder is read to the end: it accepts the "[group]" an INI file starts with as a list and
+	// fails only on what follows.
+	var documents []any
+	for dec := yaml.NewDecoder(strings.NewReader(content)); ; {
+		var document any
+		err := dec.Decode(&document)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return false
+		}
+		switch document.(type) {
+		case map[string]any, map[any]any, []any:
+			documents = append(documents, document)
+		case nil:
+		default:
+			return false
+		}
+	}
+	m.AddVariables(documents)
+	return len(documents) > 0
+}
+
+// AddVariables masks the secrets among an inventory's variables, by their names.
+func (m *Mask) AddVariables(v any) { m.Add(secretVariables(v)...) }
+
+func secretVariables(v any) (secrets []string) {
 	switch v := v.(type) {
 	case []any:
 		for _, item := range v {
-			m.addInventory(item)
+			secrets = append(secrets, secretVariables(item)...)
+		}
+	case map[any]any: // YAML with a name that is no text, such as a port
+		for key, item := range v {
+			secrets = append(secrets, secretVariables(map[string]any{fmt.Sprint(key): item})...)
 		}
 	case map[string]any:
 		for key, item := range v {
-			if !strings.HasSuffix(key, "_password") && !strings.HasSuffix(key, "_pass") {
-				m.addInventory(item)
+			if !slices.ContainsFunc(secretKeys, func(end string) bool { return strings.HasSuffix(strings.ToLower(key), end) }) {
+				secrets = append(secrets, secretVariables(item)...)
 				continue
 			}
-			for _, value := range leafTexts(item) {
+			for _, value := range LeafTexts(item) {
 				// A template names where the value comes from and is no secret itself.
 				if !strings.Contains(value, "{{") {
-					m.add(value)
+					secrets = append(secrets, value)
 				}
 			}
 		}
 	}
+	return secrets
 }
 
 // urlCredentials finds the user and the password of a URL.
 var urlCredentials = regexp.MustCompile(`(?i)https?://([^/\s:@]*)(?::([^/\s:@]*))?@`)
 
-// addURLs masks the password in each URL text holds, as written there and decoded. Without a
+// AddURLs masks the password in each URL text holds, as written there and decoded. Without a
 // password, or with GitHub's fixed word in its place, the user is a token and is masked.
-func (m *outputMask) addURLs(text string) {
+func (m *Mask) AddURLs(text string) {
 	for _, match := range urlCredentials.FindAllStringSubmatch(text, -1) {
 		secret := match[2]
 		if secret == "" || secret == "x-oauth-basic" { //nolint:gosec // G101: a fixed word, not a credential
 			secret = match[1]
 		}
-		m.add(secret)
+		m.Add(secret)
 		if decoded, err := url.PathUnescape(secret); err == nil {
-			m.add(decoded)
+			m.Add(decoded)
 		}
 	}
 }
 
-// lines masks text of several lines that comes from stderr, as wrapped does.
-func (m *outputMask) lines(s string) string {
+// Lines masks text of several lines that comes from stderr, as StderrLine does.
+func (m *Mask) Lines(s string) string {
 	var out strings.Builder
 	var rests []string
 	for line := range strings.Lines(s) {
-		line, rests = m.wrapped(line, rests)
+		line, rests = m.StderrLine(line, rests)
 		out.WriteString(line)
 	}
 	return out.String()
 }
 
-// addEnv masks the values of the variables in env whose name says that they hold a secret, and the
+// AddEnv masks the values of the variables in env whose name says that they hold a secret, and the
 // credentials in the URLs of the others, such as a proxy's.
-func (m *outputMask) addEnv(env []string) {
+func (m *Mask) AddEnv(env []string) {
 	for _, entry := range env {
 		name, value, _ := strings.Cut(entry, "=")
-		m.addURLs(value)
+		m.AddURLs(value)
 		for _, suffix := range []string{"_TOKEN", "_SECRET", "_PASSWORD", "_ACCESS_KEY"} {
 			if strings.HasSuffix(name, suffix) {
-				m.add(value)
+				m.Add(value)
 				break
 			}
 		}
 	}
 }
 
-func (m *outputMask) add(values ...string) {
+// Add masks values. One that is a boolean, null or shorter than minMaskedLen stays visible.
+func (m *Mask) Add(values ...string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, value := range values {
 		value = strings.TrimSpace(value)
+		switch strings.ToLower(value) {
+		case "true", "false", "null", "none":
+			continue
+		}
 		if len(value) < minMaskedLen {
 			continue
 		}
@@ -173,9 +208,9 @@ func (m *outputMask) add(values ...string) {
 	m.forms = slices.Compact(m.forms)
 }
 
-// text returns s with every masked value replaced, and the start of one that Ansible cut off. A nil
+// Text returns s with every masked value replaced, and the start of one that Ansible cut off. A nil
 // mask hides nothing.
-func (m *outputMask) text(s string) string {
+func (m *Mask) Text(s string) string {
 	if m == nil {
 		return s
 	}
@@ -216,10 +251,10 @@ func maskCut(s, form string) string {
 	}
 }
 
-// wrapped masks a line of stderr, where an older Ansible wraps an error at the width of a terminal
+// StderrLine masks a line of stderr, where an older Ansible wraps an error at the width of a terminal
 // and so spreads a value over lines. rests is what may follow of a value the previous line ended
 // in; the second result is that for the next line.
-func (m *outputMask) wrapped(s string, rests []string) (string, []string) {
+func (m *Mask) StderrLine(s string, rests []string) (string, []string) {
 	if m == nil {
 		return s, nil
 	}
@@ -228,7 +263,7 @@ func (m *outputMask) wrapped(s string, rests []string) (string, []string) {
 	if body == "" {
 		return s, nil
 	}
-	masked := m.text(body)
+	masked := m.Text(body)
 	var next []string
 	if strings.HasPrefix(body, maskedValue) || !strings.HasPrefix(masked, maskedValue) {
 		for _, rest := range rests {
@@ -269,17 +304,17 @@ func (m *outputMask) wrapped(s string, rests []string) (string, []string) {
 	return masked + newline, next
 }
 
-// line masks one line of output. In a structured event of the callback only the text values are
+// Line masks one line of output. In a structured event of the callback only the text values are
 // masked, so that the event still parses; a line without a masked value is returned as it is.
-func (m *outputMask) line(s string) string {
+func (m *Mask) Line(s string) string {
 	if !strings.HasPrefix(strings.TrimSpace(s), "{") {
-		return m.text(s)
+		return m.Text(s)
 	}
 	dec := json.NewDecoder(strings.NewReader(s))
 	dec.UseNumber()
 	var event map[string]any
 	if dec.Decode(&event) != nil || dec.More() {
-		return m.text(s)
+		return m.Text(s)
 	}
 	changed := false
 	for key, value := range event {
@@ -300,14 +335,14 @@ func (m *outputMask) line(s string) string {
 	return out.String()
 }
 
-func (m *outputMask) value(v any, changed *bool) any {
+func (m *Mask) value(v any, changed *bool) any {
 	switch v := v.(type) {
 	case string:
-		masked := m.text(v)
+		masked := m.Text(v)
 		*changed = *changed || masked != v
 		return masked
 	case json.Number:
-		if m.text(v.String()) == maskedValue {
+		if m.Text(v.String()) == maskedValue {
 			*changed = true
 			return maskedValue
 		}
@@ -323,8 +358,8 @@ func (m *outputMask) value(v any, changed *bool) any {
 	return v
 }
 
-// leafTexts lists the strings and numbers a variable's value holds, as Ansible prints them.
-func leafTexts(v any) []string {
+// LeafTexts lists the strings and numbers a variable's value holds, as Ansible prints them.
+func LeafTexts(v any) []string {
 	switch v := v.(type) {
 	case nil, bool:
 		return nil
@@ -333,13 +368,19 @@ func leafTexts(v any) []string {
 	case []any:
 		var out []string
 		for _, item := range v {
-			out = append(out, leafTexts(item)...)
+			out = append(out, LeafTexts(item)...)
+		}
+		return out
+	case map[any]any:
+		var out []string
+		for _, item := range v {
+			out = append(out, LeafTexts(item)...)
 		}
 		return out
 	case map[string]any:
 		var out []string
 		for _, item := range v {
-			out = append(out, leafTexts(item)...)
+			out = append(out, LeafTexts(item)...)
 		}
 		return out
 	}
