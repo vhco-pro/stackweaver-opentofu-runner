@@ -409,8 +409,8 @@ func TestKubernetesPlacesEachEngineInItsJobImage(t *testing.T) {
 		if main["image"] != tc.image {
 			t.Errorf("the %s run image job runs %v, want %s", tc.kind, main["image"], tc.image)
 		}
-		if len(inits) != 1 || inits[0]["image"] != d.JobImages[tc.kind] {
-			t.Errorf("the %s run image's executor copy = %v, want one from %s", tc.kind, inits, d.JobImages[tc.kind])
+		if len(inits) != 2 || inits[0]["image"] != d.JobImages[tc.kind] || inits[1]["image"] != tc.image {
+			t.Errorf("the %s run image's init containers = %v, want the executor copy from %s and the user entry in %s", tc.kind, inits, d.JobImages[tc.kind], tc.image)
 		} else if got := fmt.Sprint(inits[0]["command"]); !strings.Contains(got, command[0]) {
 			t.Errorf("the executor copy runs %s, want it to copy %s", got, command[0])
 		}
@@ -435,8 +435,11 @@ func TestKubernetesSetsTheImagePullPolicy(t *testing.T) {
 		if got != want {
 			t.Errorf("%q: job container imagePullPolicy = %q, want %q", pull, got, want)
 		}
-		if len(inits) != 1 {
+		if len(inits) != 2 {
 			t.Fatalf("%q: init containers = %v", pull, inits)
+		}
+		if got, _ := inits[1]["imagePullPolicy"].(string); got != want {
+			t.Errorf("%q: user entry imagePullPolicy = %q, want %q", pull, got, want)
 		}
 		if got, _ := inits[0]["imagePullPolicy"].(string); got != want {
 			t.Errorf("%q: executor copy imagePullPolicy = %q, want %q", pull, got, want)

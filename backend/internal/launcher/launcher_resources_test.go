@@ -193,8 +193,8 @@ func chainPod(t *testing.T, env map[string]string, pool *runnercontract.PoolSett
 	}
 	cluster.mu.Lock()
 	defer cluster.mu.Unlock()
-	if len(cluster.pod.Spec.Containers) == 0 || len(cluster.pod.Spec.InitContainers) != 1 {
-		t.Fatalf("applied pod = %+v, want a job container and the init container", cluster.pod.Spec)
+	if len(cluster.pod.Spec.Containers) == 0 || len(cluster.pod.Spec.InitContainers) != 2 {
+		t.Fatalf("applied pod = %+v, want a job container and both init containers", cluster.pod.Spec)
 	}
 	return cluster.pod
 }
@@ -223,7 +223,7 @@ func TestChainWithoutDefaults(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pod := chainPod(t, nil, tc.pool)
-			for _, c := range []k8s.Container{pod.Spec.Containers[0], pod.Spec.InitContainers[0]} {
+			for _, c := range append([]k8s.Container{pod.Spec.Containers[0]}, pod.Spec.InitContainers...) {
 				if c.Resources.Requests != nil || !maps.Equal(c.Resources.Limits, tc.lim) {
 					t.Errorf("container %s resources = %+v, want limits %v and no requests", c.Name, c.Resources, tc.lim)
 				}
@@ -267,7 +267,7 @@ func TestChainCarriesTheConfiguredValues(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pod := chainPod(t, tc.env, nil)
-			for _, c := range []k8s.Container{pod.Spec.Containers[0], pod.Spec.InitContainers[0]} {
+			for _, c := range append([]k8s.Container{pod.Spec.Containers[0]}, pod.Spec.InitContainers...) {
 				if !maps.Equal(c.Resources.Requests, tc.req) || !maps.Equal(c.Resources.Limits, tc.lim) {
 					t.Errorf("container %s resources = %+v, want requests %v and limits %v", c.Name, c.Resources, tc.req, tc.lim)
 				}

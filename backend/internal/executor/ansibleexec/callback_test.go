@@ -38,12 +38,11 @@ func TestPlayEnvUsesTheInjectedCallback(t *testing.T) {
 	}
 }
 
-// Ansible's home and temporary directories are the job's own when the image sets none: an
-// execution environment whose user's home is on the read-only root filesystem would otherwise fail
-// every task ("Failed to create temporary directory"), and one the image or operator sets is kept
-// (#933, D6, AC28).
+// Ansible's home and its temporary directory on the controller are the job's own when the image
+// sets none: an execution environment whose user's home is on the read-only root filesystem would
+// otherwise have nowhere to write them, and one the image or operator sets is kept (#933, D6, AC28).
 func TestPlayEnvGivesAnsibleWritableDirectories(t *testing.T) {
-	for _, name := range []string{"ANSIBLE_HOME", "ANSIBLE_REMOTE_TMP", "ANSIBLE_LOCAL_TEMP"} {
+	for _, name := range []string{"ANSIBLE_HOME", "ANSIBLE_LOCAL_TEMP"} {
 		t.Setenv(name, "")
 	}
 	secrets := t.TempDir()
@@ -51,16 +50,39 @@ func TestPlayEnvGivesAnsibleWritableDirectories(t *testing.T) {
 	if msg != "" {
 		t.Fatal(msg)
 	}
-	for _, name := range []string{"ANSIBLE_HOME", "ANSIBLE_REMOTE_TMP", "ANSIBLE_LOCAL_TEMP"} {
+	for _, name := range []string{"ANSIBLE_HOME", "ANSIBLE_LOCAL_TEMP"} {
 		if v, _ := envValue(env, name); !strings.HasPrefix(v, secrets) {
 			t.Errorf("%s = %q, want a directory of the job", name, v)
 		}
 	}
 
-	t.Setenv("ANSIBLE_REMOTE_TMP", "/tmp/image-remote-tmp")
+	t.Setenv("ANSIBLE_LOCAL_TEMP", "/tmp/image-local-tmp")
 	env, _ = playEnv(t.Context(), &runnercontract.AnsibleArtifacts{}, secrets, "", nil)
-	if v, _ := envValue(env, "ANSIBLE_REMOTE_TMP"); v != "/tmp/image-remote-tmp" {
-		t.Errorf("ANSIBLE_REMOTE_TMP = %q, want the image's own", v)
+	if v, _ := envValue(env, "ANSIBLE_LOCAL_TEMP"); v != "/tmp/image-local-tmp" {
+		t.Errorf("ANSIBLE_LOCAL_TEMP = %q, want the image's own", v)
+	}
+}
+
+// The temporary directory on managed hosts is the hosts' own matter: Ansible's default, or what the
+// job's ansible.cfg or inventory says. The platform does not set it and does not inherit it from the
+// image or the launcher's environment by default, because an environment variable would apply to
+// every host and beat the job's ansible.cfg. An operator can still name it for passthrough.
+func TestPlayEnvLeavesTheTemporaryDirectoryOnManagedHostsAlone(t *testing.T) {
+	names := []string{"ANSIBLE_REMOTE_TMP", "ANSIBLE_REMOTE_TEMP"}
+	t.Setenv("STACKWEAVER_RUN_ENV_PASSTHROUGH", "")
+	for _, launcherValue := range []string{"", "/tmp/.ansible/tmp"} {
+		for _, name := range names {
+			t.Setenv(name, launcherValue)
+		}
+		env, msg := playEnv(t.Context(), &runnercontract.AnsibleArtifacts{}, t.TempDir(), "", nil)
+		if msg != "" {
+			t.Fatal(msg)
+		}
+		for _, name := range names {
+			if v, n := envValue(env, name); n > 0 {
+				t.Errorf("with %q in the launcher's environment the play runs with %s=%q, want it unset", launcherValue, name, v)
+			}
+		}
 	}
 }
 

@@ -19,6 +19,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclwrite"
+	"github.com/michielvha/stackweaver/core/tofu"
 )
 
 const (
@@ -133,6 +134,10 @@ func gitConfigurationVariable(name string) bool {
 // supplies the settings that can redirect the engine, backend, workspace or captured output.
 func validateWorkspaceEngineEnvironment(environment map[string]string) error {
 	for _, name := range slices.Sorted(maps.Keys(environment)) {
+		// First: the checks below are about the name the engine's process sees.
+		if err := tofu.CheckEnvironmentName(name); err != nil {
+			return fmt.Errorf("an environment variable of this run cannot be passed to the engine: %w; rename it in the workspace or the variable set that holds it", err)
+		}
 		if strings.HasPrefix(name, "TF_CLI_ARGS_") || strings.HasPrefix(name, "TF_LOG_") {
 			return fmt.Errorf("workspace environment cannot override runner engine setting %s", name)
 		}

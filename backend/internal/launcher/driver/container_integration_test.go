@@ -38,6 +38,16 @@ import (
 	"github.com/google/uuid"
 )
 
+// skipWithout skips a test whose prerequisite (an engine, an image, a tool) is missing, or fails it
+// when STACKWEAVER_TEST_REQUIRE=1 says the run is the proof and must not pass by skipping.
+func skipWithout(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if os.Getenv("STACKWEAVER_TEST_REQUIRE") == "1" {
+		t.Fatalf("required by STACKWEAVER_TEST_REQUIRE=1: "+format, args...)
+	}
+	t.Skipf(format, args...)
+}
+
 func testSocket(t *testing.T) string {
 	t.Helper()
 	sock := os.Getenv("STACKWEAVER_TEST_ENGINE_SOCKET")
@@ -45,7 +55,7 @@ func testSocket(t *testing.T) string {
 		sock = "/var/run/docker.sock"
 	}
 	if err := newEngine(sock).ping(t.Context()); err != nil {
-		t.Skipf("no container engine on %s: %v", sock, err)
+		skipWithout(t, "no container engine on %s: %v", sock, err)
 	}
 	return sock
 }
@@ -114,6 +124,11 @@ type probeResult struct {
 	CacheFiles    []string        `json:"cache_files"`
 	CacheWritable bool            `json:"cache_writable"`
 	Stamp         string          `json:"stamp"`
+	Passwd        string          `json:"passwd"`
+	PasswdEntry   bool            `json:"passwd_entry"`
+	PasswdWrite   bool            `json:"passwd_writable"`
+	ExecOutput    string          `json:"exec_output"`
+	ExecFailed    bool            `json:"exec_failed"`
 }
 
 // buildToolsImage builds an image with a shell, busybox nc, iptables and nft: the firewall writer's
@@ -292,6 +307,213 @@ func TestContainerInjectsTheExecutorIntoACustomImage(t *testing.T) {
 	}
 	if want := []string{ExecutorMountPath + "/stackweaver-executor"}; !slices.Equal(st.Config.Entrypoint, want) || !slices.Equal(res.Args, []string{"executor"}) {
 		t.Errorf("the job ran %v %v, want the injected executor %v with executor", st.Config.Entrypoint, res.Args, want)
+	}
+}
+
+// A run image's own entrypoint never runs, so nothing in the image gives the job's uid a passwd
+// entry, and OpenSSH refuses to start without one (#1598). The job in a run image therefore finds the
+// image's own passwd file with its uid added, read-only; the launcher's own job image is left as it is.
+func TestContainerGivesARunImageAPasswdEntryForItsUser(t *testing.T) {
+	sfx := uuid.NewString()[:8]
+	platform := "sw-probe-plat-" + sfx + ":1"
+	d := newTestDriver(t, platform)
+	buildProbeImageFrom(t, d.engine(), "alpine:3.22", platform, "1001:1001", map[string]string{LabelManaged: "true"})
+
+	for _, tc := range []struct {
+		name, base, user string
+		uid              int
+		keeps            string // a line of the image's own file that must still be there
+		lost             string // the start of a line that must not be
+	}{
+		// An execution environment: a numeric user the image's passwd file does not know.
+		{name: "unknown-uid", base: "alpine:3.22", user: "1000", uid: 1000, keeps: "root:x:0:0:root:/root:/bin/sh"},
+		// A named user runs as the fallback uid, which the image does not know either.
+		{name: "named-user", base: "alpine:3.22", user: "guest", uid: 1001, keeps: "guest:x:405:100:guest:/dev/null:/sbin/nologin"},
+		// An image without a passwd file at all.
+		{name: "no-passwd-file", base: "scratch", user: "1000", uid: 1000},
+		// A uid the image knows, with a home the job cannot write: the record stays, and its home
+		// is the job's.
+		{name: "known-uid", base: "alpine:3.22", user: "405:100", uid: 405, keeps: "guest:x:405:100:guest:/tmp:/sbin/nologin", lost: "guest:x:405:100:guest:/dev/null:"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			custom := "sw-probe-" + tc.name + "-" + sfx + ":1"
+			buildProbeImageFrom(t, d.engine(), tc.base, custom, tc.user, map[string]string{LabelManaged: "true"})
+			res, p, exit := runProbe(t, d, Request{JobID: "pw-" + tc.name + "-" + sfx, Attempt: 1, Image: custom})
+			t.Cleanup(func() { _ = d.removeContainer(context.Background(), p.ID, p.Labels) })
+			if exit.Code != 0 || res.UID != tc.uid {
+				t.Fatalf("the job = exit %+v uid %d, want uid %d", exit, res.UID, tc.uid)
+			}
+			if !res.PasswdEntry {
+				t.Errorf("uid %d has no passwd entry in the job's /etc/passwd:\n%s", tc.uid, res.Passwd)
+			}
+			if tc.keeps != "" && !strings.Contains(res.Passwd, tc.keeps+"\n") {
+				t.Errorf("the job's /etc/passwd lost the image's own entry %q:\n%s", tc.keeps, res.Passwd)
+			}
+			if tc.lost != "" && strings.Contains(res.Passwd, tc.lost) {
+				t.Errorf("the job's /etc/passwd still has %q:\n%s", tc.lost, res.Passwd)
+			}
+			if res.PasswdWrite || res.RootWritable {
+				t.Errorf("the job can write /etc/passwd (%t) or its root (%t)", res.PasswdWrite, res.RootWritable)
+			}
+		})
+	}
+
+	res, p, exit := runProbe(t, d, Request{JobID: "pw-own-" + sfx, Attempt: 1})
+	t.Cleanup(func() { _ = d.removeContainer(context.Background(), p.ID, p.Labels) })
+	st, err := d.engine().inspect(t.Context(), p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mounted := false
+	for _, m := range st.Mounts {
+		mounted = mounted || m.Destination == "/etc/passwd"
+	}
+	if exit.Code != 0 || mounted || res.PasswdEntry {
+		t.Errorf("the launcher's own job image: exit %+v, mounts %+v, passwd entry %t; want it as its image has it", exit, st.Mounts, res.PasswdEntry)
+	}
+}
+
+// The image AWX itself runs, unmodified, as a run image: its ssh gets as far as connecting. Without
+// the passwd entry it stops before that with "No user exists for uid 1000" (#1598). The test needs
+// the image on the engine already and pulls nothing: docker pull quay.io/ansible/awx-ee:24.6.1.
+func TestContainerRunsSSHInAnUnmodifiedAWXExecutionEnvironment(t *testing.T) {
+	const awxEE = "quay.io/ansible/awx-ee:24.6.1"
+	sfx := uuid.NewString()[:8]
+	platform := "sw-probe-plat-" + sfx + ":1"
+	d := newTestDriver(t, platform)
+	if !d.engine().imageExists(t.Context(), awxEE) {
+		skipWithout(t, "%s is not on this engine", awxEE)
+	}
+	buildProbeImageFrom(t, d.engine(), "alpine:3.22", platform, "1001:1001", map[string]string{LabelManaged: "true"})
+	res, p, exit := runProbe(t, d, Request{
+		JobID: "awx-" + sfx, Attempt: 1, Image: awxEE, RunImage: true,
+		Env: []string{"PROBE_SHELL=ssh -o BatchMode=yes -o ConnectTimeout=3 -p 1 nobody@127.0.0.1 true"},
+	})
+	t.Cleanup(func() { _ = d.removeContainer(context.Background(), p.ID, p.Labels) })
+	if exit.Code != 0 || res.UID != 1000 {
+		t.Fatalf("the job = exit %+v uid %d, want the image's own uid 1000", exit, res.UID)
+	}
+	if strings.Contains(res.ExecOutput, "No user exists") || !strings.Contains(res.ExecOutput, "connect to host 127.0.0.1 port 1") {
+		t.Errorf("ssh in the execution environment said %q, want it to get as far as connecting", res.ExecOutput)
+	}
+	if !res.PasswdEntry || !strings.Contains(res.Passwd, "root:x:0:0:") || res.PasswdWrite {
+		t.Errorf("the job's /etc/passwd: entry %t, writable %t:\n%s", res.PasswdEntry, res.PasswdWrite, res.Passwd)
+	}
+}
+
+// The whole way: Ansible in the unmodified AWX execution environment reaches a host over SSH with a
+// private key and runs a module there (#1598). The host is a demo fleet host started for the test,
+// so the test needs both images on the engine already and pulls nothing: make demo-fleet builds
+// stackweaver-demo-host:dev.
+func TestContainerReachesAnSSHHostFromAnAWXExecutionEnvironment(t *testing.T) {
+	const awxEE, target = "quay.io/ansible/awx-ee:24.6.1", "stackweaver-demo-host:dev"
+	sfx := uuid.NewString()[:8]
+	platform := "sw-probe-plat-" + sfx + ":1"
+	d := newTestDriver(t, platform)
+	e := d.engine()
+	if !e.imageExists(t.Context(), awxEE) || !e.imageExists(t.Context(), target) {
+		skipWithout(t, "%s and %s are not both on this engine", awxEE, target)
+	}
+	keygen, err := exec.LookPath("ssh-keygen")
+	if err != nil {
+		skipWithout(t, "ssh-keygen is not installed")
+	}
+	key := filepath.Join(t.TempDir(), "id_ed25519")
+	if out, err := exec.CommandContext(t.Context(), keygen, "-q", "-t", "ed25519", "-N", "", "-f", key).CombinedOutput(); err != nil { //nolint:gosec // G204: a fixed command
+		t.Fatalf("ssh-keygen: %v: %s", err, out)
+	}
+	private, err := os.ReadFile(key) //nolint:gosec // G304: the test's own key
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, err := os.ReadFile(key + ".pub") //nolint:gosec // G304: the test's own key
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	host, err := e.create(t.Context(), "sw-probe-sshd-"+sfx, containerConfig{
+		Image:  target,
+		Env:    []string{"SSH_PUBLIC_KEY=" + strings.TrimSpace(string(public))},
+		Labels: withTestRun(map[string]string{LabelManaged: "true"}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = e.remove(context.Background(), host) })
+	if err := e.start(t.Context(), host); err != nil {
+		t.Fatal(err)
+	}
+	var st struct {
+		NetworkSettings struct {
+			Networks map[string]struct{ IPAddress string }
+		}
+	}
+	if err := e.do(t.Context(), http.MethodGet, "/containers/"+host+"/json", nil, nil, &st); err != nil {
+		t.Fatal(err)
+	}
+	address := ""
+	for _, network := range st.NetworkSettings.Networks {
+		address = network.IPAddress
+	}
+	if address == "" {
+		t.Fatalf("the SSH host has no address: %+v", st)
+	}
+
+	buildProbeImageFrom(t, e, "alpine:3.22", platform, "1001:1001", map[string]string{LabelManaged: "true"})
+	// sshd needs a moment after the container starts, so the play waits for the port first.
+	play := `printf '%s\n' "$PROBE_KEY" > /tmp/key && chmod 600 /tmp/key && ` +
+		`ansible all -i "$PROBE_TARGET," -u stackweaver --private-key /tmp/key -m ping ` +
+		`-e ansible_ssh_retries=2 --ssh-common-args='-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectionAttempts=10'`
+	res, p, exit := runProbe(t, d, Request{
+		JobID: "awxssh-" + sfx, Attempt: 1, Image: awxEE, RunImage: true,
+		Env: []string{"PROBE_SHELL=" + play, "PROBE_KEY=" + strings.TrimSpace(string(private)), "PROBE_TARGET=" + address, "ANSIBLE_LOCAL_TEMP=/tmp/.ansible/tmp"},
+	})
+	t.Cleanup(func() { _ = d.removeContainer(context.Background(), p.ID, p.Labels) })
+	if exit.Code != 0 || res.UID != 1000 {
+		t.Fatalf("the job = exit %+v uid %d, want the image's own uid 1000", exit, res.UID)
+	}
+	if !strings.Contains(res.ExecOutput, "SUCCESS") || !strings.Contains(res.ExecOutput, `"ping": "pong"`) || strings.Contains(res.ExecOutput, "No user exists") {
+		t.Errorf("ansible in the execution environment said:\n%s\nwant a ping answered over SSH", res.ExecOutput)
+	}
+
+	// The same image with a record of its own for the job's uid, whose home is on the read-only
+	// root. The record's home becomes the job's, so what takes the home from the password database
+	// works: ssh keeps its known hosts there, and Ansible puts the files of a task that runs on the
+	// job itself there.
+	withEntry := "sw-probe-awx-entry-" + sfx + ":1"
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	// The file is copied in, not appended to by a command: a build step that runs the image is slow.
+	files := map[string][]byte{
+		"Dockerfile": []byte("FROM " + awxEE + "\nCOPY passwd /etc/passwd\n"),
+		"passwd":     []byte("root:x:0:0:root:/root:/bin/bash\nrunner:x:1000:0:EE user:/home/runner:/bin/bash\n"),
+	}
+	for name, content := range files {
+		_ = tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(content))})
+		_, _ = tw.Write(content)
+	}
+	_ = tw.Close()
+	if err := buildTestImage(t, e, withEntry, &buf, withTestRun(map[string]string{LabelManaged: "true"})); err != nil {
+		t.Fatalf("building the image with a passwd record: %v", err)
+	}
+	play = `printf '%s\n' "$PROBE_KEY" > /tmp/key && chmod 600 /tmp/key && ` +
+		`ansible all -i "$PROBE_TARGET," -u stackweaver --private-key /tmp/key -m ping ` +
+		`-e ansible_ssh_retries=2 --ssh-common-args='-o StrictHostKeyChecking=accept-new -o ConnectionAttempts=10' && ` +
+		`echo "known hosts: $(wc -l < /tmp/.ssh/known_hosts)" && ` +
+		`ansible localhost -c local -m command -a 'echo local-task-ran'`
+	res, p, exit = runProbe(t, d, Request{
+		JobID: "awxhome-" + sfx, Attempt: 1, Image: withEntry, RunImage: true,
+		Env: []string{"PROBE_SHELL=" + play, "PROBE_KEY=" + strings.TrimSpace(string(private)), "PROBE_TARGET=" + address},
+	})
+	t.Cleanup(func() { _ = d.removeContainer(context.Background(), p.ID, p.Labels) })
+	if exit.Code != 0 || res.UID != 1000 {
+		t.Fatalf("the job = exit %+v uid %d, want the image's own uid 1000", exit, res.UID)
+	}
+	if !strings.Contains(res.Passwd, "runner:x:1000:0:EE user:/tmp:/bin/bash\n") || strings.Contains(res.Passwd, "/home/runner:/bin/bash") {
+		t.Errorf("the job's /etc/passwd does not give the image's record the job's home:\n%s", res.Passwd)
+	}
+	if res.ExecFailed || !strings.Contains(res.ExecOutput, `"ping": "pong"`) || !strings.Contains(res.ExecOutput, "known hosts: 1") || !strings.Contains(res.ExecOutput, "local-task-ran") {
+		t.Errorf("ansible in the execution environment with a record of its own said:\n%s\nwant a ping over SSH, the host kept in known_hosts under the job's home, and a task on the job itself", res.ExecOutput)
 	}
 }
 

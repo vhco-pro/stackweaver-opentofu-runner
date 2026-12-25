@@ -94,11 +94,13 @@ func TestContainerFailedPlacementLeavesNoVolume(t *testing.T) {
 		"copy": func(r *http.Request, creates int) bool {
 			return strings.HasSuffix(r.URL.Path, "/start") && creates == 1
 		},
+		// The copy is the first container, the user entry the second and the job the third; the job
+		// is created again when the engine does not show the passwd mount it was asked for.
 		"create": func(r *http.Request, creates int) bool {
-			return strings.HasSuffix(r.URL.Path, "/containers/create") && creates == 1
+			return strings.HasSuffix(r.URL.Path, "/containers/create") && creates == 2
 		},
 		"start": func(r *http.Request, creates int) bool {
-			return strings.HasSuffix(r.URL.Path, "/start") && creates == 2
+			return strings.HasSuffix(r.URL.Path, "/start") && creates >= 3
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

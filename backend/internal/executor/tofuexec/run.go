@@ -20,10 +20,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/michielvha/logger"
 	"github.com/michielvha/stackweaver/backend/internal/executor"
 	"github.com/michielvha/stackweaver/backend/internal/executor/cachedesc"
@@ -31,6 +33,7 @@ import (
 	"github.com/michielvha/stackweaver/core/runnercontract"
 	"github.com/michielvha/stackweaver/core/services/logparser"
 	"github.com/michielvha/stackweaver/core/tofu"
+	"github.com/zclconf/go-cty/cty"
 )
 
 // Job is the phase of a run the executor runs.
@@ -192,9 +195,13 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		vars["HOME"] = home
 	}
 
-	varFile, err := writeTFVars(secrets, arts)
-	if err != nil {
-		return failed("", err)
+	// Only a plan reads the run's variables. An apply applies the saved plan, which holds the
+	// values it was planned with, so the variables as they are now are not its to check or write.
+	varFile := ""
+	if _, plans, _ := phaseArgs(job.RunType, "", ""); plans {
+		if varFile, err = writeTFVars(secrets, arts); err != nil {
+			return failed("", err)
+		}
 	}
 	if err := restoreState(ctx, c, arts, terraformDir); err != nil {
 		return failed("", fmt.Errorf("restoring the workspace state: %w", err))
@@ -462,24 +469,45 @@ func materializeSource(ctx context.Context, c *executor.Client, job Job, arts *r
 
 // writeTFVars writes the run's variables into the secret directory and returns the file the plan
 // reads with -var-file, or "" when the run has none. AUD-022: HCL-typed variables are written
-// unquoted.
+// unquoted. Every other variable is a string and is written as an HCL string literal with HCL's own
+// escaping: a quoted HCL string is a template, in which ${ and %{ start a sequence, and it knows
+// fewer escapes than Go does. So the template markers of a stored value reach the engine as text.
+//
+// It is the text the engine reads, not the stored bytes: an HCL string is Unicode in composed form,
+// so a decomposed character arrives composed, and a byte sequence that is not UTF-8 arrives as the
+// replacement character.
 func writeTFVars(secrets *executor.SecretDir, arts *runnercontract.TofuArtifacts) (string, error) {
 	if len(arts.Variables) == 0 {
 		return "", nil
 	}
-	hcl := make(map[string]struct{}, len(arts.VariablesHCL))
-	for _, k := range arts.VariablesHCL {
-		hcl[k] = struct{}{}
+	hcl := make(map[string]bool, len(arts.VariablesHCL))
+	for _, key := range arts.VariablesHCL {
+		hcl[key] = true
 	}
-	var b strings.Builder
-	for key, value := range arts.Variables {
-		if _, isHCL := hcl[key]; isHCL {
-			_, _ = fmt.Fprintf(&b, "%s = %s\n", key, value)
-		} else {
-			_, _ = fmt.Fprintf(&b, "%s = %q\n", key, value)
+	var b bytes.Buffer
+	for _, key := range slices.Sorted(maps.Keys(arts.Variables)) {
+		// A key and an HCL value are written as they are, so each is checked here as well: a stored
+		// one can be older than the API's check of new ones. The run fails rather than run without
+		// a variable its author set. A refused key is not shown, in whole or in part: it may be a
+		// value typed into the wrong field, and the run's readers need not be the variable's.
+		if err := tofu.CheckVariableName(key); err != nil {
+			return "", fmt.Errorf("a Terraform variable of this run cannot be passed to the engine: %w; rename it in the workspace or the variable set that holds it", err)
 		}
+		value := arts.Variables[key]
+		b.WriteString(key + " = ")
+		if hcl[key] {
+			if err := tofu.CheckExpression(value); err != nil {
+				return "", fmt.Errorf("the value of Terraform variable %s is marked HCL: %w; correct the value, or unmark it to pass it as text", key, err)
+			}
+			// In parentheses a line break is space, as it is to the check above, so an
+			// expression that spans lines stays one value.
+			b.WriteString("(" + value + "\n)")
+		} else {
+			b.Write(hclwrite.TokensForValue(cty.StringVal(value)).Bytes())
+		}
+		b.WriteByte('\n')
 	}
-	return secrets.Write("stackweaver.tfvars", []byte(b.String()))
+	return secrets.Write("stackweaver.tfvars", b.Bytes())
 }
 
 // restoreState writes the workspace's latest state into dir, inline or from a blob.

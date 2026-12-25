@@ -252,6 +252,7 @@ func (d *Container) Place(ctx context.Context, req Request) (Placement, error) {
 		}
 	}()
 	command := d.executorCommand(req)
+	var entry userEntry
 	if image == jobImage {
 		cfg.Entrypoint = command[:1]
 		cfg.Cmd = command[1:]
@@ -266,6 +267,16 @@ func (d *Container) Place(ctx context.Context, req Request) (Placement, error) {
 		cfg.HostConfig.Mounts = append(cfg.HostConfig.Mounts, mountSpec{Type: "volume", Source: vol, Target: ExecutorMountPath, ReadOnly: true})
 		cfg.Entrypoint = []string{ExecutorMountPath + "/stackweaver-executor"}
 		cfg.Cmd = command[1:]
+		written, err := d.writeUserEntry(ctx, req, image, user, vol)
+		switch {
+		case err != nil && unreachable(err):
+			return Placement{}, &UnavailableError{Err: err}
+		case err != nil:
+			// The job still runs, and is told so in its output.
+			cfg.Env = withReportLine(cfg.Env, noUserEntryReport)
+		default:
+			entry = userEntry{volume: vol, image: written}
+		}
 	}
 
 	// Last before the job's container, because the pulls and the copy can take minutes.
@@ -284,7 +295,7 @@ func (d *Container) Place(ctx context.Context, req Request) (Placement, error) {
 		}
 	}
 	name := containerName(req)
-	id, err := e.create(ctx, name, cfg)
+	id, cfg, mounted, err := d.createWithUserEntry(ctx, name, cfg, entry)
 	if err != nil {
 		return Placement{}, unavailableIf(fmt.Errorf("creating the job container: %w", err), engineFailed)
 	}
@@ -293,7 +304,15 @@ func (d *Container) Place(ctx context.Context, req Request) (Placement, error) {
 			return Placement{}, err
 		}
 	}
-	if err := e.start(ctx, id); err != nil {
+	err = e.start(ctx, id)
+	if err != nil && mounted && !unreachable(err) {
+		// An engine can take the passwd mount when the container is made and refuse it when the
+		// container starts. A container that never started is made again without the file.
+		if again, ok := d.recreateWithoutUserEntry(ctx, id, name, cfg); ok {
+			id, err = again, e.start(ctx, again)
+		}
+	}
+	if err != nil {
 		_ = e.remove(context.WithoutCancel(ctx), id)
 		err = fmt.Errorf("starting the job container: %w", err)
 		// The engine answers 500 for a run image it cannot start as well. Whatever it answered, the
@@ -476,9 +495,12 @@ func (d *Container) injectExecutor(ctx context.Context, req Request, source, pat
 	id, err := e.create(ctx, containerName(req)+"-inject", containerConfig{
 		Image:      source,
 		Entrypoint: []string{"/bin/sh", "-c"},
-		Cmd:        []string{fmt.Sprintf("cp %s %s/stackweaver-executor && chmod 0555 %s/stackweaver-executor", path, ExecutorMountPath, ExecutorMountPath)},
-		User:       "0",
-		Labels:     copyLabels,
+		// The directory is for the user entry, which the job's own user writes (writeUserEntry).
+		Cmd: []string{fmt.Sprintf("cp %s %s/stackweaver-executor && chmod 0555 %s/stackweaver-executor && mkdir -m 1777 %s/%s",
+			path, ExecutorMountPath, ExecutorMountPath, ExecutorMountPath, userEntryDir)},
+		User:        "0",
+		Labels:      copyLabels,
+		Healthcheck: noHealthcheck(),
 		HostConfig: hostConfig{
 			Mounts:      []mountSpec{{Type: "volume", Source: vol, Target: ExecutorMountPath}},
 			NetworkMode: "none",
@@ -503,6 +525,144 @@ func (d *Container) injectExecutor(ctx context.Context, req Request, source, pat
 		return "", err
 	}
 	return vol, nil
+}
+
+// A job in a run image runs as a uid the image may have no passwd entry for: the image's entrypoint,
+// where an execution environment adds one, never runs, and the root filesystem is read-only. OpenSSH
+// refuses to start for such a uid (#1598). So the executor writes the image's passwd file with the
+// job's user in it, from inside the image and as that user, into the executor's volume, and the job
+// container gets that file read-only over /etc/passwd.
+const (
+	userEntryDir  = "user"
+	userEntryFile = userEntryDir + "/passwd"
+	passwdPath    = "/etc/passwd"
+)
+
+// userEntry is the passwd file of one job: the executor volume that holds it, and the ID of the
+// image it was written in.
+type userEntry struct {
+	volume, image string
+}
+
+// writeUserEntry runs the executor's user-entry step in image as user, which leaves the passwd file
+// for the job in the executor volume vol, and returns the ID of the image the step ran in. The step
+// has no network, no capability and a read-only root, and the one program that runs in it is the
+// executor: the entrypoint, the command and the working directory are the driver's, and the health
+// check the image declares is switched off.
+func (d *Container) writeUserEntry(ctx context.Context, req Request, image, user, vol string) (string, error) {
+	e := d.engine()
+	id, err := e.create(ctx, containerName(req)+"-user", containerConfig{
+		Image:       image,
+		Entrypoint:  []string{ExecutorMountPath + "/stackweaver-executor"},
+		Cmd:         []string{"user-entry", ExecutorMountPath + "/" + userEntryFile},
+		User:        user,
+		WorkingDir:  "/",
+		Healthcheck: noHealthcheck(),
+		Labels:      map[string]string{LabelManaged: "true", labelRole: roleCopy, LabelJob: req.JobID},
+		HostConfig: hostConfig{
+			Mounts:         []mountSpec{{Type: "volume", Source: vol, Target: ExecutorMountPath}},
+			NetworkMode:    "none",
+			CapDrop:        []string{"ALL"},
+			SecurityOpt:    []string{"no-new-privileges:true"},
+			ReadonlyRootfs: true,
+			Runtime:        firstNonEmpty(req.Runtime, d.Runtime),
+		},
+	})
+	if err != nil {
+		return "", fmt.Errorf("creating the user entry step: %w", err)
+	}
+	defer func() { _ = d.removeStep(ctx, id) }()
+	if err := e.start(ctx, id); err != nil {
+		return "", fmt.Errorf("starting the user entry step: %w", err)
+	}
+	if code, err := e.wait(ctx, id); err != nil || code != 0 {
+		return "", fmt.Errorf("writing the passwd entry of the job's user failed (exit %d): %w", code, err)
+	}
+	st, err := e.inspect(ctx, id)
+	if err != nil || st.Image == "" {
+		return "", fmt.Errorf("reading the image of the user entry step: %w", err)
+	}
+	return st.Image, nil
+}
+
+// stepRemoval bounds the removal of a container the driver made and does not keep.
+const stepRemoval = 30 * time.Second
+
+// removeStep removes a container the driver made and does not keep, also when ctx has ended, within
+// stepRemoval.
+func (d *Container) removeStep(ctx context.Context, id string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stepRemoval)
+	defer cancel()
+	return d.engine().remove(ctx, id)
+}
+
+// createWithUserEntry creates the job container with the passwd file of entry over /etc/passwd, and
+// returns the configuration it was created from and whether the file is mounted. The file is a path
+// inside the executor volume, which the engine resolves within that volume: it is never bound from
+// a path on the engine's host. An engine that does not take such a mount exactly as asked (Podman's
+// Docker-compatible API takes no volume subpath), and a container made from another revision of the
+// image than the file was written in, which a tag that moved between the two gives, get the
+// container without the file. A container that is not kept is removed before the next is made,
+// because both have the same name; when it cannot be removed the placement fails.
+func (d *Container) createWithUserEntry(ctx context.Context, name string, cfg containerConfig, entry userEntry) (string, containerConfig, bool, error) {
+	e := d.engine()
+	if entry.volume != "" {
+		withFile := cfg
+		withFile.HostConfig.Mounts = append(slices.Clone(cfg.HostConfig.Mounts),
+			mountSpec{Type: "volume", Source: entry.volume, Target: passwdPath, ReadOnly: true, VolumeOptions: &volumeOptions{Subpath: userEntryFile}})
+		if id, err := e.create(ctx, name, withFile); err == nil {
+			st, err := e.inspect(ctx, id)
+			if err == nil && st.subpathHonoured(passwdPath, userEntryFile) && st.Image == entry.image {
+				return id, withFile, true, nil
+			}
+			if err := d.removeStep(ctx, id); err != nil {
+				return "", cfg, false, fmt.Errorf("removing the job container made with a passwd file the engine did not mount as asked: %w", err)
+			}
+		}
+	}
+	if entry.volume != "" {
+		cfg.Env = withReportLine(cfg.Env, noUserEntryReport)
+	}
+	id, err := e.create(ctx, name, cfg)
+	return id, cfg, false, err
+}
+
+// noUserEntryReport is what a job in a run image is told when it runs without the passwd file the
+// launcher writes for its user.
+const noUserEntryReport = "this job runs with its image's own /etc/passwd: the file the launcher writes for the job's user could not be written or mounted. A user without an entry in it fails SSH connections, and a home directory it names may not be writable."
+
+// withReportLine is env with line added to the report the executor writes into the job's output
+// before the job starts.
+func withReportLine(env []string, line string) []string {
+	env = slices.Clone(env)
+	for i, entry := range env {
+		if strings.HasPrefix(entry, EnvLimitsReport+"=") {
+			env[i] = entry + "\nStackweaver: " + line
+			return env
+		}
+	}
+	return append(env, EnvLimitsReport+"="+line)
+}
+
+// recreateWithoutUserEntry replaces the job container id, which failed to start with the passwd
+// file mounted, by one without the file, when id never ran: a container that started, however
+// briefly, is not started a second time.
+func (d *Container) recreateWithoutUserEntry(ctx context.Context, id, name string, cfg containerConfig) (string, bool) {
+	e := d.engine()
+	st, err := e.inspect(ctx, id)
+	if err != nil || st.State.Status != "created" || st.State.Running || st.State.Pid != 0 {
+		return "", false
+	}
+	if err := d.removeStep(ctx, id); err != nil {
+		return "", false
+	}
+	cfg.HostConfig.Mounts = slices.DeleteFunc(slices.Clone(cfg.HostConfig.Mounts), func(m mountSpec) bool { return m.Target == passwdPath })
+	cfg.Env = withReportLine(cfg.Env, noUserEntryReport)
+	again, err := e.create(ctx, name, cfg)
+	if err != nil {
+		return "", false
+	}
+	return again, true
 }
 
 // namedUserFallback is the user a run image with a named user runs as: the job images' own uid.
