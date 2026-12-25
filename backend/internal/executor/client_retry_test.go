@@ -485,9 +485,6 @@ func TestControlCompletion_CommittedHeadersConfirmDespiteLostBody(t *testing.T) 
 
 func TestExcludedWrites_RetainNetworkAndInternalServerFailure(t *testing.T) {
 	operations := []controlOperation{
-		{"state", func(ctx context.Context, client *Client) error {
-			return client.UploadState(ctx, "run-1", []byte(`{"version":4}`))
-		}},
 		{"plan", func(ctx context.Context, client *Client) error {
 			return client.UploadPlan(ctx, "run-1", []byte("saved plan"))
 		}},

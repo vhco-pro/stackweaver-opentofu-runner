@@ -73,14 +73,11 @@ func Execute(ctx context.Context, c *executor.Client, job Job, opts Options) Res
 		res = run(ctx, c, job, &arts, mask, opts)
 	}
 	res.ErrorMessage = mask.Lines(res.ErrorMessage)
-	// The completion is reported even after a stop: a canceled job still records how it ended.
-	reportCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), executor.ControlRetryBudget)
-	defer cancel()
 	req := runnercontract.JobCompleteRequest{Status: res.Status, ErrorMessage: res.ErrorMessage}
 	if res.Status == "completed" {
 		req.CacheManifest = res.Manifest
 	}
-	if err := c.Complete(reportCtx, job.ID, req); err != nil {
+	if err := c.Deliver(ctx, job.ID, req); err != nil {
 		logger.Warnf("Failed to report the completion of job %s: %v", job.ID, err)
 	}
 	return res

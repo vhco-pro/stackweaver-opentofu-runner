@@ -41,12 +41,13 @@ func TestRun_UserCodeCannotReadExecutorSecrets(t *testing.T) {
 	}
 	script := `#!/bin/sh
 env > "` + record + `/$1.env"
+# show prints JSON and nothing else, as OpenTofu does.
+if [ "$1" = show ]; then echo '{}'; exit 0; fi
 echo "user code read: [$STACKWEAVER_TOKEN][$DATABASE_PASSWORD][$ENCRYPTION_KEY][$OIDC_SIGNING_KEY]"
 if [ "$1" = init ]; then
   printf '%s\n' '{"backend":{"type":"local","config":{"path":null,"workspace_dir":null}}}' > "$TF_DATA_DIR/terraform.tfstate"
 fi
 if [ "$1" = plan ]; then for a in "$@"; do case "$a" in -out=*) : > "${a#-out=}" ;; esac; done; fi
-if [ "$1" = show ]; then echo '{}'; fi
 exit 0
 `
 	installStub(t, version, script)
