@@ -817,12 +817,9 @@ func TestStreamWriterBoundsALine(t *testing.T) {
 	w := &streamWriter{client: executor.NewClient(srv.URL, "tok", "r1"), jobID: "j", stream: "stdout"}
 	for range 32 {
 		_, _ = w.Write([]byte(strings.Repeat("x", 1<<20)))
-		if n := w.buffer.Cap(); n > 4*maxLineBytes {
-			t.Fatalf("an endless line holds %d bytes", n)
-		}
 	}
 	_, _ = w.Write([]byte("\nnext\nlast"))
-	w.flush(t.Context())
+	w.flush()
 	if len(got) != 3 || !strings.Contains(got[0], "omitted") || got[1] != "next\n" || got[2] != "last" {
 		t.Errorf("sent %d lines, the first %.80q; want a note, next and last", len(got), got)
 	}

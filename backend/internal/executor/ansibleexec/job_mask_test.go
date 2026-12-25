@@ -8,7 +8,7 @@ import (
 	"github.com/michielvha/stackweaver/core/runnercontract"
 )
 
-func TestOutputMask_Line(t *testing.T) {
+func TestJobMask_Line(t *testing.T) {
 	arts := &runnercontract.AnsibleArtifacts{
 		ExtraVars: map[string]any{
 			"quoted": `it's "a\b`, "pin": float64(482913), "short": "yes", "word": "v2_playbook_on_stats",
@@ -24,7 +24,7 @@ func TestOutputMask_Line(t *testing.T) {
 		},
 		InventoryContent: `{"web":{"hosts":{"web-1":{"ansible_password":"machine-pw-1","ansible_become_password":73918264,"ansible_host":"web-1.example"}},"vars":{"ansible_become_pass":"{{ vaulted }}"}}}`,
 	}
-	mask := newOutputMask(arts)
+	mask := newJobMask(arts)
 	for name, tc := range map[string]struct{ in, want string }{
 		"as it is":                     {`x it's "a\b y`, "x *** y"},
 		"in a JSON string":             {`x it's \"a\\b y`, "x *** y"},
@@ -58,34 +58,8 @@ func TestOutputMask_Line(t *testing.T) {
 		"text that only looks like it": {`{not json it's "a\b`, "{not json ***"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if got := mask.line(tc.in); got != tc.want {
+			if got := mask.Line(tc.in); got != tc.want {
 				t.Errorf("line(%q) = %q, want %q", tc.in, got, tc.want)
-			}
-		})
-	}
-}
-
-// An older Ansible wraps an error at the width of a terminal, at a space, at a hyphen or inside a
-// long word.
-func TestOutputMask_Wrapped(t *testing.T) {
-	mask := &outputMask{}
-	mask.add("one two three four", "abcdefghijklmnop")
-	for name, tc := range map[string]struct{ in, want []string }{
-		"at a space":             {[]string{"with one two\n", "three four, sorry\n"}, []string{"with ***\n", "***, sorry\n"}},
-		"inside a word":          {[]string{"with abcdefgh\n", "ijklmnop.\n"}, []string{"with ***\n", "***.\n"}},
-		"over three lines":       {[]string{"with abcdef\n", "ghijk\n", "lmnop end\n"}, []string{"with ***\n", "***\n", "*** end\n"}},
-		"after a short piece":    {[]string{"with ab\n", "cdefghijklmnop end\n"}, []string{"with ab\n", "*** end\n"}},
-		"whole on one line":      {[]string{"with abcdefghijklmnop\n", "next\n"}, []string{"with ***\n", "next\n"}},
-		"without a last newline": {[]string{"with abcdefgh\n", "ijklmnop"}, []string{"with ***\n", "***"}},
-		"other text":             {[]string{"the task\n", "\n", "failed\n"}, []string{"the task\n", "\n", "failed\n"}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			var rests []string
-			for i, line := range tc.in {
-				var got string
-				if got, rests = mask.wrapped(line, rests); got != tc.want[i] {
-					t.Errorf("line %d = %q, want %q", i, got, tc.want[i])
-				}
 			}
 		})
 	}

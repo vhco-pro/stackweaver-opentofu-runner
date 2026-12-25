@@ -15,6 +15,7 @@ import (
 	"github.com/michielvha/logger"
 	"github.com/michielvha/stackweaver/backend/internal/executor"
 	"github.com/michielvha/stackweaver/backend/internal/executor/cachedesc"
+	"github.com/michielvha/stackweaver/backend/internal/executor/outputmask"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 	"github.com/michielvha/stackweaver/core/services/ansible"
 )
@@ -38,6 +39,8 @@ type GalaxyInstall struct {
 	// ResolveRef resolves a git source's branch or tag to the commit it names now, so the source
 	// is cached and reused by that commit (#933, D7). Nil runs git ls-remote.
 	ResolveRef func(ctx context.Context, repo, ref string) (string, error)
+	// Mask hides the job's secret values in what the executor logs of ansible-galaxy; nil hides none.
+	Mask *outputmask.Mask
 }
 
 // GalaxyCache is a job's use of its organization's cache (#933, D7): the collections, roles and
@@ -193,7 +196,7 @@ func InstallGalaxyRequirements(ctx context.Context, sink EventSink, in GalaxyIns
 				Stderr: string(output) + stop,
 				Failed: true,
 			})
-			logger.Warnf("ansible-galaxy %s install of %s failed: %v: %s", kind, f.name, err, output)
+			logger.Warnf("ansible-galaxy %s install of %s failed: %v: %s", kind, f.name, err, in.Mask.Lines(string(output)))
 			if stop != "" {
 				err = errors.New(strings.TrimSuffix(stop, ".\n"))
 			}
