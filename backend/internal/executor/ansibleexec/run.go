@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -351,6 +352,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	}
 
 	logger.Infof("Running: ansible-playbook %v (workdir: %s)", args, repoDir)
+	localTempNote := localTempNotice(env, ansibleCfgCandidates(envLookup(env, "ANSIBLE_CONFIG"), repoDir, envLookup(env, "HOME")))
 
 	// The template's job timeout, when set, is the play's deadline; it covers the play only.
 	runCtx, cancelRun := jobCtx, context.CancelFunc(func() {})
@@ -369,6 +371,9 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	stderrW := &streamWriter{client: c, jobID: job.ID, stream: "stderr", mask: mask, tail: stderr}
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stderrW
+	if localTempNote != "" {
+		_, _ = io.WriteString(stdoutW, localTempNote+"\n")
+	}
 
 	err = executor.Run(runCtx, cmd)
 	stdoutW.flush()
@@ -465,10 +470,12 @@ func playEnv(ctx context.Context, arts *runnercontract.AnsibleArtifacts, secretD
 		"ANSIBLE_SSH_ARGS="+SSHArgs(),
 		"ANSIBLE_RETRY_FILES_ENABLED=false",
 	)
-	// Ansible writes under its home and temporary directories. The platform image points them
-	// under the writable /tmp; an execution environment may leave them at its user's home on the
-	// read-only root filesystem, so the job gets its own unless the image or operator set them.
-	for name, sub := range map[string]string{"ANSIBLE_HOME": ".ansible", "ANSIBLE_REMOTE_TMP": ".ansible/tmp", "ANSIBLE_LOCAL_TEMP": ".ansible/local"} {
+	// Ansible writes under its home and its temporary directory on the machine it runs on. The
+	// platform image points its home under the writable /tmp; an execution environment may leave
+	// both at its user's home on the read-only root filesystem, so the job gets its own unless the
+	// image or operator set them. The temporary directory on managed hosts (remote_tmp) is not set
+	// here: a variable would apply to every host and beat the job's ansible.cfg.
+	for name, sub := range map[string]string{"ANSIBLE_HOME": ".ansible", "ANSIBLE_LOCAL_TEMP": ".ansible/local"} {
 		if envLookup(env, name) == "" {
 			env = append(env, name+"="+filepath.Join(secretDir, sub))
 		}

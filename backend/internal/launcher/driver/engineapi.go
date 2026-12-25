@@ -155,10 +155,18 @@ type containerConfig struct {
 	Labels       map[string]string `json:",omitempty"`
 	User         string            `json:",omitempty"`
 	WorkingDir   string            `json:",omitempty"`
+	Healthcheck  *healthcheck      `json:",omitempty"`
 	HostConfig   hostConfig
 	AttachStdout bool
 	AttachStderr bool
 }
+
+// healthcheck is a container's health check. noHealthcheck switches off the one its image declares.
+type healthcheck struct {
+	Test []string
+}
+
+func noHealthcheck() *healthcheck { return &healthcheck{Test: []string{"NONE"}} }
 
 type hostConfig struct {
 	Binds          []string          `json:",omitempty"`
@@ -312,6 +320,8 @@ func (e *engine) remove(ctx context.Context, id string) error {
 // containerState is the part of GET /containers/{id}/json the driver reads.
 type containerState struct {
 	ID string `json:"Id"`
+	// Image is the ID of the image the container was made from, whatever name it was asked by.
+	Image string
 	// Mounts is what the container has mounted, binds given as strings included.
 	Mounts []struct {
 		Type        string

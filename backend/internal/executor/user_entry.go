@@ -66,15 +66,23 @@ func readPasswd(path string) ([]byte, error) {
 	return passwd, nil
 }
 
-// passwdRecords calls yield with the name and the uid of every record of passwd: a line of seven
-// fields whose third is a number, which is what the C library takes as one.
+// passwdRecord reads line, without its line ending, as a record of a passwd file: seven fields, a
+// name, and a number for a uid, which is what the C library takes as one. A comment and a line
+// that hands the lookup to a network service ("+", "-" and what follows) are none, whatever their
+// fields hold.
+func passwdRecord(line string) (fields []string, uid uint64, ok bool) {
+	fields = strings.Split(line, ":")
+	if len(fields) != 7 || fields[0] == "" || strings.ContainsAny(fields[0][:1], "#+-") {
+		return nil, 0, false
+	}
+	uid, err := strconv.ParseUint(fields[2], 10, 32)
+	return fields, uid, err == nil
+}
+
+// passwdRecords calls yield with the name and the uid of every record of passwd.
 func passwdRecords(passwd []byte, yield func(name string, uid uint64)) {
 	for line := range strings.SplitSeq(string(passwd), "\n") {
-		fields := strings.Split(strings.TrimSuffix(line, "\r"), ":")
-		if len(fields) != 7 {
-			continue
-		}
-		if uid, err := strconv.ParseUint(fields[2], 10, 32); err == nil {
+		if fields, uid, ok := passwdRecord(strings.TrimSuffix(line, "\r")); ok {
 			yield(fields[0], uid)
 		}
 	}
@@ -89,12 +97,16 @@ func HasPasswdEntry(passwd []byte, uid int) bool {
 	return found
 }
 
-// PasswdWithUser is passwd with a record for uid: unchanged when it has one, and otherwise with one
-// line added, whose home is the job's and whose shell is one every image with a shell has. Nothing
-// of the image's file goes into that line.
+// PasswdWithUser is passwd with a record for uid whose home is home. A file that has records for
+// uid keeps them, each with home as its home and its six other fields as the image has them: the
+// home of a placed job is the one its driver gives it, which under a read-only root is the one it
+// can write, and tools that take the home from the password database and not from HOME, as Ansible
+// does for a task that runs on the job itself, then find it. Every other line stays byte for byte.
+// A file without a record gets one line added, whose shell is one every image with a shell has;
+// nothing of the image's file goes into that line.
 func PasswdWithUser(passwd []byte, uid, gid int, home string) []byte {
 	if HasPasswdEntry(passwd, uid) {
-		return passwd
+		return passwdWithHome(passwd, uid, home)
 	}
 	taken := map[string]bool{}
 	passwdRecords(passwd, func(name string, _ uint64) { taken[name] = true })
@@ -109,15 +121,39 @@ func PasswdWithUser(passwd []byte, uid, gid int, home string) []byte {
 	return fmt.Appendf(out, "%s:x:%d:%d:Stackweaver job:%s:/bin/sh\n", name, uid, gid, home)
 }
 
+// passwdWithHome is passwd with home as the home of every record of uid.
+func passwdWithHome(passwd []byte, uid int, home string) []byte {
+	lines := strings.SplitAfter(string(passwd), "\n")
+	for i, line := range lines {
+		record := strings.TrimRight(line, "\r\n")
+		fields, recorded, ok := passwdRecord(record)
+		if !ok || uid < 0 || recorded != uint64(uid) {
+			continue
+		}
+		fields[5] = home
+		lines[i] = strings.Join(fields, ":") + line[len(record):]
+	}
+	return []byte(strings.Join(lines, ""))
+}
+
+// imageFileUnused is the first line of a passwd file that holds the job's record only, because the
+// image's own file could not be used. A C library reads it as a comment.
+const imageFileUnused = "# Written by Stackweaver for this job: the image's own passwd file could not be read."
+
 // WriteUserEntry writes to dst the passwd file at src with a record for this process's user, whose
-// home is home. A missing src is an image without a passwd file. Every user may read dst and none
-// may write it, as with the file it stands in for. The file is written beside dst under a name of
-// its own and renamed into place, so a failed write leaves no part of it at dst and whatever is at
-// dst, a link included, is replaced and never written through.
+// home is home. A missing src is an image without a passwd file. A src that cannot be used, because
+// it is no regular file or is too large, does not stop the step either: the file then holds the
+// job's record alone, under imageFileUnused, which the job's output reports (missingUserEntry). So
+// the step fails only when dst cannot be written, and a job is not kept from starting by a passwd
+// file it may never read.
+//
+// Every user may read dst and none may write it, as with the file it stands in for. The file is
+// written beside dst under a name of its own and renamed into place, so a failed write leaves no
+// part of it at dst and whatever is at dst, a link included, is replaced and never written through.
 func WriteUserEntry(src, dst, home string) (err error) {
 	passwd, err := readPasswd(src)
 	if err != nil && !errors.Is(err, errNoPasswdFile) {
-		return err
+		passwd = []byte(imageFileUnused + "\n")
 	}
 	f, err := os.CreateTemp(filepath.Dir(dst), ".user-entry-*")
 	if err != nil {
@@ -162,6 +198,8 @@ func missingUserEntry() string {
 	switch {
 	case err != nil && !errors.Is(err, errNoPasswdFile):
 		return fmt.Sprintf("whether uid %d, which this job runs as, has an entry in /etc/passwd of its image could not be checked: %v. "+consequence, uid, err, uid)
+	case HasPasswdEntry(passwd, uid) && bytes.HasPrefix(passwd, []byte(imageFileUnused+"\n")):
+		return fmt.Sprintf("/etc/passwd of this job's image could not be read, so uid %d, which this job runs as, has a passwd file with only its own entry. OpenSSH starts; what looks up another user of the image by name does not find it.", uid)
 	case HasPasswdEntry(passwd, uid):
 		return ""
 	}

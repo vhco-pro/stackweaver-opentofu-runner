@@ -10,9 +10,12 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/michielvha/stackweaver/backend/internal/executor"
 )
 
 // stamp tells one build of the probe from another (-ldflags -X main.stamp=...): which job image an
@@ -20,7 +23,30 @@ import (
 var stamp string
 
 func main() {
+	// The executor's own step that a driver runs in a run image before the job.
+	if len(os.Args) > 1 && os.Args[1] == "user-entry" {
+		if len(os.Args) != 3 {
+			fmt.Fprintln(os.Stderr, "usage: user-entry FILE")
+			os.Exit(2)
+		}
+		if err := executor.WriteUserEntry("/etc/passwd", os.Args[2], executor.PlacedHome); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	out := map[string]any{"args": os.Args[1:], "uid": os.Getuid(), "stamp": stamp}
+	if passwd, err := os.ReadFile("/etc/passwd"); err == nil {
+		out["passwd"] = string(passwd)
+		out["passwd_entry"] = executor.HasPasswdEntry(passwd, os.Getuid())
+	}
+	// A command line of the image itself, run by the image's shell as the job would run it.
+	if line := os.Getenv("PROBE_SHELL"); line != "" {
+		output, err := exec.Command("sh", "-c", line).CombinedOutput() //nolint:gosec // G204: the test's own command
+		out["exec_output"] = string(output)
+		out["exec_failed"] = err != nil
+	}
+	out["passwd_writable"] = os.WriteFile("/etc/passwd", []byte("x"), 0o600) == nil
 	if status, err := os.ReadFile("/proc/self/status"); err == nil {
 		for _, line := range strings.Split(string(status), "\n") {
 			for _, k := range []string{"CapEff", "NoNewPrivs", "Seccomp"} {
