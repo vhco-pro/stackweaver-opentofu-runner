@@ -41,6 +41,9 @@ type Kubernetes struct {
 	// JobImagePull is the job pod's imagePullPolicy (RUNNER_JOB_IMAGE_PULL); the zero value leaves
 	// the cluster's default.
 	JobImagePull PullPolicy
+	// Hosted says the launcher serves hosted capacity, where nodes are shared by the organizations it
+	// serves: a run image's containers then get the policy RunImagePull gives.
+	Hosted bool
 	// Auth is the launcher's own registry credential (RUNNER_DOCKER_CONFIG, the chart's
 	// launcher.jobImages.pullSecrets): a job pod pulls its job image with it through a per-job
 	// Secret keyed by the job image's repository (one-launcher spec, A3, OD26).
@@ -156,12 +159,17 @@ func (d *Kubernetes) podRequest(req Request) k8s.PodRequest {
 	if len(req.Command) > 0 {
 		executorPath = req.Command[0]
 	}
+	// A job's own choice of image, also when it names its engine's job image.
+	runImagePullPolicy := ""
+	if req.RunImage || (req.Image != "" && req.Image != d.JobImages[req.Kind]) {
+		runImagePullPolicy = kubePullPolicy[RunImagePull(d.JobImagePull, d.Hosted)]
+	}
 	return k8s.PodRequest{
 		Identity:  identity,
 		Namespace: d.Namespace, JobID: req.JobID, Attempt: req.Attempt, Kind: req.Kind, RunType: req.RunType,
 		Image: req.Image, PlatformImage: d.JobImages[req.Kind], ExecutorPath: executorPath,
-		ImagePullPolicy: kubePullPolicy[d.JobImagePull],
-		Env:             env, Token: req.Token, Labels: labels,
+		ImagePullPolicy: kubePullPolicy[d.JobImagePull], RunImagePullPolicy: runImagePullPolicy,
+		Env: env, Token: req.Token, Labels: labels,
 		Resources: k8s.Resources{
 			CPURequest: req.Resources.CPURequest, CPULimit: req.Resources.CPULimit,
 			MemoryRequest: req.Resources.MemoryRequest, MemoryLimit: req.Resources.MemoryLimit,
@@ -750,6 +758,8 @@ type KubernetesOptions struct {
 	ExecutorPath string
 	// JobImagePull is the job pod's imagePullPolicy.
 	JobImagePull PullPolicy
+	// Hosted says the launcher serves hosted capacity (Kubernetes.Hosted).
+	Hosted bool
 	// Auth is the launcher's own registry credential, which job pods pull their job image with.
 	Auth RegistryCredentials
 	// PlacementTimeout is how long a job pod may fail to pull an image before its job fails.
@@ -786,7 +796,7 @@ func NewKubernetes(ctx context.Context, o KubernetesOptions) (*Kubernetes, error
 		ns = own
 	}
 	d := &Kubernetes{
-		Client: client, Namespace: ns, JobImages: o.JobImages, ExecutorPath: o.ExecutorPath, JobImagePull: o.JobImagePull, Auth: o.Auth, PlacementTimeout: o.PlacementTimeout,
+		Client: client, Namespace: ns, JobImages: o.JobImages, ExecutorPath: o.ExecutorPath, JobImagePull: o.JobImagePull, Hosted: o.Hosted, Auth: o.Auth, PlacementTimeout: o.PlacementTimeout,
 		RuntimeClass: o.RuntimeClass, RunAsUser: o.RunAsUser, KeepFailedFor: o.KeepFailedFor,
 	}
 	if o.RecoveryFile != "" {

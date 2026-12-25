@@ -41,6 +41,9 @@ type Container struct {
 	// (RUNNER_JOB_IMAGE_PULL); the zero value pulls only a missing image. The firewall writer's
 	// image is pulled only when missing, whatever it says (OD28).
 	JobImagePull PullPolicy
+	// Hosted says the launcher serves hosted capacity, where the engine is shared by the
+	// organizations it serves: a run image is then pulled as RunImagePull says.
+	Hosted bool
 	// Auth is the launcher's own registry credential (RUNNER_DOCKER_CONFIG): the job images, the
 	// job image an executor is copied from and the firewall writer's image are pulled with it, and
 	// a job's run image never is (one-launcher spec, A3, OD19).
@@ -163,7 +166,12 @@ func (d *Container) Place(ctx context.Context, req Request) (Placement, error) {
 	if image == jobImage && auth == nil {
 		auth = d.Auth.For(image)
 	}
-	warning, err := d.ensureImage(ctx, image, d.JobImagePull, auth, image == jobImage)
+	var warning string
+	if ownImage {
+		warning, err = d.ensureImage(ctx, image, d.JobImagePull, auth, true)
+	} else {
+		warning, err = d.ensureRunImage(ctx, image, auth, image == jobImage)
+	}
 	if err != nil {
 		// Without its engine's job image the launcher places no job of that engine. A run image, its
 		// registry and its credential are the job's choice, also when it names the same image, so
@@ -171,7 +179,7 @@ func (d *Container) Place(ctx context.Context, req Request) (Placement, error) {
 		if ownImage || d.Ping(ctx) != nil {
 			return Placement{}, &UnavailableError{Err: err}
 		}
-		return Placement{}, &JobError{Public: "the run image " + image + " could not be pulled; check its name, its registry and the registry credential", Err: err}
+		return Placement{}, &JobError{Public: runImageRefusal(image, d.Hosted, d.JobImagePull), Err: err}
 	}
 	warnings = appendNonEmpty(warnings, warning)
 	if image != jobImage {
@@ -453,6 +461,14 @@ func (d *Container) ensureImage(ctx context.Context, image string, policy PullPo
 		return fmt.Sprintf("the registry could not be reached to pull %s (%v); the job runs the copy cached on this host", image, err), nil
 	}
 	return "", fmt.Errorf("pulling the job image %s: %w", image, err)
+}
+
+// ensureRunImage is ensureImage for a job's run image: with the policy RunImagePull gives, and with
+// the copy cached on the host as a fallback only where the launcher's own policy still applies. A
+// run image that a hosted launcher must pull never runs from a copy the engine holds.
+func (d *Container) ensureRunImage(ctx context.Context, image string, auth *RegistryAuth, isJobImage bool) (warning string, err error) {
+	policy := RunImagePull(d.JobImagePull, d.Hosted)
+	return d.ensureImage(ctx, image, policy, auth, isJobImage && policy == d.JobImagePull)
 }
 
 // engineFailed reports whether err is the engine's failure: no answer, or a 5xx.

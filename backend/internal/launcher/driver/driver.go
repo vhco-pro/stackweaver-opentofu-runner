@@ -110,6 +110,30 @@ const (
 	PullNever PullPolicy = "never"
 )
 
+// RunImagePull is the policy a job's run image is pulled with. A hosted launcher's engine or node is
+// shared by the organizations it serves, and a run image there may be private to one of them, so it
+// is pulled on every job, with the job's own credential, whatever the launcher's policy says about
+// an image that is already present. Never stays never: a launcher that pulls nothing holds only the
+// images its operator put there, which is how an install without registry access runs. A launcher
+// of an agent pool serves one organization and keeps its policy.
+func RunImagePull(policy PullPolicy, hosted bool) PullPolicy {
+	if hosted && policy != PullNever {
+		return PullAlways
+	}
+	return policy
+}
+
+// runImageRefusal is what a job is told when its run image could not be pulled. Where a hosted
+// launcher pulls it although its policy would have used the engine's copy, the reason says so, and
+// how an engine without registry access is set up.
+func runImageRefusal(image string, hosted bool, policy PullPolicy) string {
+	reason := "the run image " + image + " could not be pulled; check its name, its registry and the registry credential"
+	if RunImagePull(policy, hosted) != policy {
+		reason += ". A hosted launcher pulls a run image with the job's own credential before every job, also when its engine holds a copy, so the image must be in a registry the launcher can reach. An install whose engine has no registry access sets RUNNER_JOB_IMAGE_PULL=never and loads its images onto the engine itself"
+	}
+	return reason
+}
+
 // RegistryAuth is a registry credential a pull is made with, which never reaches the job: a run
 // image's, which the launcher fetched for the pull, or the launcher's own (RegistryCredentials).
 type RegistryAuth struct {

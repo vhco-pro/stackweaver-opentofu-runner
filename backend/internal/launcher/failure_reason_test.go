@@ -33,6 +33,15 @@ func TestFailureReason(t *testing.T) {
 	if got := l.failureReason("run-1", "the job could not be placed", cluster); !strings.Contains(got, "prod-jobs") {
 		t.Errorf("reason = %q, want the whole of it on an installation that is not strict", got)
 	}
+	// What the job's own settings caused is said in the driver's words for the job there too, ahead
+	// of the engine's.
+	if got := l.failureReason("run-1", "the job could not be placed", image); !strings.Contains(got, "acme/none could not be pulled") || !strings.Contains(got, "10.0.0.5") {
+		t.Errorf("reason = %q, want the job's own reason and the engine's on an installation that is not strict", got)
+	}
+	same := &driver.JobError{Public: "the job image runs as root", Err: errors.New("the job image runs as root")}
+	if got := l.failureReason("run-1", "the job could not be placed", same); strings.Count(got, "runs as root") != 1 {
+		t.Errorf("reason = %q, want the reason once", got)
+	}
 }
 
 // The same holds for how a placement ended: the kubelet's word is passed on, its message is not.

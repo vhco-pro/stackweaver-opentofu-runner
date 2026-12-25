@@ -33,6 +33,18 @@ func (s *scriptedEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 	// /vX/containers/create, /vX/containers/{id}[/start|/wait|/json], /vX/images/{ref}/json
 	if len(parts) < 3 || parts[1] != "containers" {
+		// A pull, with whether it carried a registry credential. Every image is on the engine.
+		if len(parts) == 3 && parts[1] == "images" && parts[2] == "create" {
+			pull := "PULL " + r.URL.Query().Get("fromImage") + ":" + r.URL.Query().Get("tag")
+			if r.Header.Get("X-Registry-Auth") != "" {
+				pull += " with a credential"
+			}
+			s.calls = append(s.calls, pull)
+			if s.refuse[pull] {
+				http.Error(w, `{"message":"pull access denied"}`, http.StatusNotFound)
+				return
+			}
+		}
 		_, _ = io.WriteString(w, `{}`)
 		return
 	}
