@@ -711,7 +711,7 @@ func (d *Container) Kill(ctx context.Context, p Placement, grace time.Duration) 
 	case isNotFound(err):
 		return nil
 	case errors.Is(err, context.DeadlineExceeded):
-		// The engine has the request and carries it out; it only did not say so in time.
+		// The engine normally has the request and carries it out, but it did not say so in time.
 		return fmt.Errorf("%w: %w", ErrStopUnconfirmed, err)
 	}
 	return err
