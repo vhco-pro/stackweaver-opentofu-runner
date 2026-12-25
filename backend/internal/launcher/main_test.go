@@ -309,6 +309,35 @@ func TestInventoryAndReapIntervals(t *testing.T) {
 // The container driver gets the pull policy and the launcher's registry credential from the
 // launcher's environment, so the always default reaches it (one-launcher spec, A3, OD18) and its
 // job images are pulled with the credential (OD19).
+// The container driver learns from the launcher's configuration whether it serves hosted capacity,
+// which decides how a job's run image is pulled (driver.RunImagePull).
+func TestContainerDriverFromEnvKnowsWhetherItIsHosted(t *testing.T) {
+	stubToolchains(t, "tofu")
+	for name, tc := range map[string]struct {
+		env    map[string]string
+		hosted bool
+	}{
+		"a hosted launcher":           {map[string]string{EnvServer: "https://api.test", EnvHosted: "1", EnvHostedSecret: "hosted-secret", EnvDriver: driver.NameContainer}, true},
+		"a launcher of an agent pool": {map[string]string{EnvServer: "https://api.test", EnvToken: "swa-agent", EnvPoolID: "pool-1", EnvDriver: driver.NameContainer}, false},
+	} {
+		cfg, err := ConfigFromEnv(bothExecutors(), envOf(tc.env))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		d, err := DriverFromEnv(t.Context(), bothExecutors(), cfg, envOf(tc.env))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		c, ok := d.(*driver.Container)
+		if !ok {
+			t.Fatalf("%s: driver = %T, want *driver.Container", name, d)
+		}
+		if c.Hosted != tc.hosted {
+			t.Errorf("%s: the driver's hosted = %t, want %t", name, c.Hosted, tc.hosted)
+		}
+	}
+}
+
 func TestContainerDriverFromEnvCarriesPullPolicyAndCredential(t *testing.T) {
 	path := writeFile(t, t.TempDir()+"/ghcr.json", `{"auths":{"ghcr.io":{"auth":"`+basicAuth("bot", "s3cret")+`"}}}`)
 	env := map[string]string{EnvDriver: driver.NameContainer, EnvDockerConfig: path}

@@ -417,6 +417,54 @@ func TestKubernetesPlacesEachEngineInItsJobImage(t *testing.T) {
 	}
 }
 
+// A hosted launcher's nodes are shared by the organizations it serves: a run image's containers are
+// pulled every time, with the job's own pull secret, unless the policy is Never. The executor-copy
+// init container keeps the launcher's policy, and so does every container on an agent pool.
+func TestKubernetesPullsARunImageEveryTimeWhenHosted(t *testing.T) {
+	for _, tc := range []struct {
+		pull       PullPolicy
+		hosted     bool
+		run, copy_ string
+	}{
+		{PullMissing, true, "Always", "IfNotPresent"},
+		{"", true, "Always", ""},
+		{PullNever, true, "Never", "Never"},
+		{PullAlways, true, "Always", "Always"},
+		{PullMissing, false, "IfNotPresent", "IfNotPresent"},
+		{"", false, "", ""},
+	} {
+		f, d := newKubeDriver(t)
+		d.JobImagePull, d.Hosted = tc.pull, tc.hosted
+		req := kubeRequest()
+		req.Image = "registry.example.test/acme/tofu-custom:2"
+		p, err := d.Place(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		main := podContainers(t, f, p.ID, "containers")[0]
+		inits := podContainers(t, f, p.ID, "initContainers")
+		if got, _ := main["imagePullPolicy"].(string); got != tc.run {
+			t.Errorf("%q hosted %t: run image container imagePullPolicy = %q, want %q", tc.pull, tc.hosted, got, tc.run)
+		}
+		if got, _ := inits[1]["imagePullPolicy"].(string); got != tc.run {
+			t.Errorf("%q hosted %t: user entry imagePullPolicy = %q, want %q", tc.pull, tc.hosted, got, tc.run)
+		}
+		if got, _ := inits[0]["imagePullPolicy"].(string); got != tc.copy_ {
+			t.Errorf("%q hosted %t: executor copy imagePullPolicy = %q, want %q", tc.pull, tc.hosted, got, tc.copy_)
+		}
+	}
+	// The launcher's own job image keeps the policy on a hosted launcher too.
+	f, d := newKubeDriver(t)
+	d.JobImagePull, d.Hosted = PullMissing, true
+	p, err := d.Place(t.Context(), kubeRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := podContainers(t, f, p.ID, "containers")[0]["imagePullPolicy"].(string); got != "IfNotPresent" {
+		t.Errorf("the job image on a hosted launcher: imagePullPolicy = %q, want IfNotPresent", got)
+	}
+}
+
 // RUNNER_JOB_IMAGE_PULL becomes the job pod's imagePullPolicy, on the job container and the
 // executor-copy init container; unset leaves the cluster's default (OD18, AC40).
 func TestKubernetesSetsTheImagePullPolicy(t *testing.T) {

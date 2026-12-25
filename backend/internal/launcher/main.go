@@ -304,6 +304,7 @@ func DriverFromEnv(ctx context.Context, b Binary, cfg Config, getenv func(string
 			Socket:       firstOf(getenv(EnvSocket), "/var/run/docker.sock"),
 			JobImages:    cfg.JobImages,
 			JobImagePull: cfg.JobImagePull,
+			Hosted:       cfg.Hosted,
 			Auth:         cfg.JobImageAuth,
 			ExecutorPath: ExecutorPath,
 			User:         strings.TrimSpace(getenv(EnvJobUser)),
@@ -365,7 +366,7 @@ func DriverFromEnv(ctx context.Context, b Binary, cfg Config, getenv func(string
 		return d, nil
 	case driver.NameKubernetes:
 		o := driver.KubernetesOptions{
-			Namespace: strings.TrimSpace(getenv(EnvJobNamespace)), JobImages: cfg.JobImages, ExecutorPath: ExecutorPath, JobImagePull: cfg.JobImagePull, Auth: cfg.JobImageAuth,
+			Namespace: strings.TrimSpace(getenv(EnvJobNamespace)), JobImages: cfg.JobImages, ExecutorPath: ExecutorPath, JobImagePull: cfg.JobImagePull, Hosted: cfg.Hosted, Auth: cfg.JobImageAuth,
 			PlacementTimeout:  cfg.PlacementTimeout,
 			TemplateConfigMap: strings.TrimSpace(getenv(EnvPodTemplate)), RuntimeClass: strings.TrimSpace(getenv(EnvRuntimeClass)),
 			RecoveryFile:       strings.TrimSpace(getenv("RUNNER_KUBERNETES_RECOVERY_FILE")),

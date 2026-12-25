@@ -268,7 +268,13 @@ var exitWord = regexp.MustCompile(`\A[A-Za-z]{1,40}\z`)
 func (l *Launcher) failureReason(jobID, what string, err error) string {
 	var own *driver.JobError
 	if !l.cfg.Strict {
-		return what + ": " + err.Error()
+		// The engine's words, and ahead of them what the driver says to the job about a failure its
+		// own settings caused, when that says more.
+		reason := err.Error()
+		if errors.As(err, &own) && !strings.Contains(reason, own.Public) {
+			reason = own.Public + " (" + reason + ")"
+		}
+		return what + ": " + reason
 	}
 	if errors.As(err, &own) {
 		what += ": " + own.Public
