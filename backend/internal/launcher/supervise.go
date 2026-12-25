@@ -125,19 +125,37 @@ func (l *Launcher) stopRunning(ctx context.Context, s *supervised) {
 	}
 }
 
-// stopPlacement retains the worker when cancellation could not confirm executor exit.
+// stopPlacement stops a placement and removes it. It retains the worker while the stop is not
+// confirmed: the job can still be shutting down child processes. The stop is sent again until then,
+// because an engine that did not answer may never have carried it out. Only a stop that succeeds or a
+// placement that has ended leads to the removal then: it would kill a job that is saving its state.
 func (l *Launcher) stopPlacement(ctx context.Context, s *supervised) {
 	bg := context.WithoutCancel(ctx)
-	if err := l.kill(bg, s.placement); errors.Is(err, driver.ErrStopUnconfirmed) {
-		// The job can still be shutting down child processes. Keep the launcher alive
-		// until that cleanup completes.
+	for unconfirmed := false; ; {
+		err := l.kill(bg, s.placement)
+		unconfirmed = unconfirmed || errors.Is(err, driver.ErrStopUnconfirmed)
+		if err == nil || !unconfirmed {
+			break
+		}
 		l.client.logf("Waiting for job %s to finish (%v)", s.jobID, err)
-		if _, err := l.driver.Wait(bg, s.placement); err != nil {
-			l.client.logf("Waiting for job %s to stop: %v", s.jobID, err)
-			return
+		if l.endsWithin(bg, s.placement, l.cfg.idleBeat()) {
+			break
 		}
 	}
 	_ = l.remove(bg, s.placement)
+}
+
+// endsWithin reports whether the driver says within d that a placement has ended or is gone. A wait
+// that fails says neither, and takes all of d.
+func (l *Launcher) endsWithin(ctx context.Context, p driver.Placement, d time.Duration) bool {
+	bounded, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
+	_, err := l.driver.Wait(bounded, p)
+	if err == nil || errors.Is(err, driver.ErrNotFound) {
+		return true
+	}
+	<-bounded.Done()
+	return false
 }
 
 // digestPollInterval is how often a placement's image digest is read until it is reported.
