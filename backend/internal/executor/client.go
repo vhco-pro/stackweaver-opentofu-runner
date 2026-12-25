@@ -953,6 +953,12 @@ func (c *Client) Preflight(ctx context.Context, jobID, stream string) bool {
 		if report != "" {
 			_ = c.Output(ctx, jobID, runnercontract.JobOutputRequest{Output: "Stackweaver: " + report + "\n", Stream: stream})
 		}
+		if notice := missingUserEntry(); notice != "" {
+			// A notice, so it never holds the job up for long.
+			noticeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			_ = c.Output(noticeCtx, jobID, runnercontract.JobOutputRequest{Output: "Stackweaver: " + notice + "\n", Stream: stream})
+			cancel()
+		}
 		return true
 	}
 	c.ReportRefusal(ctx, jobID, stream, err)

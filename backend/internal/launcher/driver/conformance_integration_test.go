@@ -212,7 +212,8 @@ func runPlanAndApply(t *testing.T, d Driver, f *conformanceAPI, server string) c
 
 // buildConformanceImage is an image with a shell, the stand-in tofu where core/tofu looks for the
 // version, and the launcher binary built from this tree as the executor, at the path every job
-// image installs it.
+// image installs it. Its user has a passwd entry, as the job images' user has: for a user without
+// one the executor says so in the job's output, which a job in the launcher's own process never gets.
 func buildConformanceImage(t *testing.T, e *engine, tag string) {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "runner")
@@ -225,7 +226,8 @@ func buildConformanceImage(t *testing.T, e *engine, tag string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dockerfile := "FROM alpine:3.22\nLABEL " + labelTestRun + "=" + testRun + "\nCOPY runner /usr/local/bin/stackweaver-launcher\nCOPY tofu /usr/local/bin/tofu-" + conformanceTofuVersion + "\nUSER 1001:1001\n"
+	dockerfile := "FROM alpine:3.22\nLABEL " + labelTestRun + "=" + testRun + "\nCOPY runner /usr/local/bin/stackweaver-launcher\nCOPY tofu /usr/local/bin/tofu-" + conformanceTofuVersion +
+		"\nRUN echo 'stackweaver:x:1001:1001:Stackweaver job:/tmp:/bin/sh' >> /etc/passwd\nUSER 1001:1001\n"
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
 	for name, content := range map[string][]byte{"Dockerfile": []byte(dockerfile), "runner": runner, "tofu": []byte(conformanceTofu)} {

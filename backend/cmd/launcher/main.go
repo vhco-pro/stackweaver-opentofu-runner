@@ -53,6 +53,21 @@ var (
 )
 
 func main() {
+	// `stackweaver-launcher user-entry <file>` writes the image's passwd file with this user in it,
+	// which a driver mounts over /etc/passwd of a job in a run image (#1598). It runs inside a run
+	// image, so it comes before everything that reads the environment, and takes its one argument
+	// or nothing: a call without it must never go on to start a launcher.
+	if len(os.Args) > 1 && os.Args[1] == "user-entry" {
+		if len(os.Args) != 3 {
+			logger.Error("usage: user-entry FILE")
+			os.Exit(2)
+		}
+		if err := executor.WriteUserEntry("/etc/passwd", os.Args[2], executor.PlacedHome); err != nil {
+			logger.Errorf("user-entry: %v", err)
+			os.Exit(1)
+		}
+		return
+	}
 	// Started by git as a sync's askpass helper (#933, D2): answer one prompt and exit, before
 	// anything else runs.
 	if syncexec.IsAskpass() {
