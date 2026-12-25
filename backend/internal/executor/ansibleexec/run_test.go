@@ -623,10 +623,11 @@ func TestRunAnsiblePlaybook_InstallsGalaxyRequirements(t *testing.T) {
 		t.Errorf("ansible-playbook saw ANSIBLE_ROLES_PATH = %q, want %q", got, wantRoles)
 	}
 
-	// The install must read the job's ansible.cfg: that is where a private Galaxy server is
-	// configured for a host with no route to galaxy.ansible.com.
-	if got := galaxy.lines(t, "config.collection"); len(got) != 1 || filepath.Base(got[0]) != "ansible.cfg" || !inSecretDir(run.root, got[0]) {
-		t.Errorf("ansible-galaxy saw ANSIBLE_CONFIG = %q, want the job's ansible.cfg in its secret directory", got)
+	// The install must read the stored ansible.cfg whole: that is where a private Galaxy server is
+	// configured for a host with no route to galaxy.ansible.com. It has its own copy, which the
+	// play does not get (TestRunAnsiblePlaybook_StoredGalaxyServersReachTheInstallAlone).
+	if got := galaxy.lines(t, "config.collection"); len(got) != 1 || filepath.Base(got[0]) != "galaxy-install.cfg" || !inSecretDir(run.root, got[0]) {
+		t.Errorf("ansible-galaxy saw ANSIBLE_CONFIG = %q, want the install's copy of the stored ansible.cfg in the job's secret directory", got)
 	}
 
 	// The job published nothing: this asserted a per-project warm cache entry before, a cache every

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -393,8 +394,14 @@ func (in GalaxyInstall) gitCommits(ctx context.Context, reqs cachedesc.Requireme
 // gitResolveTimeout bounds resolving one git ref.
 const gitResolveTimeout = 30 * time.Second
 
-// lsRemote resolves ref of repo with git ls-remote, in the environment ansible-galaxy gets: a
-// branch first, then a tag (its peeled commit when annotated), and the default branch for an empty
+// gitLookupEnv is the install's environment for git ls-remote: without ANSIBLE_CONFIG, which names
+// the configuration file ansible-galaxy reads and git has no use for.
+func gitLookupEnv(env []string) []string {
+	return slices.DeleteFunc(slices.Clone(env), func(kv string) bool { return strings.HasPrefix(kv, "ANSIBLE_CONFIG=") })
+}
+
+// lsRemote resolves ref of repo with git ls-remote, in the environment ansible-galaxy gets except
+// for its configuration file (gitLookupEnv): a branch first, then a tag (its peeled commit when annotated), and the default branch for an empty
 // ref.
 func (in GalaxyInstall) lsRemote(ctx context.Context, repo, ref string) (string, error) {
 	if repo == "" || strings.HasPrefix(repo, "-") {
@@ -407,7 +414,7 @@ func (in GalaxyInstall) lsRemote(ctx context.Context, repo, ref string) (string,
 		want = []string{"refs/heads/" + ref, "refs/tags/" + ref + "^{}", "refs/tags/" + ref}
 	}
 	cmd := executor.AuxiliaryCommand(ctx, "git", append([]string{"ls-remote", "--", repo}, want...)...)
-	cmd.Env = append(append(ansible.InheritedEnv(), in.Env...), "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = append(gitLookupEnv(append(ansible.InheritedEnv(), in.Env...)), "GIT_TERMINAL_PROMPT=0")
 	cmd.WaitDelay = galaxyKillGrace
 	out, err := executor.Output(ctx, cmd)
 	if err != nil {

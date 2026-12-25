@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/michielvha/stackweaver/backend/internal/executor"
@@ -213,4 +214,55 @@ func prependAnsiblePath(env []string, name string, dirs ...string) []string {
 		parts = append(parts, current)
 	}
 	return append(rest, prefix+strings.Join(parts, string(os.PathListSeparator)))
+}
+
+// galaxyServerOptions are the options of a [galaxy_server.*] section. Python's configuration parser
+// hands the options of a [DEFAULT] section to every other section, so there they are a server's too.
+var galaxyServerOptions = []string{"url", "token", "username", "password", "auth_url", "client_id", "client_secret", "api_version", "validate_certs", "timeout", "v3"}
+
+// withoutGalaxySections returns a stored ansible.cfg without its [galaxy] and [galaxy_server.*]
+// sections, and without the options of a server in a [DEFAULT] section: the part a play is given.
+// Those name the servers ansible-galaxy downloads from, with their credentials, and only the
+// install step uses them.
+//
+// It is a line reader, not Ansible's parser, and it errs towards leaving out. A line is a section
+// header when its first non-blank character is "[" and a "]" follows. Any header that starts with
+// "galaxy", compared case-folded, starts a part that is left out, and only a header in the first
+// column ends it: an indented one can be the continuation of a value. Continuation lines and
+// comments go with the part they are in.
+func withoutGalaxySections(cfg string) string {
+	var kept strings.Builder
+	drop, shared, dropOption := false, false, false
+	for line := range strings.Lines(cfg) {
+		indented := line != strings.TrimLeft(line, " \t")
+		if header := strings.TrimSpace(line); strings.HasPrefix(header, "[") {
+			if end := strings.LastIndex(header, "]"); end > 0 {
+				name := strings.ToLower(strings.TrimSpace(header[1:end]))
+				switch {
+				case strings.HasPrefix(name, "galaxy"):
+					drop = true
+				case !indented:
+					drop, shared, dropOption = false, name == "default", false
+				}
+			}
+		} else if shared && !drop {
+			// An option of a server, with the lines that continue its value: indented ones, and
+			// the blank and comment lines between them, which the parser reads across.
+			text := strings.TrimSpace(line)
+			if !indented && text != "" && !strings.HasPrefix(text, "#") && !strings.HasPrefix(text, ";") {
+				key, _, _ := strings.Cut(strings.TrimSpace(line), "=")
+				if colonKey, _, ok := strings.Cut(key, ":"); ok {
+					key = colonKey
+				}
+				dropOption = slices.Contains(galaxyServerOptions, strings.ToLower(strings.TrimSpace(key)))
+			}
+			if dropOption {
+				continue
+			}
+		}
+		if !drop {
+			kept.WriteString(line)
+		}
+	}
+	return kept.String()
 }

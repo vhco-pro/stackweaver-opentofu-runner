@@ -83,6 +83,7 @@ echo "$kind $req $dest" >> "$dir/calls.log"
 ls "$dest" 2>/dev/null | tr '\n' ' ' >> "$dir/seen.$kind"
 echo >> "$dir/seen.$kind"
 echo "${ANSIBLE_CONFIG:-}" >> "$dir/config.$kind"
+cat "${ANSIBLE_CONFIG:-/dev/null}" >> "$dir/config_content.$kind" 2>/dev/null
 echo "${ANSIBLE_GALAXY_SERVER_LIST:-}" >> "$dir/server_list.$kind"
 cp "$req" "$dir/req.$kind" 2>/dev/null
 if [ -f "$dir/hang" ]; then
