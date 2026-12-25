@@ -38,6 +38,10 @@ type supervised struct {
 	unreportable bool
 	// unplaced marks the failure to report as the launcher's own: the job never ran.
 	unplaced bool
+	// stopSent is when the placement was last sent a stop, and stopOwed says that it did not succeed:
+	// the engine may never carry it out, or may still be giving the job its grace.
+	stopSent time.Time
+	stopOwed bool
 }
 
 func (l *Launcher) watch(ctx context.Context, s *supervised, timeout time.Duration) {
@@ -109,6 +113,8 @@ func (l *Launcher) watch(ctx context.Context, s *supervised, timeout time.Durati
 				// Removed as canceled once it has stopped: never kept as a failure (AC12).
 				s.placement.Canceled = true
 				l.stopRunning(ctx, s)
+			} else if timedOut {
+				l.stopRunning(ctx, s)
 			}
 		case <-ctx.Done():
 			stopWaiting()
@@ -118,27 +124,47 @@ func (l *Launcher) watch(ctx context.Context, s *supervised, timeout time.Durati
 	}
 }
 
-// stopRunning stops a placement the watch loop keeps waiting on, so its exit still ends the watch.
+// stopRunning stops a placement the watch loop keeps waiting on, so its exit still ends the watch. The
+// loop calls it again at each status check, and it repeats a stop that did not succeed once the grace
+// of that one is over.
 func (l *Launcher) stopRunning(ctx context.Context, s *supervised) {
-	if err := l.kill(ctx, s.placement); errors.Is(err, driver.ErrStopUnconfirmed) {
-		l.client.logf("Waiting for job %s to finish (%v)", s.jobID, err)
+	if !s.stopSent.IsZero() && (!s.stopOwed || time.Since(s.stopSent) < l.cfg.killGrace()) {
+		return
 	}
+	_ = l.sendStop(ctx, s)
 }
 
-// stopPlacement stops a placement and removes it. It retains the worker while the stop is not
-// confirmed: the job can still be shutting down child processes. The stop is sent again until then,
-// because an engine that did not answer may never have carried it out. Only a stop that succeeds or a
-// placement that has ended leads to the removal then: it would kill a job that is saving its state.
+// sendStop sends a placement a stop and records when, and whether it succeeded.
+func (l *Launcher) sendStop(ctx context.Context, s *supervised) error {
+	s.stopSent = time.Now()
+	err := l.kill(ctx, s.placement)
+	s.stopOwed = err != nil
+	switch {
+	case errors.Is(err, driver.ErrStopUnconfirmed):
+		l.client.logf("Waiting for job %s to finish (%v)", s.jobID, err)
+	case err != nil:
+		l.client.logf("Stopping job %s failed: %v", s.jobID, err)
+	}
+	return err
+}
+
+// stopPlacement stops a placement and removes it. It retains the worker while an earlier stop, or its
+// own, is not confirmed: the job can still be shutting down child processes. The stop is sent again
+// until then, because an engine that did not answer may never have carried it out, but not within the
+// grace of the one before, which the engine may still be giving the job. Only a stop that succeeds or
+// a placement that has ended leads to the removal then: it would kill a job that is saving its state.
 func (l *Launcher) stopPlacement(ctx context.Context, s *supervised) {
 	bg := context.WithoutCancel(ctx)
-	for unconfirmed := false; ; {
-		err := l.kill(bg, s.placement)
+	for unconfirmed := s.stopOwed; ; {
+		if unconfirmed {
+			graceLeft := time.Until(s.stopSent.Add(l.cfg.killGrace()))
+			if l.endsWithin(bg, s.placement, max(graceLeft, l.cfg.idleBeat())) {
+				break
+			}
+		}
+		err := l.sendStop(bg, s)
 		unconfirmed = unconfirmed || errors.Is(err, driver.ErrStopUnconfirmed)
 		if err == nil || !unconfirmed {
-			break
-		}
-		l.client.logf("Waiting for job %s to finish (%v)", s.jobID, err)
-		if l.endsWithin(bg, s.placement, l.cfg.idleBeat()) {
 			break
 		}
 	}
