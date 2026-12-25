@@ -20,6 +20,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -144,6 +145,8 @@ const (
 	completionRequest
 	cacheRequest
 	checkpointRequest
+	// stateRequest is a checkpointRequest whose 200 alone says that the state is stored.
+	stateRequest
 )
 
 // ControlRetryBudget bounds delivery of an idempotent control operation.
@@ -161,7 +164,7 @@ func (c *Client) do(req *http.Request, policy requestPolicy) ([]byte, http.Heade
 		return nil, nil, fmt.Errorf("%s %s: %w", req.Method, req.URL.Path, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if policy == completionRequest && resp.StatusCode == http.StatusOK {
+	if (policy == completionRequest || policy == stateRequest) && resp.StatusCode == http.StatusOK {
 		return nil, resp.Header, nil
 	}
 	body, err := io.ReadAll(resp.Body)
@@ -296,7 +299,8 @@ func retryWait(ctx context.Context, wait time.Duration, deadline time.Time) (tim
 	return min(wait*2, retryMaxWait), true
 }
 
-// controlRetryable includes interrupted responses and uncoded authentication failures.
+// controlRetryable includes interrupted responses, uncoded authentication failures and the answer of
+// the rate limiter, which every request of the job counts towards.
 func controlRetryable(err error) bool {
 	if errors.Is(err, errArtifactSequenceExhausted) {
 		return false
@@ -306,6 +310,7 @@ func controlRetryable(err error) bool {
 		return true
 	}
 	return status.Code == http.StatusUnauthorized && status.ErrorCode == "" ||
+		status.Code == http.StatusTooManyRequests ||
 		status.Code == http.StatusInternalServerError ||
 		status.Code == http.StatusBadGateway || status.Code == http.StatusServiceUnavailable ||
 		status.Code == http.StatusGatewayTimeout
@@ -354,7 +359,8 @@ func (c *Client) send(ctx context.Context, policy requestPolicy, method, path, c
 		return c.readContent(ctx, path, policy, header, -1)
 	}
 	deadline := time.Now().Add(retryFor)
-	longWrite := policy == writeRequest || policy == checkpointRequest
+	checkpoint := policy == checkpointRequest || policy == stateRequest
+	longWrite := policy == writeRequest || checkpoint
 	if !longWrite {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, ControlRetryBudget)
@@ -389,7 +395,7 @@ func (c *Client) send(ctx context.Context, policy requestPolicy, method, path, c
 		if err == nil {
 			return out, nil
 		}
-		if policy == checkpointRequest && !checkpointRetryStarted {
+		if checkpoint && !checkpointRetryStarted {
 			deadline = time.Now().Add(retryFor)
 			checkpointRetryStarted = true
 		}
@@ -447,7 +453,10 @@ func (c *Client) Status(ctx context.Context, jobID string) (stop bool, err error
 	if err := json.Unmarshal(body, &out); err != nil {
 		return false, fmt.Errorf("decoding the job status: %w", err)
 	}
-	return out.Status == "canceled", nil
+	if out.Status == "canceled" {
+		return true, nil
+	}
+	return false, nil
 }
 
 // WatchCancellation polls the job's status every interval until ctx ends, and cancels the job with
@@ -519,6 +528,70 @@ func (c *Client) Complete(ctx context.Context, jobID string, req runnercontract.
 	return err
 }
 
+// What an executor still sends after its placement was stopped fits in the launcher's kill grace of 60
+// seconds: first the state, then the outcome. The state gets most of it, because only the executor has
+// it, while the launcher can report the outcome in its place.
+const (
+	stateAfterStop   = 45 * time.Second
+	outcomeAfterStop = 10 * time.Second
+)
+
+// outlasting is ctx for a report that is still sent after ctx ends: it ends d later.
+func outlasting(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	report, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, func() {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			cancel()
+		case <-report.Done():
+		}
+	})
+	return report, func() { stop(); cancel() }
+}
+
+// Deliver reports the job's outcome and holds it while the API cannot be reached, because only the
+// executor knows how the job ended: a launcher that reports in its place can only call it failed.
+// Once ctx ends (the driver is stopping the placement) it goes on for a moment, so a stopped job still
+// records how it ended. An API that answers with an error of its own gets one retry budget and the
+// launcher reports after that, so a completion the API cannot store does not hold the job until its
+// timeout.
+func (c *Client) Deliver(ctx context.Context, jobID string, req runnercontract.JobCompleteRequest) error {
+	report, cancel := outlasting(ctx, outcomeAfterStop)
+	defer cancel()
+	for {
+		round, stop := context.WithTimeout(report, ControlRetryBudget)
+		err := c.Complete(round, jobID, req)
+		stop()
+		if err == nil || report.Err() != nil || !unreachable(err) {
+			return err
+		}
+		pause(report, retryMaxWait)
+	}
+}
+
+// unreachable reports whether err says the API could not be reached, rather than that it answered:
+// a request without an answer, or a gateway's answer or an unknown token during an upgrade.
+func unreachable(err error) bool {
+	var status *StatusError
+	if errors.As(err, &status) {
+		return status.Code != http.StatusInternalServerError && controlRetryable(err)
+	}
+	var request *url.Error
+	return errors.As(err, &request) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// pause waits for d, or until ctx ends.
+func pause(ctx context.Context, d time.Duration) {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+}
+
 // ExitCode returns the outcome after confirmed delivery, ExitStopped after a terminal
 // disposition, or ExitUnreported so the launcher can recover a missing completion, a canceled one
 // included: the launcher's report leaves a job that was canceled as it is.
@@ -532,14 +605,37 @@ func (c *Client) ExitCode(status string) int {
 	return ExitCode(status)
 }
 
-func (c *Client) postBytes(ctx context.Context, path string, data []byte) error {
-	_, err := c.send(ctx, writeRequest, http.MethodPost, path, "application/octet-stream", data, nil)
+// UploadState uploads a state file as a raw body. An uncertain result is sent again: a repeated
+// upload stores the same state as one more version, a lost one leaves none.
+func (c *Client) UploadState(ctx context.Context, jobID string, state []byte) error {
+	_, err := c.send(ctx, stateRequest, http.MethodPost, jobPath(jobID, "/state"), "application/octet-stream", state, nil)
 	return err
 }
 
-// UploadState uploads a state file as a raw body.
-func (c *Client) UploadState(ctx context.Context, jobID string, state []byte) error {
-	return c.postBytes(ctx, jobPath(jobID, "/state"), state)
+// SaveState uploads the state an apply left and keeps trying until the API stores it or refuses it for
+// good, because the executor holds the only copy. Once ctx ends it goes on for a moment. retrying is
+// called once, when the first round of attempts has failed.
+func (c *Client) SaveState(ctx context.Context, jobID string, state []byte, retrying func(error)) error {
+	report, cancel := outlasting(ctx, stateAfterStop)
+	defer cancel()
+	for {
+		err := c.UploadState(report, jobID, state)
+		if err == nil || report.Err() != nil || !controlRetryable(err) && !stateBusy(err) {
+			return err
+		}
+		if retrying != nil {
+			retrying(err)
+			retrying = nil
+		}
+		pause(report, retryMaxWait)
+	}
+}
+
+// stateBusy reports a refusal that ends on its own: another operation on the workspace's state is
+// under way.
+func stateBusy(err error) bool {
+	var status *StatusError
+	return errors.As(err, &status) && status.Code == http.StatusConflict && status.ErrorCode == runnercontract.ErrorCodeWorkspaceStateBusy
 }
 
 // UploadPlan uploads the plan phase's saved plan.
