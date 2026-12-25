@@ -212,24 +212,36 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 
 	playbookDir := filepath.Dir(playbookPath)
 
-	// The organization's or project's ansible.cfg comes first, then the repository's.
+	// The organization's or project's ansible.cfg comes first, then the repository's. A stored file
+	// is written twice: whole for the Galaxy install, which reads its servers and their
+	// credentials, and without its Galaxy sections for the play. The whole file is removed before
+	// the play starts.
 	cfgPath := repositoryAnsibleCfg(repoDir, playbookDir)
+	installCfgPath := ""
 	if arts.AnsibleCfg != "" {
 		cfgPath = secrets.Path("ansible.cfg")
-		if err := os.WriteFile(cfgPath, []byte(arts.AnsibleCfg), 0o600); err != nil {
+		if err := os.WriteFile(cfgPath, []byte(withoutGalaxySections(arts.AnsibleCfg)), 0o600); err != nil {
 			return failed("Failed to write ansible.cfg: " + err.Error())
+		}
+		installCfgPath = secrets.Path("galaxy-install.cfg")
+		if err := os.WriteFile(installCfgPath, []byte(arts.AnsibleCfg), 0o600); err != nil {
+			return failed("Failed to write the Galaxy install's ansible.cfg: " + err.Error())
 		}
 	}
 	if cfgPath == "" {
 		// A file that does not exist, so that no ANSIBLE_CONFIG of the launcher's applies instead.
 		cfgPath = secrets.Path("ansible.cfg")
 	}
-	// ansible-galaxy reads its server list from ansible.cfg, so the Galaxy install below must see
-	// the job's config too: that is how a private hub is reached.
 	toolEnv = append(toolEnv, "ANSIBLE_CONFIG="+cfgPath)
+	// ansible-galaxy reads its server list from ansible.cfg, so the Galaxy install below reads the
+	// job's config too: that is how a private hub is reached.
+	galaxyCfgPath := cfgPath
+	if installCfgPath != "" {
+		galaxyCfgPath = installCfgPath
+	}
 	// The deployment's Galaxy servers are the default list: a job whose ansible.cfg names its own
 	// server_list keeps it.
-	if list := executor.GalaxyServerList(arts.Mirror); list != "" && !galaxyServerListConfigured(ansibleCfgCandidates(cfgPath, repoDir, "")) {
+	if list := executor.GalaxyServerList(arts.Mirror); list != "" && !galaxyServerListConfigured(ansibleCfgCandidates(galaxyCfgPath, repoDir, "")) {
 		toolEnv = append(toolEnv, "ANSIBLE_GALAXY_SERVER_LIST="+list)
 	}
 
@@ -246,10 +258,16 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		JobDir:      workDir,
 		RepoDir:     repoDir,
 		PlaybookDir: playbookDir,
-		Env:         slices.Concat(toolEnv, galaxyTokenEnv),
-		Cache:       galaxyCache,
-		Mask:        mask,
+		// The later ANSIBLE_CONFIG wins: the install reads the whole stored file.
+		Env:   slices.Concat(toolEnv, galaxyTokenEnv, []string{"ANSIBLE_CONFIG=" + galaxyCfgPath}),
+		Cache: galaxyCache,
+		Mask:  mask,
 	})
+	if installCfgPath != "" {
+		if err := os.Remove(installCfgPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return failed("Failed to remove the Galaxy install's ansible.cfg: " + err.Error())
+		}
+	}
 	if stopped() {
 		return endStopped()
 	}
