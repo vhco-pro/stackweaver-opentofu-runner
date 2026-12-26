@@ -1215,3 +1215,87 @@ func TestStreamWriterBoundsALine(t *testing.T) {
 		t.Errorf("sent %d lines, the first %.80q; want a note, next and last", len(got), got)
 	}
 }
+
+// vaultPlaybookStub stands in for ansible-playbook. It records its arguments, one per NUL-ended record,
+// and for each vault the mode of the password file it is handed and whether that file holds the password
+// expected for the label. It compares digests, so no password is written outside the file under test.
+const vaultPlaybookStub = `#!/bin/sh
+rec="$(dirname "$0")"
+printf '%s\0' "$@" > "$rec/argv"
+check() { # label file expected-digest
+  want="$(cat "$rec/expected/$3")"
+  got="$(sha256sum < "$2" | cut -d' ' -f1)"
+  if [ "$got" = "$want" ]; then match=match; else match=differs; fi
+  echo "$1|$(stat -c %a "$2")|$match|$2" >> "$rec/vaults"
+}
+n=0
+for a in "$@"; do
+  case "$a" in
+    --vault-id=*) v="${a#--vault-id=}"; check "${v%%@*}" "${v#*@}" "$n"; n=$((n+1)) ;;
+  esac
+done
+if [ -n "$ANSIBLE_VAULT_PASSWORD_FILE" ]; then check "" "$ANSIBLE_VAULT_PASSWORD_FILE" unlabelled; fi
+`
+
+// Each labelled vault reaches the play as one --vault-id=<label>@<file> argument, so a label that starts
+// with a dash is not read as an option (#1284, D1).
+func TestExecute_PassesOneVaultIDPerLabel(t *testing.T) {
+	stubs := newJobStubs(t)
+	if err := os.WriteFile(filepath.Join(stubs.dir, "ansible-playbook"), []byte(vaultPlaybookStub), 0o700); err != nil { //nolint:gosec // G306: the stub must be executable
+		t.Fatal(err)
+	}
+	// The expected passwords' digests, in the order the stub meets the vaults.
+	if err := os.Mkdir(filepath.Join(stubs.dir, "expected"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, password := range map[string]string{"0": "prod-password", "1": "dev-password", "unlabelled": "plain-password"} {
+		digest := sha256.Sum256([]byte(password))
+		if err := os.WriteFile(filepath.Join(stubs.dir, "expected", name), []byte(hex.EncodeToString(digest[:])), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cp := &fakeControlPlane{artifacts: map[string]any{
+		"playbook_path":    "site.yml",
+		"playbook_content": "- hosts: all\n",
+		"vaults": []map[string]any{
+			{"vault_id": "prod", "password": "prod-password"},
+			{"vault_id": "-dev", "password": "dev-password"},
+			{"password": "plain-password"},
+		},
+	}}
+
+	run := runJob(t, cp, Options{})
+
+	if run.result.Status != "completed" {
+		t.Fatalf("result = %+v, want completed", run.result)
+	}
+	var labels []string
+	for argument := range strings.SplitSeq(stubs.read(t, "argv"), "\x00") {
+		if value, ok := strings.CutPrefix(argument, "--vault-id="); ok {
+			label, _, _ := strings.Cut(value, "@")
+			labels = append(labels, label)
+		} else if strings.HasPrefix(argument, "--vault-id") {
+			t.Errorf("argument %q passes a label apart from its option", argument)
+		}
+	}
+	if want := []string{"prod", "-dev"}; !slices.Equal(labels, want) {
+		t.Errorf("the --vault-id= arguments name the labels %q, want %q", labels, want)
+	}
+	var seen []string
+	for line := range strings.SplitSeq(stubs.read(t, "vaults"), "\n") {
+		fields := strings.SplitN(line, "|", 4)
+		if len(fields) != 4 {
+			t.Fatalf("the stub recorded %q", line)
+		}
+		seen = append(seen, strings.Join(fields[:3], " "))
+		if !inSecretDir(run.root, fields[3]) {
+			t.Errorf("%s is not in the job's secret directory", fields[3])
+		}
+		if _, err := os.Stat(fields[3]); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s outlived the job (stat error %v)", fields[3], err)
+		}
+	}
+	if want := []string{"prod 600 match", "-dev 600 match", " 600 match"}; !slices.Equal(seen, want) {
+		t.Errorf("the play was handed the vaults %q, want %q", seen, want)
+	}
+}

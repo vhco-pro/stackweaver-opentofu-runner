@@ -228,10 +228,9 @@ func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runner
 			return fmt.Errorf("reading the inventory file: %w", err)
 		}
 		mask.AddInventory(string(content))
-		// Azure Workload Identity reads the subscription from the environment: the inventory file's
-		// own, else the organization's.
+		// Azure Workload Identity reads the subscription from the environment.
 		var credentials []string
-		if sub := azureSubscription(file, arts.AzureSubscriptionID); sub != "" {
+		if sub := azureSubscription(file, arts.AzureBindingSubscriptionID, arts.AzureSubscriptionID); sub != "" {
 			credentials = append(credentials, "AZURE_SUBSCRIPTION_ID="+sub)
 		}
 		_, _ = fmt.Fprintf(out, "Parsing %s @ %s\n$ ansible-inventory -i %s --list --export\n\n", arts.InventoryPath, result.Commit, arts.InventoryPath)
@@ -378,18 +377,39 @@ func branchOf(src *runnercontract.CloneSource) string {
 	return src.Branch
 }
 
-// azureSubscription is the subscription_id an azure_rm inventory file names, else fallback.
-func azureSubscription(path, fallback string) string {
-	data, err := os.ReadFile(path) //nolint:gosec // G304: a file of this work item's own clone
-	if err == nil {
-		var doc map[string]any
-		if yaml.Unmarshal(data, &doc) == nil {
-			if v, ok := doc["subscription_id"].(string); ok && strings.TrimSpace(v) != "" {
-				return strings.TrimSpace(v)
-			}
+// azureSubscription is the subscription an inventory file is read in: the subscription_id it names,
+// else the binding's when it authenticates as the pod, whose identity the binding is, else the
+// organization's.
+func azureSubscription(path, binding, organization string) string {
+	var doc map[string]any
+	if data, err := os.ReadFile(path); err == nil { //nolint:gosec // G304: a file of this work item's own clone
+		if yaml.Unmarshal(data, &doc) != nil {
+			doc = nil
 		}
 	}
-	return strings.TrimSpace(fallback)
+	if v, ok := doc["subscription_id"].(string); ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	if binding != "" && asPodIdentity(doc) {
+		return binding
+	}
+	return strings.TrimSpace(organization)
+}
+
+// asPodIdentity reports whether doc configures the azure_rm inventory plugin to authenticate with what
+// the pod's environment holds, as the plugin decides it: when told to, or by default when the file
+// names no profile, client or user of its own.
+func asPodIdentity(doc map[string]any) bool {
+	if plugin := doc["plugin"]; plugin != "azure_rm" && plugin != "azure.azcollection.azure_rm" {
+		return false
+	}
+	switch doc["auth_source"] {
+	case "env":
+		return true
+	case nil, "auto":
+		return doc["profile"] == nil && doc["client_id"] == nil && doc["ad_user"] == nil
+	}
+	return false
 }
 
 // outputStream sends a work item's output to the API in order, at most once a second or every

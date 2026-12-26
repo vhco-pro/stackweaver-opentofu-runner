@@ -104,6 +104,62 @@ func TestExecute_PlaybookSnapshot(t *testing.T) {
 	}
 }
 
+// A file sync runs in the subscription its inventory file names, else in the one its artifacts carry
+// (#1600, AC-09), and in none when neither names one.
+func TestExecute_FileSyncSubscription(t *testing.T) {
+	const token = "tok-inventory-0123456789" //nolint:gosec // G101: a test value
+	const own, organization, binding = "aaaaaaaa-0000-4000-8000-00000000000a", "aaaaaaaa-0000-4000-8000-00000000000b", "aaaaaaaa-0000-4000-8000-00000000000c"
+	const azure = "plugin: azure.azcollection.azure_rm\n"
+	for _, tt := range []struct{ name, file, binding, organization, want string }{
+		{"the file's", azure + "subscription_id: " + own + "\n", binding, organization, own},
+		{"the binding's before the organization's", azure, binding, organization, binding},
+		{"the organization's", azure, "", organization, organization},
+		{"none", azure, "", "", "unset"},
+		{"the plugin's short name", "plugin: azure_rm\n", binding, "", binding},
+		{"a file that names the automatic choice", azure + "auth_source: auto\n", binding, "", binding},
+		{"a file that names the environment", azure + "auth_source: env\nclient_id: ignored\n", binding, "", binding},
+		// Another identity than the pod's never gets the binding's subscription.
+		{"a managed identity", azure + "auth_source: msi\n", binding, "", "unset"},
+		{"a managed identity in an organization with a subscription", azure + "auth_source: msi\n", binding, organization, organization},
+		{"the Azure CLI's", azure + "auth_source: cli\n", binding, "", "unset"},
+		{"a credential file", azure + "auth_source: credential_file\n", binding, "", "unset"},
+		{"a choice the file computes", azure + "auth_source: \"{{ lookup('env', 'X') }}\"\n", binding, "", "unset"},
+		{"a profile", azure + "profile: other\n", binding, "", "unset"},
+		{"a client", azure + "client_id: c\nsecret: s\ntenant: t\n", binding, "", "unset"},
+		{"a user", azure + "ad_user: u\npassword: p\n", binding, "", "unset"},
+		{"another plugin", "plugin: amazon.aws.aws_ec2\n", binding, "", "unset"},
+		{"a static inventory", "[web]\nweb1\n", binding, "", "unset"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			url, ca, _, root := gitServerAt(t, "x-access-token", token)
+			commitIn(t, filepath.Join(root, "work"), tt.file)
+			gitIn(t, filepath.Join(root, "work"), "push", "-q", filepath.Join(root, "repo.git"), "main")
+			caPEM, err := os.ReadFile(ca) //nolint:gosec // G304: the test server's CA
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := filepath.Join(t.TempDir(), "subscription")
+			fakeAnsibleInventory(t, "#!/bin/sh\nprintf %s \"${AZURE_SUBSCRIPTION_ID-unset}\" > '"+got+"'\necho '{\"_meta\":{\"hostvars\":{}}}'\n")
+			api := &fakeAPI{arts: runnercontract.WorkItemArtifacts{
+				ContractVersion: runnercontract.Version, JobID: "wi-file", Kind: "inventory_file_sync", InventoryPath: "site.yml", AzureSubscriptionID: tt.organization, AzureBindingSubscriptionID: tt.binding,
+				Clone:  &runnercontract.CloneSource{URL: url, Branch: "main", Username: "x-access-token", Token: token},
+				Mirror: &runnercontract.Mirror{CACertificates: string(caPEM)},
+			}}
+			srv := api.serve(t)
+			if res := Execute(t.Context(), executor.NewClient(srv.URL, "job-token", "runner"), "wi-file", Options{WorkRoot: t.TempDir()}); res.Status != "completed" {
+				t.Fatalf("the sync ended %q: %s", res.Status, res.ErrorMessage)
+			}
+			sub, err := os.ReadFile(got) //nolint:gosec // G304: written by the stub above
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(sub) != tt.want {
+				t.Errorf("ansible-inventory ran in subscription %q, want %q", sub, tt.want)
+			}
+		})
+	}
+}
+
 // A playbook path the snapshot would not hold as a file is refused at the capture, not when a job
 // runs it.
 func TestExecute_PlaybookSnapshotRefusesAPathItCannotHold(t *testing.T) {

@@ -37,11 +37,11 @@ func TestRunAnsiblePlaybook_CredentialsLiveInTheShreddedSecretDir(t *testing.T) 
 			args := strings.Fields(stubs.read(t, "args"))
 			var files []string
 			for i, a := range args {
-				switch a {
-				case "-i", "--private-key":
+				if a == "-i" || a == "--private-key" {
 					files = append(files, args[i+1])
-				case "--vault-id":
-					_, f, _ := strings.Cut(args[i+1], "@")
+				}
+				if vault, ok := strings.CutPrefix(a, "--vault-id="); ok {
+					_, f, _ := strings.Cut(vault, "@")
 					files = append(files, f)
 				}
 			}

@@ -14,6 +14,7 @@ import (
 	"io"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/hashicorp/hcl/v2/hclparse"
@@ -209,36 +210,114 @@ func requirementList(n *yaml.Node) []Requirement {
 	}
 	var out []Requirement
 	for _, item := range n.Content {
-		var r Requirement
-		switch item.Kind {
-		case yaml.ScalarNode:
-			r.Name = item.Value
-		case yaml.MappingNode:
-			fields := map[string]string{}
-			for i := 0; i+1 < len(item.Content); i += 2 {
-				fields[item.Content[i].Value] = item.Content[i+1].Value
-			}
-			r.Name = fields["name"]
-			if src := fields["src"]; src != "" && (r.Name == "" || strings.Contains(src, "://")) {
-				r.Name = src
-			}
-			r.Version = fields["version"]
-			r.Type = firstNonEmpty(fields["type"], fields["scm"], fields["source_type"])
-		case yaml.DocumentNode, yaml.SequenceNode, yaml.AliasNode:
-			continue
+		if r := requirement(item); r.Name != "" {
+			out = append(out, r)
 		}
-		if r.Name == "" {
-			continue
-		}
-		if strings.HasPrefix(r.Name, "git+") {
-			r.Type = "git"
-		}
-		if r.Type == "galaxy" {
-			r.Type = ""
-		}
-		out = append(out, r)
 	}
 	return out
+}
+
+// requirement reads one entry of a list; one in a form it does not read has no name.
+func requirement(item *yaml.Node) Requirement {
+	var r Requirement
+	switch item.Kind {
+	case yaml.ScalarNode:
+		r.Name = item.Value
+	case yaml.MappingNode:
+		fields := map[string]string{}
+		for i := 0; i+1 < len(item.Content); i += 2 {
+			fields[item.Content[i].Value] = item.Content[i+1].Value
+		}
+		r.Name = fields["name"]
+		if src := fields["src"]; src != "" && (r.Name == "" || strings.Contains(src, "://")) {
+			r.Name = src
+		}
+		r.Version = fields["version"]
+		r.Type = firstNonEmpty(fields["type"], fields["scm"], fields["source_type"])
+	case yaml.DocumentNode, yaml.SequenceNode, yaml.AliasNode:
+		return Requirement{}
+	}
+	if strings.HasPrefix(r.Name, "git+") {
+		r.Type = "git"
+	}
+	if r.Type == "galaxy" {
+		r.Type = ""
+	}
+	return r
+}
+
+// ParseRequirementsWithout reads a requirements file as a job that takes the collections names from its
+// image installs it (#1600, D2): without the entries WithoutCollections leaves out, which it returns
+// too. The result is Empty when nothing else remains.
+func ParseRequirementsWithout(data []byte, names []string) (Requirements, []Requirement, error) {
+	reqs, err := ParseRequirements(data)
+	if err != nil || len(names) == 0 {
+		return reqs, nil, err
+	}
+	rest, left, err := WithoutCollections(data, names)
+	if err != nil || len(left) == 0 {
+		return reqs, nil, err
+	}
+	reqs.Collections = slices.DeleteFunc(reqs.Collections, func(r Requirement) bool {
+		return r.Galaxy() && slices.Contains(names, r.Name)
+	})
+	reqs.Empty = rest == nil
+	return reqs, left, nil
+}
+
+// WithoutCollections returns the requirements file data without its entries for the Galaxy
+// collections names, and those entries (#1600, D2). The rest is nil when nothing remains to install,
+// and data itself when no entry was left out. An entry in a form ParseRequirements does not read, or
+// from another source than a Galaxy server, stays. When an entry defines a YAML anchor that the rest
+// of the file refers to, the file cannot be read without it and nothing is left out.
+func WithoutCollections(data []byte, names []string) (rest []byte, left []Requirement, err error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil, nil, fmt.Errorf("parsing the requirements: %w", err)
+	}
+	if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return data, nil, nil
+	}
+	root := doc.Content[0]
+	remains := false
+	removed := map[*yaml.Node]bool{}
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		key, list := root.Content[i].Value, root.Content[i+1]
+		if key == "collections" && list.Kind == yaml.SequenceNode {
+			list.Content = slices.DeleteFunc(list.Content, func(item *yaml.Node) bool {
+				r := requirement(item)
+				if !r.Galaxy() || !slices.Contains(names, r.Name) {
+					return false
+				}
+				left = append(left, r)
+				walk(item, func(n *yaml.Node) { removed[n] = true })
+				return true
+			})
+		}
+		if (key != "collections" && key != "roles") || list.Kind != yaml.SequenceNode || len(list.Content) > 0 {
+			remains = true
+		}
+	}
+	dangling := false
+	walk(&doc, func(n *yaml.Node) { dangling = dangling || n.Kind == yaml.AliasNode && removed[n.Alias] })
+	switch {
+	case len(left) == 0 || dangling:
+		return data, nil, nil
+	case !remains:
+		return nil, left, nil
+	}
+	if rest, err = yaml.Marshal(&doc); err != nil {
+		return nil, nil, fmt.Errorf("writing the requirements: %w", err)
+	}
+	return rest, left, nil
+}
+
+// walk calls visit for n and every node written below it; it does not follow an alias.
+func walk(n *yaml.Node, visit func(*yaml.Node)) {
+	visit(n)
+	for _, child := range n.Content {
+		walk(child, visit)
+	}
 }
 
 func firstNonEmpty(vals ...string) string {

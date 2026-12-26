@@ -60,12 +60,29 @@ func (s seeded) summary() string {
 	return strings.Join(parts, ", ")
 }
 
-func readRequirements(path string) (cachedesc.Requirements, error) {
+// readRequirements reads the requirements file at path as cachedesc.ParseRequirementsWithout does.
+func readRequirements(path string, image []string) (cachedesc.Requirements, []cachedesc.Requirement, error) {
 	data, err := os.ReadFile(path) //nolint:gosec // G304: the job's own playbook repository
 	if err != nil {
-		return cachedesc.Requirements{}, err
+		return cachedesc.Requirements{}, nil, err
 	}
-	return cachedesc.ParseRequirements(data)
+	return cachedesc.ParseRequirementsWithout(data, image)
+}
+
+// writeRequirements writes a requirements file of the job's own, under a new name in the job's
+// workspace rather than in the checkout, where the play would find it. ansible-galaxy resolves a
+// relative path in it from the directory it runs in, whatever file names it. The caller removes it.
+func (in GalaxyInstall) writeRequirements(data []byte) (string, error) {
+	f, err := os.CreateTemp(filepath.Join(in.JobDir, "galaxy"), "requirements-*.yml")
+	if err != nil {
+		return "", fmt.Errorf("creating a requirements file: %w", err)
+	}
+	_, err = f.Write(data)
+	if err = errors.Join(err, f.Close()); err != nil {
+		_ = os.Remove(f.Name())
+		return "", fmt.Errorf("writing a requirements file: %w", err)
+	}
+	return f.Name(), nil
 }
 
 // seedFromCache installs what the descriptor names from the verified cache into the staging
@@ -190,7 +207,7 @@ func (in GalaxyInstall) seedFromCache(ctx context.Context, files []requirementsF
 	}
 	if len(gitDirs) > 0 {
 		for _, file := range files {
-			path, used := rewriteGitRequirements(file.path, gitDirs)
+			path, used := in.rewriteGitRequirements(file.path, gitDirs)
 			if path == "" {
 				continue
 			}
@@ -216,9 +233,9 @@ func severalVersions(reqs []cachedesc.Requirement) map[string]bool {
 	return several
 }
 
-// rewriteGitRequirements writes a copy of the requirements beside them in which every git source
+// rewriteGitRequirements writes a copy of the requirements in which every git source
 // whose commit the cache holds installs from its verified archive instead (type: dir).
-func rewriteGitRequirements(path string, dirs map[string]string) (string, map[string]bool) {
+func (in GalaxyInstall) rewriteGitRequirements(path string, dirs map[string]string) (string, map[string]bool) {
 	data, err := os.ReadFile(path) //nolint:gosec // G304: the job's own playbook repository
 	if err != nil {
 		return "", nil
@@ -276,8 +293,8 @@ func rewriteGitRequirements(path string, dirs map[string]string) (string, map[st
 	if err != nil {
 		return "", nil
 	}
-	rewritten := filepath.Join(filepath.Dir(path), ".stackweaver-requirements.yml")
-	if err := os.WriteFile(rewritten, out, 0o600); err != nil {
+	rewritten, err := in.writeRequirements(out)
+	if err != nil {
 		return "", nil
 	}
 	return rewritten, used

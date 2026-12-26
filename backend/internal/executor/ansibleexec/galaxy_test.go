@@ -849,7 +849,7 @@ func TestInstallGalaxyRequirements_CachedGitSourcesOfEveryFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, call := range stub.lines(t, "calls.log") {
-		if strings.HasPrefix(call, "collection ") && !strings.Contains(call, ".stackweaver-requirements.yml") {
+		if strings.HasPrefix(call, "collection ") && !strings.Contains(call, "/galaxy/requirements-") {
 			t.Errorf("%q installs from the source, want the cached archive", call)
 		}
 	}
