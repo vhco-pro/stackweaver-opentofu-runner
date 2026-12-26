@@ -167,3 +167,33 @@ func (c *cloner) clone(ctx context.Context, src *runnercontract.CloneSource, des
 	}
 	return src.Commit, nil
 }
+
+// requireApproved fails unless the clone in repo was made of the remote's branch of that name and has
+// exactly commit checked out, the one the API found on that branch of the approved repository (#1320).
+// The commit's id stands for its content, so it does not matter what the repository's name led to when
+// the clone was made. A clone of a single branch records refs/heads/<branch> of the remote; one of a tag
+// records none. The branch may have moved past commit.
+func (c *cloner) requireApproved(ctx context.Context, repo, branch, commit string) error {
+	if commit == "" {
+		return errors.New("the API named no commit to use the inventory's credential with; upgrade the API to the launcher's version")
+	}
+	cmd := executor.AuxiliaryCommand(ctx, "git", "rev-parse", "--verify", "--quiet", "--end-of-options", "refs/remotes/origin/"+branch+"^{commit}")
+	cmd.Dir, cmd.Env = repo, c.env
+	_, err := executor.Output(ctx, cmd)
+	if ctx.Err() != nil {
+		return fmt.Errorf("reading the cloned branch: %w", ctx.Err())
+	}
+	if err != nil {
+		return errRefNotABranch
+	}
+	head := executor.AuxiliaryCommand(ctx, "git", "rev-parse", "--verify", "HEAD")
+	head.Dir, head.Env = repo, c.env
+	checkedOut, err := executor.Output(ctx, head)
+	if err != nil {
+		return fmt.Errorf("reading the cloned commit: %w", err)
+	}
+	if got := strings.TrimSpace(string(checkedOut)); got != commit {
+		return fmt.Errorf("the clone is at commit %s and the inventory's credential is used only at %s", got, commit)
+	}
+	return nil
+}

@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/services/ansible"
 	"golang.org/x/crypto/ssh"
 )
@@ -352,8 +353,20 @@ func TestEngine_Port(t *testing.T) {
     - name: port
       ansible.builtin.shell: echo "$SSH_CONNECTION" | cut -d' ' -f4
 `
-	hosts := map[string]map[string]any{"a": on(suTarget), "b": on(suTarget, "ansible_port", 22)}
-	newEngineJob(t, map[string]any{"port": 2222}, hosts, playbook, nil).run(t).returned(t, map[string]string{"a port": "2222", "b port": "22"})
+	// Render inventory from two hosts through the real renderer: a has no port (takes the
+	// credential's 2222) and b has explicit port 22 (reaches port 22 despite the credential's 2222).
+	inv := &models.AnsibleInventory{ID: uuid.New(), Name: "ports", Type: models.InventoryTypeStatic}
+	port22 := 22
+	rendered, err := ansible.RenderInventoryJSON(inv, []models.AnsibleInventoryHost{
+		{ID: uuid.New(), InventoryID: inv.ID, Name: "a", Hostname: suTarget, Enabled: true},
+		{ID: uuid.New(), InventoryID: inv.ID, Name: "b", Hostname: suTarget, Port: &port22, Enabled: true},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("rendering inventory: %v", err)
+	}
+	job := newEngineJob(t, map[string]any{"port": 2222}, nil, playbook, nil)
+	job.cp.artifacts["inventory_content"] = rendered
+	job.run(t).returned(t, map[string]string{"a port": "2222", "b port": "22"})
 
 	t.Setenv("ANSIBLE_HOST_KEY_CHECKING", "true")
 	knownHosts := filepath.Join(t.TempDir(), "known_hosts")

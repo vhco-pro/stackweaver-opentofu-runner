@@ -534,7 +534,7 @@ func (d *Kubernetes) Wait(ctx context.Context, p Placement) (exit Exit, err erro
 				done = d.Client.DeleteUnchanged(ctx, k8s.Pods, d.Namespace, pod.ObjectMeta) == nil
 			}
 			if done && exit.Reason == LostNodeReason && d.wasKilled(p.ID) {
-				return Exit{Code: exitCodeStopped}, nil
+				return Exit{Code: exitCodeStopped, Reason: LostNodeReason}, nil
 			}
 			if done {
 				if !isPulling(pod) {

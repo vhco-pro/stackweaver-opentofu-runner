@@ -21,15 +21,18 @@ func TestPlayEnvUsesTheInjectedCallback(t *testing.T) {
 		t.Fatal(msg)
 	}
 	stdout, _ := envValue(env, "ANSIBLE_STDOUT_CALLBACK")
-	if stdout != CallbackName {
-		t.Errorf("ANSIBLE_STDOUT_CALLBACK = %q, want %s", stdout, CallbackName)
+	if !strings.HasPrefix(stdout, callbackPrefix) {
+		t.Errorf("ANSIBLE_STDOUT_CALLBACK = %q, want a name with %s", stdout, callbackPrefix)
+	}
+	if other := testStage(t, t.TempDir()); other.callback == stdout {
+		t.Errorf("two jobs have a callback with the name %s, which a repository could hold too", stdout)
 	}
 	plugins, _ := envValue(env, "ANSIBLE_CALLBACK_PLUGINS")
 	dir, _, _ := strings.Cut(plugins, ":")
 	if !strings.HasPrefix(dir, secrets) {
 		t.Fatalf("ANSIBLE_CALLBACK_PLUGINS = %q, want the job's own directory first", plugins)
 	}
-	got, err := os.ReadFile(filepath.Join(dir, CallbackName+".py")) //nolint:gosec // G304: the test's directory
+	got, err := os.ReadFile(filepath.Join(dir, stdout+".py")) //nolint:gosec // G304: the test's directory
 	if err != nil || string(got) != callbackSource {
 		t.Errorf("the callback written into the job differs from the executor's (%v)", err)
 	}

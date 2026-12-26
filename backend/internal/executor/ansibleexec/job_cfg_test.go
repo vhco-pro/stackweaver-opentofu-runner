@@ -102,7 +102,7 @@ func assertProbePolicy(t *testing.T, kind string, probe, play []string) {
 // assertStagePolicy checks what every stage of a job has in common with its play.
 func assertStagePolicy(t *testing.T, stage string, env, play []string) {
 	t.Helper()
-	for _, name := range []string{"ANSIBLE_CONFIG", "ANSIBLE_CALLBACK_PLUGINS", "ANSIBLE_STDOUT_CALLBACK", "ANSIBLE_LOAD_CALLBACK_PLUGINS", "ANSIBLE_RETRY_FILES_ENABLED", "HOME"} {
+	for _, name := range []string{"ANSIBLE_CONFIG", "ANSIBLE_CALLBACK_PLUGINS", "ANSIBLE_STDOUT_CALLBACK", "ANSIBLE_LOAD_CALLBACK_PLUGINS", "ANSIBLE_RETRY_FILES_ENABLED", "STACKWEAVER_HOST_KEY_POLICY", "HOME"} {
 		got, _ := envValue(env, name)
 		if want, n := envValue(play, name); n == 0 || got != want {
 			t.Errorf("%s runs with %s=%q, want the play's %q", stage, name, got, want)
@@ -113,7 +113,7 @@ func assertStagePolicy(t *testing.T, stage string, env, play []string) {
 // Every stage of a job runs under one policy, which no variable passed on from the launcher changes.
 func TestExecute_EveryStageHasTheSamePolicy(t *testing.T) {
 	stubs, galaxy := newJobStubs(t), newGalaxyStub(t)
-	names := append(slices.Clone(decidedVars), "ANSIBLE_SSH_COMMON_ARGS", "ANSIBLE_SSH_CONTROL_PATH", "ANSIBLE_PARAMIKO_HOST_KEY_AUTO_ADD")
+	names := append(slices.Clone(decidedVars), "ANSIBLE_SSH_COMMON_ARGS", "ANSIBLE_SSH_CONTROL_PATH", "ANSIBLE_PARAMIKO_HOST_KEY_AUTO_ADD", "ANSIBLE_HOST_KEY_AUTO_ADD")
 	t.Setenv("STACKWEAVER_RUN_ENV_PASSTHROUGH", strings.Join(names, ","))
 	for _, name := range names {
 		t.Setenv(name, "inherited")

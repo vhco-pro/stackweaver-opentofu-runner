@@ -690,6 +690,11 @@ func (l *Launcher) acquire(ctx context.Context, offer runnercontract.PendingJob,
 		ctx, cancel = context.WithDeadline(ctx, tok.ExpiresAt)
 		defer cancel()
 	}
+	if tok.RequiresIsolation && l.driver.Name() == driver.NameInProcess {
+		l.client.logf("Refusing job %s: %s", offer.JobID, runnercontract.IsolationRefusal)
+		l.deliverFailure(ctx, s, runnercontract.IsolationRefusal)
+		return
+	}
 	req := driver.Request{
 		JobID: offer.JobID, Attempt: tok.Attempt, Kind: kind, RunType: offer.RunType, Image: image,
 		Command:     l.cfg.ExecutorCommand[kind],

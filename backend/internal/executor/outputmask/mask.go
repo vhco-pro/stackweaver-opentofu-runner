@@ -179,15 +179,20 @@ func (m *Mask) AddEnv(env []string) {
 
 // Add masks values. One that is a boolean, null or shorter than minMaskedLen stays visible.
 func (m *Mask) Add(values ...string) {
+	values = slices.DeleteFunc(slices.Clone(values), func(value string) bool {
+		value = strings.TrimSpace(value)
+		return len(value) < minMaskedLen || slices.Contains([]string{"true", "false", "null", "none"}, strings.ToLower(value))
+	})
+	m.AddSecrets(values...)
+}
+
+// AddSecrets masks values that are known to be secrets, whatever their length or text.
+func (m *Mask) AddSecrets(values ...string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, value := range values {
 		value = strings.TrimSpace(value)
-		switch strings.ToLower(value) {
-		case "true", "false", "null", "none":
-			continue
-		}
-		if len(value) < minMaskedLen {
+		if value == "" {
 			continue
 		}
 		m.forms = append(m.forms, printedForms(value)...)
@@ -231,6 +236,9 @@ func (m *Mask) Text(s string) string {
 
 // maskCut replaces the starts of form in s that end in an ellipsis.
 func maskCut(s, form string) string {
+	if len(form) < minMaskedLen {
+		return s
+	}
 	for from := 0; ; {
 		i := strings.Index(s[from:], form[:minMaskedLen])
 		if i < 0 {

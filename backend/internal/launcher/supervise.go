@@ -46,6 +46,12 @@ type supervised struct {
 	stopOwed bool
 }
 
+// ansibleJob reports whether the placement runs an Ansible job. The API keeps an execution for one, which
+// a workflow run waits for until the job is reported stopped, also after a cancel or a delete.
+func (s *supervised) ansibleJob() bool {
+	return s.placement.Labels[driver.LabelKind] == "ansible" && s.jobID != "" && !strings.HasPrefix(s.jobID, runnercontract.WorkItemPrefix)
+}
+
 func (l *Launcher) watch(ctx context.Context, s *supervised, timeout time.Duration) {
 	// Hard drain signals supervision, which stops the placement before releasing its waiter.
 	waitCtx, stopWaiting := context.WithCancel(context.WithoutCancel(ctx))
@@ -84,9 +90,12 @@ func (l *Launcher) watch(ctx context.Context, s *supervised, timeout time.Durati
 	for {
 		select {
 		case r := <-exited:
-			if s.timedOut || deleted {
-				// Reported already, at the deadline; or a job that no longer exists to report on.
-				r.exit.Code = exitStopped
+			if s.timedOut {
+				// Reported already, at the deadline. The report of an Ansible job says nothing of its stop,
+				// so an executor that was killed before it could report that is still reported.
+				if s.timedOut = false; !s.ansibleJob() {
+					r.exit.Code = exitStopped
+				}
 			} else if r.err == nil && r.exit.Code == exitStopped {
 				// The executor exits with the stopped code for a cancel alone (it saw the cancel on
 				// its own status poll, often before this loop's): not a failure, so never kept.
@@ -209,6 +218,9 @@ func (l *Launcher) ended(ctx context.Context, s *supervised, exit driver.Exit, e
 	bg := context.WithoutCancel(ctx)
 	reason := ""
 	switch {
+	case err != nil && s.placement.Canceled && s.ansibleJob() && !errors.Is(err, driver.ErrNotFound):
+		// Nobody confirmed that the job stopped, so the launcher does not say so.
+		l.client.logf("Job %s: the launcher lost its placement: %v", s.jobID, err)
 	case err != nil:
 		reason = l.failureReason(s.jobID, "the launcher lost the job's placement", err)
 	case exit.Code == exitCompleted || exit.Code == exitFailed || exit.Code == exitStopped:

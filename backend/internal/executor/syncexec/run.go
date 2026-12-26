@@ -124,10 +124,11 @@ func run(ctx context.Context, c *executor.Client, jobID string, arts *runnercont
 	}
 	// What the image's environment admits (never the launcher's secrets), Ansible's home in the work
 	// directory so it runs under a read-only root, and the mirror block.
-	env := append(ansible.InheritedEnv(), "HOME="+workDir, "ANSIBLE_HOME="+filepath.Join(workDir, ".ansible"))
+	own := []string{"HOME=" + workDir, "ANSIBLE_HOME=" + filepath.Join(workDir, ".ansible")}
 	for k, v := range mirror {
-		env = append(env, k+"="+v)
+		own = append(own, k+"="+v)
 	}
+	env := append(ansible.InheritedEnv(), own...)
 	mask.AddEnv(env)
 	askpass := opts.Askpass
 	if askpass == "" {
@@ -137,7 +138,7 @@ func run(ctx context.Context, c *executor.Client, jobID string, arts *runnercont
 	}
 	cl := &cloner{askpass: askpass, ssh: "ssh", env: env, secretDir: secrets.Dir()}
 
-	err = runKind(jobCtx, c, jobID, arts, cl, workDir, secrets, mask, env, out, result)
+	err = runKind(jobCtx, c, jobID, arts, cl, workDir, secrets, mask, env, own, out, result)
 	if cause := context.Cause(jobCtx); errors.Is(cause, executor.ErrJobStopped) || ctx.Err() != nil {
 		if c.Interrupted(ctx, jobID, cause) {
 			return failed(executor.ErrInterrupted)
@@ -154,8 +155,9 @@ func run(ctx context.Context, c *executor.Client, jobID string, arts *runnercont
 	return Result{Status: "completed"}, result
 }
 
-// runKind runs the step of the work item's kind.
-func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runnercontract.WorkItemArtifacts, cl *cloner, workDir string, secrets *executor.SecretDir, mask *outputmask.Mask, env []string, out io.Writer, result *runnercontract.WorkResult) error {
+// runKind runs the step of the work item's kind. env is the environment its programs run in, and own the
+// part of it that this execution set itself.
+func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runnercontract.WorkItemArtifacts, cl *cloner, workDir string, secrets *executor.SecretDir, mask *outputmask.Mask, env, own []string, out io.Writer, result *runnercontract.WorkResult) error {
 	repo := filepath.Join(workDir, "repo")
 	cloneInto := func() error {
 		_, _ = fmt.Fprintf(out, "Cloning %s (branch %s)\n", arts.Clone.URL, branchOf(arts.Clone))
@@ -220,6 +222,14 @@ func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runner
 		if err != nil {
 			return err
 		}
+		if arts.Inventory != nil {
+			credentials, err := credentialEnv(ctx, cl, arts, repo, file, secrets, mask)
+			if err != nil {
+				return err
+			}
+			isolated := append(ansible.IsolatedEnv(), own...)
+			return parseInventoryFile(ctx, arts, file, InventoryCommandEnv(isolated, credentials), out, result)
+		}
 		content, err := os.ReadFile(file) //nolint:gosec // G304: a file of this work item's own clone
 		if err != nil {
 			return fmt.Errorf("reading the inventory file: %w", err)
@@ -230,8 +240,7 @@ func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runner
 		if sub := azureSubscription(file, arts.AzureBindingSubscriptionID, arts.AzureSubscriptionID); sub != "" {
 			credentials = append(credentials, "AZURE_SUBSCRIPTION_ID="+sub)
 		}
-		_, _ = fmt.Fprintf(out, "Parsing %s @ %s\n$ ansible-inventory -i %s --list --export\n\n", arts.InventoryPath, result.Commit, arts.InventoryPath)
-		return inventory(ctx, []string{"-i", file, "--list", "--export"}, InventoryCommandEnv(env, credentials), out, result)
+		return parseInventoryFile(ctx, arts, file, InventoryCommandEnv(env, credentials), out, result)
 	case models.WorkItemConstructedRebuild, models.WorkItemDynamicSourceSync:
 		if arts.Inventory == nil {
 			return errors.New("the work item carries no inventory command")
@@ -244,6 +253,12 @@ func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runner
 		return inventory(ctx, args, InventoryCommandEnv(env, credentials), out, result)
 	}
 	return fmt.Errorf("work item kind %q is not supported", arts.Kind)
+}
+
+// parseInventoryFile runs ansible-inventory on the repository's inventory file.
+func parseInventoryFile(ctx context.Context, arts *runnercontract.WorkItemArtifacts, file string, env []string, out io.Writer, result *runnercontract.WorkResult) error {
+	_, _ = fmt.Fprintf(out, "Parsing %s @ %s\n$ ansible-inventory -i %s --list --export\n\n", arts.InventoryPath, result.Commit, arts.InventoryPath)
+	return inventory(ctx, []string{"-i", file, "--list", "--export"}, env, out, result)
 }
 
 // inventory runs ansible-inventory and records its output and diagnostics in result.

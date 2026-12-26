@@ -3,6 +3,8 @@
 package launcher
 
 import (
+	"context"
+	"errors"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -118,5 +120,86 @@ func TestWatch_ReportsATimeoutBeforeStopping(t *testing.T) {
 	eventually(t, "the ordinary failure reported", func() bool { return len(api.reports(failing)) > 0 })
 	if r := api.reports(failing)[0]; r.TimedOut || r.TimeoutPhase != "" {
 		t.Errorf("a failure before the deadline was reported with timed_out %t and phase %q", r.TimedOut, r.TimeoutPhase)
+	}
+}
+
+// heldDriver accepts a stop and lets the placement run on until the test ends it.
+type heldDriver struct{ *fakeDriver }
+
+func (d heldDriver) Kill(_ context.Context, p driver.Placement, _ time.Duration) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.killed = append(d.killed, p.Labels[driver.LabelJob])
+	return driver.ErrStopUnconfirmed
+}
+
+// The report of a job's time limit comes before the job stops, so it is no proof of the stop. When the
+// executor is killed before it can report itself, the launcher reports the stop, once the placement has
+// ended and without the marks of a timeout.
+func TestWatch_ReportsTheStopAfterATimeout(t *testing.T) {
+	const job = "job-held"
+	api := newFakeAPI(t, runnercontract.CapabilityJobToken, runnercontract.CapabilityClaimRecovery)
+	api.timeouts = map[string]int{job: 1}
+	d := heldDriver{newFakeDriver("container")}
+	l := New(testConfig(api), d)
+	l.goos = "linux"
+	api.offer(runnercontract.PendingJob{JobID: job, JobType: "ansible_job"})
+
+	runLauncher(t, l)
+	eventually(t, "the job placed", func() bool { return len(d.placements()) == 1 })
+	api.mu.Lock()
+	api.statuses[job] = "deleted"
+	api.mu.Unlock()
+	eventually(t, "the timeout reported", func() bool { return len(api.reports(job)) > 0 })
+	time.Sleep(300 * time.Millisecond) // several status checks and stops
+	if reports := api.reports(job); len(reports) != 1 || !reports[0].TimedOut {
+		t.Fatalf("the launcher reported %+v while the job still ran, want the timeout alone", reports)
+	}
+	d.end(job, 137)
+	eventually(t, "the placement removed", func() bool { _, ok := d.removal(job); return ok })
+	reports := api.reports(job)
+	if len(reports) != 2 || reports[1].TimedOut || reports[1].TimeoutPhase != "" || reports[1].Status != "failed" {
+		t.Errorf("the launcher reported %+v, want the stop after the timeout", reports)
+	}
+}
+
+// A placement of a deleted job whose end nobody confirmed is not reported as stopped.
+func TestWatch_ReportsNoStopItCannotConfirm(t *testing.T) {
+	const job = "job-lost"
+	api := newFakeAPI(t, runnercontract.CapabilityJobToken, runnercontract.CapabilityClaimRecovery)
+	d := &lostWaitDriver{fakeDriver: newFakeDriver("container"), lost: make(chan struct{})}
+	l := New(testConfig(api), d)
+	l.goos = "linux"
+	api.offer(runnercontract.PendingJob{JobID: job, JobType: "ansible_job"})
+
+	runLauncher(t, l)
+	eventually(t, "the job placed", func() bool { return len(d.placements()) == 1 })
+	api.mu.Lock()
+	api.statuses[job] = "deleted"
+	api.mu.Unlock()
+	eventually(t, "the job stopped", func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return slices.Contains(d.killed, job)
+	})
+	close(d.lost)
+	eventually(t, "the placement removed", func() bool { _, ok := d.removal(job); return ok })
+	if reports := api.reports(job); len(reports) != 0 {
+		t.Errorf("the launcher reported %+v for a placement it lost sight of", reports)
+	}
+}
+
+// lostWaitDriver fails its waits once the test says so.
+type lostWaitDriver struct {
+	*fakeDriver
+	lost chan struct{}
+}
+
+func (d *lostWaitDriver) Wait(ctx context.Context, _ driver.Placement) (driver.Exit, error) {
+	select {
+	case <-d.lost:
+		return driver.Exit{}, errors.New("the engine refused the wait")
+	case <-ctx.Done():
+		return driver.Exit{}, ctx.Err()
 	}
 }

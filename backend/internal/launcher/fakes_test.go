@@ -39,6 +39,7 @@ type fakeAPI struct {
 	caches           map[string]*runnercontract.CacheDescriptor // a job's descriptor in its token
 	images           map[string]*runnercontract.JobImage        // a job's run image in its token
 	identities       map[string]*runnercontract.Identity        // a job's identity binding in its token
+	isolated         map[string]bool                            // a job whose token requires isolation
 	pullCreds        map[string]runnercontract.PullCredential   // by run image ID, served by GET /runner/jobs/:id/pull-credential
 	cacheObjects     map[string][]byte                          // GET /runner/cache: org/kind/sha -> body
 	cacheFetches     []string
@@ -57,6 +58,8 @@ type fakeAPI struct {
 	drain            bool     // the heartbeat answers Drain, as after POST /runners/:id/actions/drain
 	reapRunners      []string // the heartbeat names these lost runners of the pool for reaping
 	heartbeats       int
+	// free is the capacity the last heartbeat reported.
+	free int
 	// keepOffering offers the same work again, as the API does until it is claimed.
 	keepOffering bool
 	// onStart runs when a job is claimed (POST /start), before the claim is answered.
@@ -116,6 +119,7 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.heartbeats++
 		var req runnercontract.HeartbeatRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		f.free = req.AvailableCapacity
 		var out []runnercontract.PendingJob
 		if req.AvailableCapacity > 0 {
 			n := min(req.AvailableCapacity, len(f.offers))
@@ -252,7 +256,7 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.tokens = append(f.tokens, jobOf(path))
-		writeJSON(runnercontract.JobToken{Token: "swj-" + jobOf(path), JobID: jobOf(path), Attempt: claim.Attempt, Phase: claim.Phase, RunType: claim.RunType, ContractVersion: runnercontract.Version, TimeoutSeconds: f.timeouts[jobOf(path)], Pool: f.pools[jobOf(path)], Cache: f.caches[jobOf(path)], Image: f.images[jobOf(path)], Identity: f.identities[jobOf(path)]})
+		writeJSON(runnercontract.JobToken{Token: "swj-" + jobOf(path), JobID: jobOf(path), Attempt: claim.Attempt, Phase: claim.Phase, RunType: claim.RunType, ContractVersion: runnercontract.Version, TimeoutSeconds: f.timeouts[jobOf(path)], Pool: f.pools[jobOf(path)], Cache: f.caches[jobOf(path)], Image: f.images[jobOf(path)], Identity: f.identities[jobOf(path)], RequiresIsolation: f.isolated[jobOf(path)]})
 	case strings.HasSuffix(path, "/status"):
 		status := f.statuses[jobOf(path)]
 		if status == "" {
@@ -292,6 +296,15 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		f.completions[jobOf(path)] = append(f.completions[jobOf(path)], req)
 		f.failedBy[jobOf(path)] = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if f.statuses[jobOf(path)] == "deleted" {
+			// What the API answers for a run or a job whose row is gone (writeRunnerJobReadError).
+			w.Header().Set("Content-Type", "application/vnd.api+json")
+			w.WriteHeader(http.StatusNotFound)
+			writeJSON(map[string]any{"errors": []map[string]string{{
+				"status": "404", "code": runnercontract.ErrorCodeJobDeleted, "title": "Job not found", "detail": "the job no longer exists",
+			}}})
+			return
+		}
 		writeJSON(map[string]string{"status": "ok"})
 	default:
 		http.NotFound(w, r)

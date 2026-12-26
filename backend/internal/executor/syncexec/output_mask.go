@@ -19,6 +19,9 @@ func newSyncMask(arts *runnercontract.WorkItemArtifacts) *outputmask.Mask {
 		for _, content := range cmd.Files {
 			m.AddFile(content)
 		}
+		if cmd.CredentialType != "" {
+			m.AddSecrets(cmd.CredentialSecrets()...)
+		}
 	}
 	return m
 }

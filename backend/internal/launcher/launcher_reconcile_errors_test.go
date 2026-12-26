@@ -527,6 +527,82 @@ func TestReconcileRecovery_RequiresExplicitStatusStop(t *testing.T) {
 	}
 }
 
+// restartedAnsiblePlacement is the placement of an Ansible job that a restarted launcher finds.
+func restartedAnsiblePlacement() driver.Placement {
+	return driver.Placement{ID: "surviving-play", Labels: map[string]string{
+		driver.LabelManaged: "true", driver.LabelRunner: "runner-1", driver.LabelJob: "job-recovery",
+		driver.LabelKind: "ansible", driver.LabelAttempt: "2",
+	}}
+}
+
+// lostNodeDriver ends every wait without a node's confirmation.
+type lostNodeDriver struct{ *fakeDriver }
+
+func (d lostNodeDriver) Wait(context.Context, driver.Placement) (driver.Exit, error) {
+	return driver.Exit{Code: exitStopped, Reason: driver.LostNodeReason}, nil
+}
+
+// A restarted launcher that finds the placement of a job deleted or canceled meanwhile reports that it
+// stopped, after it has: the executor may have been killed before it could, and a workflow run waits.
+func TestReconcileRecovery_ReportsTheStopOfAnEndedJob(t *testing.T) {
+	for _, tt := range []struct {
+		name, status, code string
+		http               int
+		lostNode           bool
+		want               int
+	}{
+		{name: "deleted", http: http.StatusNotFound, code: runnercontract.ErrorCodeJobDeleted, want: 1},
+		{name: "canceled", http: http.StatusOK, status: "canceled", want: 1},
+		{name: "deleted, its node lost", http: http.StatusNotFound, code: runnercontract.ErrorCodeJobDeleted, lostNode: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				api := newReconciliationAPI()
+				api.claims = []runnercontract.ActiveClaim{}
+				api.base.jobOffers = []runnercontract.PendingJob{}
+				d := newFakeDriver("container")
+				d.reattach = true
+				d.listed = []driver.Placement{restartedAnsiblePlacement()}
+				var placementDriver driver.Driver = d
+				if tt.lostNode {
+					placementDriver = lostNodeDriver{d}
+				}
+				var keys []string
+				stopped := false
+				launcher, cancel, done := startReconciliationLauncher(t, api, placementDriver, func(l *Launcher) {
+					l.client.http.Transport = claimRecoveryRoundTrip(func(request *http.Request) (*http.Response, error) {
+						if strings.HasSuffix(request.URL.Path, "/status") {
+							if tt.http == http.StatusOK {
+								return recoveryResponse(request, tt.http, map[string]string{"status": tt.status})
+							}
+							return recoveryResponse(request, tt.http, map[string]any{"errors": []map[string]string{{"code": tt.code}}})
+						}
+						if strings.HasSuffix(request.URL.Path, "/complete") {
+							d.mu.Lock()
+							stopped = len(d.killed) == 1
+							d.mu.Unlock()
+							keys = append(keys, request.Header.Get("Authorization"))
+						}
+						return api.roundTrip(request)
+					})
+				})
+				defer finishRecoveryLauncher(t, d, cancel, done)
+				time.Sleep(30 * time.Second)
+				synctest.Wait()
+				api.base.mu.Lock()
+				defer api.base.mu.Unlock()
+				reports := api.base.failed
+				if len(reports) != tt.want || launcher.running() != 0 {
+					t.Fatalf("the launcher reported %+v and still runs %d, want %d reports and none", reports, launcher.running(), tt.want)
+				}
+				if tt.want == 1 && (reports[0].Attempt != 2 || reports[0].Status != "failed" || keys[0] != "Bearer runner-token" || !stopped) {
+					t.Errorf("the launcher reported %+v with %q, after the stop %t; want attempt 2 with its own key", reports[0], keys[0], stopped)
+				}
+			})
+		})
+	}
+}
+
 func TestReconcileRecovery_LateReservationInheritsHardDrain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		d := newFakeDriver("container")
@@ -587,7 +663,7 @@ func TestReconcileRecovery_SettledOriginalClaimReleasesItsPlacement(t *testing.T
 						}
 						mu.Lock()
 						probes++
-						bound = bound && expected.Attempt == 3 && expected.Phase == "apply" && expected.RunType == "apply-destroy"
+						bound = bound && expected.Attempt == 3 && expected.Phase == "apply" && expected.RunType == "apply-destroy" && expected.Placed
 						mu.Unlock()
 						if scenario.status == http.StatusOK {
 							return recoveryResponse(request, http.StatusOK, runnercontract.JobToken{JobID: "run-recovery", Attempt: 3, Phase: "apply", RunType: "apply-destroy", Token: "unmatched-original-token", ContractVersion: runnercontract.Version})
