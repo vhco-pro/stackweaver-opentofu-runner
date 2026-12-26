@@ -493,6 +493,14 @@ func playEnv(ctx context.Context, arts *runnercontract.AnsibleArtifacts, secretD
 		"ANSIBLE_SSH_ARGS="+SSHArgs(),
 		"ANSIBLE_RETRY_FILES_ENABLED=false",
 	)
+	// A job's Kerberos tickets stay in its own secret directory, never in the shared /tmp and never in
+	// a cache of the launcher or the image. PSRP reads this cache, and so does a play that runs kinit;
+	// the ticket the winrm connection gets for itself goes into a temporary cache of its own.
+	kerberosCache := filepath.Join(secretDir, "krb5cc")
+	if err := os.MkdirAll(kerberosCache, 0o700); err != nil {
+		return nil, vault, "Failed to create the Kerberos ticket cache: " + err.Error()
+	}
+	env = append(env, "KRB5CCNAME=DIR:"+kerberosCache)
 	// Ansible writes under its home and its temporary directory on the machine it runs on. The
 	// platform image points its home under the writable /tmp; an execution environment may leave
 	// both at its user's home on the read-only root filesystem, so the job gets its own unless the
