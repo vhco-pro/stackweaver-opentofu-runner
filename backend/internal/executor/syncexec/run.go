@@ -136,7 +136,14 @@ func run(ctx context.Context, c *executor.Client, jobID string, arts *runnercont
 			return failed(fmt.Errorf("locating the askpass helper: %w", err))
 		}
 	}
-	cl := &cloner{askpass: askpass, ssh: "ssh", env: env, secretDir: secrets.Dir()}
+	cl := &cloner{
+		askpass: askpass, ssh: "ssh", env: env, secretDir: secrets.Dir(), budget: newCheckoutBudget(arts.Kind),
+		submoduleToken: func(ctx context.Context, host, repository string) (runnercontract.SubmoduleToken, error) {
+			token, err := c.SubmoduleToken(ctx, jobID, host, repository)
+			mask.Add(token.Token)
+			return token, err
+		},
+	}
 
 	err = runKind(jobCtx, c, jobID, arts, cl, workDir, secrets, mask, env, own, out, result)
 	if cause := context.Cause(jobCtx); errors.Is(cause, executor.ErrJobStopped) || ctx.Err() != nil {
@@ -159,14 +166,23 @@ func run(ctx context.Context, c *executor.Client, jobID string, arts *runnercont
 // part of it that this execution set itself.
 func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runnercontract.WorkItemArtifacts, cl *cloner, workDir string, secrets *executor.SecretDir, mask *outputmask.Mask, env, own []string, out io.Writer, result *runnercontract.WorkResult) error {
 	repo := filepath.Join(workDir, "repo")
+	var manifest runnercontract.CaptureManifest
+	upload := func(data []byte, pointers int) error {
+		reportLFSPointers(out, pointers)
+		manifest.LFSPointerCount = pointers
+		return c.UploadSnapshot(ctx, jobID, result.Commit, manifest, data)
+	}
 	cloneInto := func() error {
 		_, _ = fmt.Fprintf(out, "Cloning %s (branch %s)\n", arts.Clone.URL, branchOf(arts.Clone))
-		commit, err := cl.clone(ctx, arts.Clone, repo, out)
+		commit, tree, err := cl.cloneTree(ctx, arts.Clone, repo, out)
 		if err != nil {
 			return err
 		}
 		result.Commit = commit
-		return nil
+		if arts.Clone.Submodules {
+			manifest.Submodules, err = cl.cloneSubmodules(ctx, arts.Clone, repo, tree, out)
+		}
+		return err
 	}
 	switch arts.Kind {
 	case models.WorkItemPlaybookSnapshot:
@@ -177,7 +193,7 @@ func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runner
 			return err
 		}
 		// The subject and author only describe the commit: a capture without them still runs.
-		if subject, author, err := describeCommit(ctx, repo, env); err != nil {
+		if subject, author, err := describeCommit(ctx, repo, cl.gitEnv()); err != nil {
 			_, _ = fmt.Fprintf(out, "%v\n", err)
 		} else {
 			result.CommitSubject, result.CommitAuthor = subject, author
@@ -189,12 +205,12 @@ func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runner
 		if err := checkPlaybookFile(repo, playbook); err != nil {
 			return err
 		}
-		data, err := BuildPlaybookSnapshot(ctx, repo)
+		data, pointers, err := BuildPlaybookSnapshot(ctx, repo)
 		if err != nil {
 			return fmt.Errorf("building the playbook snapshot: %w", err)
 		}
 		_, _ = fmt.Fprintf(out, "Captured %s at %s (%d bytes)\n", arts.PlaybookPath, result.Commit, len(data))
-		return c.UploadSnapshot(ctx, jobID, result.Commit, data)
+		return upload(data, pointers)
 	case models.WorkItemConfigurationSnapshot, models.WorkItemModuleTagSnapshot:
 		// The run's configuration: the repository at the requested commit or the branch head,
 		// without its .git; the run's working directory is applied by the OpenTofu executor. A
@@ -205,12 +221,12 @@ func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runner
 		if err := cloneInto(); err != nil {
 			return err
 		}
-		data, err := captureTree(ctx, repo, arts.Kind, out)
+		data, pointers, err := captureTree(ctx, repo, arts.Kind, out)
 		if err != nil {
 			return fmt.Errorf("archiving the configuration: %w", err)
 		}
 		_, _ = fmt.Fprintf(out, "Captured the configuration at %s (%d bytes)\n", result.Commit, len(data))
-		return c.UploadSnapshot(ctx, jobID, result.Commit, data)
+		return upload(data, pointers)
 	case models.WorkItemInventoryFileSync:
 		if arts.Clone == nil {
 			return errors.New("the work item names no repository")
@@ -222,6 +238,11 @@ func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runner
 		if err != nil {
 			return err
 		}
+		if manifest.LFSPointerCount, err = inventoryPointers(ctx, repo, arts.InventoryPath); err != nil {
+			return err
+		}
+		reportLFSPointers(out, manifest.LFSPointerCount)
+		result.Manifest = &manifest
 		if arts.Inventory != nil {
 			credentials, err := credentialEnv(ctx, cl, arts, repo, file, secrets, mask)
 			if err != nil {

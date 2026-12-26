@@ -26,7 +26,7 @@ import (
 func treeFiles(t *testing.T, repo, kind string) (files map[string]string, output string) {
 	t.Helper()
 	var out strings.Builder
-	data, err := captureTree(t.Context(), repo, kind, &out)
+	data, _, err := captureTree(t.Context(), repo, kind, &out)
 	if err != nil {
 		t.Fatalf("captureTree: %v", err)
 	}
@@ -194,7 +194,7 @@ func TestCaptureTree_BoundsWhatLinksRepeat(t *testing.T) {
 				symlink(t, repo, dir+"/a", below)
 				symlink(t, repo, dir+"/b", below)
 			}
-			_, err := captureTree(t.Context(), repo, models.WorkItemConfigurationSnapshot, io.Discard)
+			_, _, err := captureTree(t.Context(), repo, models.WorkItemConfigurationSnapshot, io.Discard)
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Errorf("captureTree() = %v, want an error mentioning %q", err, tt.want)
 			}
@@ -212,7 +212,7 @@ func TestCaptureTree_BoundsWhatLinksRepeat(t *testing.T) {
 			symlink(t, repo, "again/"+strconv.Itoa(i), "../dead")
 		}
 		var out strings.Builder
-		_, err := captureTree(t.Context(), repo, models.WorkItemConfigurationSnapshot, &out)
+		_, _, err := captureTree(t.Context(), repo, models.WorkItemConfigurationSnapshot, &out)
 		if err == nil || !strings.Contains(err.Error(), "more than 20 files and directories") {
 			t.Errorf("captureTree() = %v, want the entry limit", err)
 		}
@@ -240,7 +240,7 @@ func TestCaptureTree_StopsWithItsWorkItem(t *testing.T) {
 	writeFile(t, repo, "main.tf", "# main")
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := captureTree(ctx, repo, models.WorkItemConfigurationSnapshot, io.Discard); !errors.Is(err, context.Canceled) {
+	if _, _, err := captureTree(ctx, repo, models.WorkItemConfigurationSnapshot, io.Discard); !errors.Is(err, context.Canceled) {
 		t.Errorf("a cancelled capture = %v, want context.Canceled", err)
 	}
 }

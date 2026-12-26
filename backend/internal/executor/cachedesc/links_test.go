@@ -7,9 +7,14 @@ import (
 	"bytes"
 	"compress/gzip"
 	"errors"
+	"io"
+	"io/fs"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/michielvha/stackweaver/backend/internal/executor"
 )
 
 // linkArchive packs links, in order as name and target, before one file.
@@ -91,28 +96,106 @@ func TestReadSnapshotFiles_LinksAreBounded(t *testing.T) {
 	}
 }
 
-// A cache descriptor reads a snapshot's requirements files up to a bound on what the archive unpacks
-// to, not on its compressed size.
-func TestReadSnapshotFiles_StopsAtTheUnpackedLimit(t *testing.T) {
+// largeArchive packs a first file of one byte, one that unpacks to MaxSnapshotBytes and a last file.
+func largeArchive(t *testing.T, first, last string) []byte {
+	t.Helper()
 	var buf bytes.Buffer
 	gz, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
 	if err != nil {
 		t.Fatal(err)
 	}
 	tw := tar.NewWriter(gz)
-	if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: "data", Mode: 0o644, Size: MaxSnapshotBytes}); err != nil {
-		t.Fatal(err)
-	}
-	zeros := make([]byte, 1<<20)
-	for range MaxSnapshotBytes / len(zeros) {
-		if _, err := tw.Write(zeros); err != nil {
+	write := func(name string, size int64) {
+		t.Helper()
+		if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: name, Mode: 0o644, Size: size}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.CopyN(tw, zeros{}, size); err != nil {
 			t.Fatal(err)
 		}
 	}
+	write(first, 1)
+	write("data", MaxSnapshotBytes)
+	write(last, 1)
 	if err := errors.Join(tw.Close(), gz.Close()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ReadSnapshotFiles(bytes.NewReader(buf.Bytes()), []string{"requirements.yml"}, 10); !errors.Is(err, ErrSnapshotTooLarge) {
-		t.Errorf("a %d byte archive that unpacks to more than %d bytes: %v, want ErrSnapshotTooLarge", buf.Len(), MaxSnapshotBytes, err)
+	return buf.Bytes()
+}
+
+type zeros struct{}
+
+func (zeros) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+// A cache descriptor reads an archive up to a bound on what it unpacks to, not on its compressed size.
+func TestReadFiles_StopAtTheUnpackedLimit(t *testing.T) {
+	data := largeArchive(t, "first", "last")
+	for name, read := range map[string]func(io.Reader, []string, int64) (map[string][]byte, error){
+		"a snapshot": ReadSnapshotFiles, "a configuration": ReadFromTarGz,
+	} {
+		if _, err := read(bytes.NewReader(data), []string{"last", "none"}, 10); !errors.Is(err, ErrSnapshotTooLarge) {
+			t.Errorf("%s of %d bytes that unpacks to more than %d: %v, want ErrSnapshotTooLarge", name, len(data), MaxSnapshotBytes, err)
+		}
+	}
+}
+
+// A snapshot holds each path once, so what it holds behind its named files counts against no bound.
+func TestReadSnapshotFiles_StopAtTheLastNamedFile(t *testing.T) {
+	data := largeArchive(t, "first", "last")
+	files, err := ReadSnapshotFiles(bytes.NewReader(data), []string{"first"}, 10)
+	if err != nil || len(files["first"]) != 1 {
+		t.Errorf("ReadSnapshotFiles() = %v, %v; want the file", files, err)
+	}
+	if _, err := ReadFromTarGz(bytes.NewReader(data), []string{"first"}, 10); !errors.Is(err, ErrSnapshotTooLarge) {
+		t.Errorf("ReadFromTarGz() = %v, want ErrSnapshotTooLarge: a later entry may replace the file", err)
+	}
+}
+
+// An uploaded configuration may hold a path more than once. The last entry counts, as it does for the run
+// that extracts the archive, also when an earlier one is too large to read.
+func TestReadFromTarGz_TheLastEntryCounts(t *testing.T) {
+	archive := func(contents ...string) []byte {
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gz)
+		for i, content := range contents {
+			name := LockFileName
+			if i%2 == 1 {
+				name = "./" + name
+			}
+			if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: name, Mode: 0o644, Size: int64(len(content))}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(tw, content); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := errors.Join(tw.Close(), gz.Close()); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	const tooLarge = "more than ten bytes"
+	for name, contents := range map[string][]string{
+		"twice": {"old", "new"}, "three times": {"old", "older", "new"}, "after one that is too large": {tooLarge, "new"},
+	} {
+		data := archive(contents...)
+		files, err := ReadFromTarGz(bytes.NewReader(data), []string{LockFileName}, 10)
+		if err != nil || string(files[LockFileName]) != "new" {
+			t.Errorf("%s: ReadFromTarGz() = %q, %v; want the last entry", name, files[LockFileName], err)
+		}
+		dir := t.TempDir()
+		if err := executor.ExtractTarGz(bytes.NewReader(data), dir); err != nil {
+			t.Fatal(err)
+		}
+		if extracted, err := fs.ReadFile(os.DirFS(dir), LockFileName); err != nil || string(extracted) != "new" {
+			t.Errorf("%s: the run gets %q, %v; want the last entry", name, extracted, err)
+		}
+	}
+	if _, err := ReadFromTarGz(bytes.NewReader(archive("new", tooLarge)), []string{LockFileName}, 10); !errors.Is(err, ErrFileTooLarge) {
+		t.Errorf("a last entry that is too large: %v, want ErrFileTooLarge", err)
 	}
 }

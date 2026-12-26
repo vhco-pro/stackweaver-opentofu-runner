@@ -39,22 +39,25 @@ var linkedLimits = struct {
 // out names it: one that leads outside the repository, to nothing, or back to a directory it is in.
 // So is a module's link to a file the registry does not publish, which would publish it under another
 // name.
-func captureTree(ctx context.Context, root, kind string, out io.Writer) ([]byte, error) {
+//
+// A configuration over executor.ExtractLimits, which no run could unpack, is refused. captureTree also
+// returns how many of the repository's archived files are Git LFS pointers.
+func captureTree(ctx context.Context, root, kind string, out io.Writer) (archive []byte, pointers int, err error) {
 	repo, err := os.OpenRoot(root)
 	if err != nil {
-		return nil, fmt.Errorf("opening the repository: %w", err)
+		return nil, 0, fmt.Errorf("opening the repository: %w", err)
 	}
 	defer func() { _ = repo.Close() }()
 	buf := boundedBuffer{limit: archiveLimits.repository}
 	gz := gzip.NewWriter(&buf)
 	t := tree{repo: newRepoPaths(repo), module: kind == models.WorkItemModuleTagSnapshot, tar: tar.NewWriter(gz), out: out}
 	if err := t.addDir(ctx, ".", ".", nil, false); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if err := errors.Join(t.tar.Close(), gz.Close()); err != nil {
-		return nil, fmt.Errorf("writing the archive: %w", err)
+		return nil, 0, fmt.Errorf("writing the archive: %w", err)
 	}
-	return buf.Bytes(), nil
+	return buf.Bytes(), int(t.pointers), nil
 }
 
 // tree writes a repository's files and directories to an archive.
@@ -63,6 +66,10 @@ type tree struct {
 	module bool
 	tar    *tar.Writer
 	out    io.Writer
+
+	pointers lfsPointers
+	entries  int
+	bytes    int64
 
 	linkedEntries int
 	linkedBytes   int64
@@ -130,6 +137,15 @@ func (t *tree) add(ctx context.Context, real, name string, above []string, linke
 		if t.linkedBytes += info.Size(); t.linkedBytes > linkedLimits.bytes {
 			return fmt.Errorf("the repository's symbolic links lead to more than %d bytes", linkedLimits.bytes)
 		}
+	}
+	if !t.module {
+		t.entries++
+		if err := errors.Join(checkFile(name, info, &t.bytes), checkEntryCount(t.entries)); err != nil {
+			return err
+		}
+	}
+	if err := t.pointers.look(t.repo.root, real, info); err != nil {
+		return fmt.Errorf("reading %s: %w", name, err)
 	}
 	if err := writeEntry(t.tar, t.repo.root, real, name, info); err != nil {
 		return fmt.Errorf("writing %s to the archive: %w", name, err)

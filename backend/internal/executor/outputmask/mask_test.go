@@ -2,7 +2,11 @@
 
 package outputmask
 
-import "testing"
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
 
 // An older Ansible wraps an error at the width of a terminal, at a space, at a hyphen or inside a
 // long word.
@@ -68,5 +72,56 @@ func TestMask_AddInventory(t *testing.T) {
 				t.Errorf("Text(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
+	}
+}
+
+// Holds finds what Line would hide, the values too short to be masked, and both in a name, which Line leaves.
+func TestHolds(t *testing.T) {
+	m := &Mask{}
+	m.Add("hunter-2", "90210417", "line one of it\nline two of it", "q7", " 42 ", "TRUE", "")
+	for text, want := range map[string][2]bool{
+		`{"a":"x"}`:                          {},
+		`{"a":[1,false,null,{"b":"plain"}]}`: {},
+		`{"a":"hunter-2"}`:                   {true, false},
+		`{"a":[{"b":"say hunter-2 now"}]}`:   {true, false},
+		`{"hunter-2":1}`:                     {false, true},
+		`{"a":{"x hunter-2":1}}`:             {false, true},
+		`{"a":[{"hunter-2":"hunter-2"}]}`:    {true, true},
+		`{"a":90210417}`:                     {true, false},
+		`{"a":190210417}`:                    {},
+		`{"a":"line two of it"}`:             {true, false},
+		`{"a":"q7"}`:                         {true, false},
+		`{"a":"is q7."}`:                     {true, false},
+		`{"user-q7":1}`:                      {false, true},
+		`{"q7_user":1}`:                      {false, true},
+		`{"q7":1}`:                           {false, true},
+		`{"xq7 q7x q7":1}`:                   {false, true},
+		`{"userq7":1}`:                       {false, true},
+		`{"q7é":1}`:                          {false, true},
+		`{"sha42":1}`:                        {false, true},
+		`{"a":[{"4200":2}]}`:                 {false, true},
+		`{"port 42":1}`:                      {false, true},
+		`{"CONSTRUED":1}`:                    {false, true},
+		`{"is.TRUE":1}`:                      {false, true},
+		`{"xhunter-2x":1}`:                   {false, true},
+		`{"a":42}`:                           {true, false},
+		`{"a":142}`:                          {},
+		`{"a":true}`:                         {true, false},
+	} {
+		decoder := json.NewDecoder(strings.NewReader(text))
+		decoder.UseNumber()
+		var value any
+		if err := decoder.Decode(&value); err != nil {
+			t.Fatal(err)
+		}
+		if inValue, inName := m.Holds(value); inValue != want[0] || inName != want[1] {
+			t.Errorf("Holds(%s) = %t, %t, want %t", text, inValue, inName, want)
+		}
+	}
+	if line := "q7 is 42 or TRUE"; m.Text(line) != line {
+		t.Errorf("the output hides a value too short for it: %s", m.Text(line))
+	}
+	if inValue, inName := (*Mask)(nil).Holds("hunter-2"); inValue || inName {
+		t.Error("a nil mask holds a secret")
 	}
 }

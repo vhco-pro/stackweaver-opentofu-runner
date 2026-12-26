@@ -5,10 +5,12 @@ package syncexec
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,12 +57,14 @@ func AskpassMain(args []string) int {
 	return 0
 }
 
-// askpassServer answers the askpass helper's prompts for one clone: the user name once and the
-// token once. It is the one-shot helper the credential reaches git through.
+// askpassServer answers the askpass helper's prompts for one git command: the user name once and the
+// token once, and only for the host it was started for. It is the one-shot helper the credential
+// reaches git through.
 type askpassServer struct {
 	ln       net.Listener
 	path     string
 	own      string // a directory created for the socket, removed with it
+	host     string // host and port, as git names them in its prompt
 	username string
 	token    string
 
@@ -72,10 +76,11 @@ type askpassServer struct {
 // maxSocketPath stays under the 108 bytes a unix socket path may have.
 const maxSocketPath = 100
 
-// serveAskpass listens on a socket in dir, which must be the job's private secret directory. A dir
-// whose path is too long for a socket gets a private 0700 directory of its own instead.
-func serveAskpass(ctx context.Context, dir, username, token string) (*askpassServer, error) {
-	path := filepath.Join(dir, "askpass.sock")
+// serveAskpass listens on a socket of its own in dir, which must be the job's private secret
+// directory, and answers with the credential for host. A dir whose path is too long for a socket gets
+// a private 0700 directory of its own instead.
+func serveAskpass(ctx context.Context, dir, host, username, token string) (*askpassServer, error) {
+	path := filepath.Join(dir, "askpass-"+rand.Text()[:12]+".sock")
 	own := ""
 	if len(path) > maxSocketPath {
 		d, err := os.MkdirTemp("", "sw-askpass-")
@@ -95,7 +100,7 @@ func serveAskpass(ctx context.Context, dir, username, token string) (*askpassSer
 		_ = ln.Close()
 		return nil, fmt.Errorf("restricting the askpass socket: %w", err)
 	}
-	s := &askpassServer{ln: ln, path: path, own: own, username: username, token: token, done: make(chan struct{})}
+	s := &askpassServer{ln: ln, path: path, own: own, host: host, username: username, token: token, done: make(chan struct{})}
 	go s.serve()
 	return s, nil
 }
@@ -123,6 +128,9 @@ func (s *askpassServer) answer(conn net.Conn) bool {
 	if err != nil && !errors.Is(err, io.EOF) {
 		return false
 	}
+	if !s.asksForHost(prompt) {
+		return false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	lower := strings.ToLower(prompt)
@@ -135,6 +143,18 @@ func (s *askpassServer) answer(conn net.Conn) bool {
 		_, _ = io.WriteString(conn, s.token)
 	}
 	return s.gavePass && (s.gaveUser || s.username == "")
+}
+
+// asksForHost reports whether git's prompt, "Username for 'https://host': " or "Password for
+// 'https://user@host': ", names the host the credential is for.
+func (s *askpassServer) asksForHost(prompt string) bool {
+	_, rest, ok := strings.Cut(prompt, "'")
+	end := strings.LastIndex(rest, "'")
+	if !ok || end < 0 {
+		return false
+	}
+	u, err := url.Parse(rest[:end])
+	return err == nil && u.Scheme == "https" && strings.EqualFold(u.Host, s.host)
 }
 
 // Close stops answering and removes the socket.

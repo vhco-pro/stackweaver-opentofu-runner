@@ -37,11 +37,11 @@ func TestArchivesStopAtTheAPIsLimit(t *testing.T) {
 
 	for name, capture := range map[string]func(repo string) error{
 		"playbook": func(repo string) error {
-			_, err := BuildPlaybookSnapshot(t.Context(), repo)
+			_, _, err := BuildPlaybookSnapshot(t.Context(), repo)
 			return err
 		},
 		"configuration": func(repo string) error {
-			_, err := captureTree(t.Context(), repo, models.WorkItemConfigurationSnapshot, io.Discard)
+			_, _, err := captureTree(t.Context(), repo, models.WorkItemConfigurationSnapshot, io.Discard)
 			return err
 		},
 	} {
@@ -76,7 +76,7 @@ func TestBuildPlaybookSnapshot_NamesTheLargestFilesOverTheLimit(t *testing.T) {
 	} {
 		writeFile(t, repo, name, string(randomBytes(kib<<10)))
 	}
-	_, err := BuildPlaybookSnapshot(t.Context(), repo)
+	_, _, err := BuildPlaybookSnapshot(t.Context(), repo)
 	const want = "the repository's content is larger than 1 MiB once compressed; its largest files are: " +
 		"roles/web/files/app.tar (700 KiB), docs/video.mp4 (600 KiB), a.iso (500 KiB), z.iso (400 KiB), images/logo.png (300 KiB)"
 	if err == nil || err.Error() != want {
@@ -109,7 +109,7 @@ func TestBuildPlaybookSnapshot_RefusesATreeAJobCannotUnpack(t *testing.T) {
 			executor.ExtractLimits.PerFile, executor.ExtractLimits.Total, executor.ExtractLimits.Entries = tt.perFile, tt.total, tt.entries
 			t.Cleanup(func() { executor.ExtractLimits = old })
 
-			data, err := BuildPlaybookSnapshot(t.Context(), seed(t))
+			data, _, err := BuildPlaybookSnapshot(t.Context(), seed(t))
 			if tt.want != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.want) {
 					t.Errorf("BuildPlaybookSnapshot() = %v, want %q", err, tt.want)

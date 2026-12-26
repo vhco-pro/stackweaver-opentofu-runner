@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode/utf16"
@@ -38,6 +39,8 @@ const (
 type Mask struct {
 	mu    sync.RWMutex
 	forms []string // every form of every value, longest first
+	// short is the values Add leaves visible in the output. Only Holds knows them.
+	short []string
 }
 
 // secretKeys are the ends of the names of variables and settings that hold a secret.
@@ -177,13 +180,24 @@ func (m *Mask) AddEnv(env []string) {
 	}
 }
 
-// Add masks values. One that is a boolean, null or shorter than minMaskedLen stays visible.
+// Add masks values. One that is a boolean, null or shorter than minMaskedLen stays visible, and Holds
+// finds it all the same.
 func (m *Mask) Add(values ...string) {
-	values = slices.DeleteFunc(slices.Clone(values), func(value string) bool {
+	var masked, short []string
+	for _, value := range values {
 		value = strings.TrimSpace(value)
-		return len(value) < minMaskedLen || slices.Contains([]string{"true", "false", "null", "none"}, strings.ToLower(value))
-	})
-	m.AddSecrets(values...)
+		switch {
+		case value == "":
+		case len(value) < minMaskedLen || slices.Contains([]string{"true", "false", "null", "none"}, strings.ToLower(value)):
+			short = append(short, value)
+		default:
+			masked = append(masked, value)
+		}
+	}
+	m.AddSecrets(masked...)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.short = append(m.short, short...)
 }
 
 // AddSecrets masks values that are known to be secrets, whatever their length or text.
@@ -364,6 +378,53 @@ func (m *Mask) value(v any, changed *bool) any {
 		}
 	}
 	return v
+}
+
+// Holds reports whether v, a decoded JSON value with its numbers as they are written, holds one of the
+// values given to the mask, however short, and whether that is in a value, in the name of a member, or both.
+// In a text and in a name it is found anywhere; a number or a boolean has to be the value.
+func (m *Mask) Holds(v any) (inValue, inName bool) {
+	if m == nil {
+		return false, false
+	}
+	add := func(item any) {
+		value, name := m.Holds(item)
+		inValue, inName = inValue || value, inName || name
+	}
+	switch v := v.(type) {
+	case string:
+		return m.holdsText(v), false
+	case json.Number:
+		return m.Text(v.String()) == maskedValue || m.isShort(v.String()), false
+	case bool:
+		return m.isShort(strconv.FormatBool(v)), false
+	case []any:
+		for _, item := range v {
+			add(item)
+		}
+	case map[string]any:
+		for name, item := range v {
+			inName = inName || m.holdsText(name)
+			add(item)
+		}
+	}
+	return inValue, inName
+}
+
+func (m *Mask) holdsText(s string) bool {
+	if m.Text(s) != s {
+		return true
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return slices.ContainsFunc(m.short, func(value string) bool { return strings.Contains(s, value) })
+}
+
+// isShort reports whether s, a number or a boolean, is one of the short values.
+func (m *Mask) isShort(s string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return slices.ContainsFunc(m.short, func(value string) bool { return strings.EqualFold(s, value) })
 }
 
 // LeafTexts lists the strings and numbers a variable's value holds, as Ansible prints them.

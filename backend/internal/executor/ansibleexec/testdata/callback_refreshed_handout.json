@@ -1,0 +1,105 @@
+{
+  "job_id": "00000000-0000-0000-0000-000000000000",
+  "job_type": "ansible_job",
+  "contract_version": 1,
+  "playbook_path": "site.yml",
+  "inventory_content": "{\n  \"all\": {\n    \"children\": {\n      \"web\": null\n    }\n  },\n  \"web\": {\n    \"hosts\": {\n      \"web1\": {\n        \"ansible_host\": \"127.0.0.1\",\n        \"ansible_port\": 2222,\n        \"role\": \"web\"\n      }\n    }\n  }\n}",
+  "extra_vars": {
+    "awx_inventory_id": {
+      "__ansible_unsafe": "00000000-0000-0000-0000-000000000000"
+    },
+    "awx_inventory_name": {
+      "__ansible_unsafe": "agentprep-inv-seeded"
+    },
+    "awx_job_id": {
+      "__ansible_unsafe": "00000000-0000-0000-0000-000000000000"
+    },
+    "awx_job_launch_type": {
+      "__ansible_unsafe": "callback"
+    },
+    "awx_job_template_id": {
+      "__ansible_unsafe": "00000000-0000-0000-0000-000000000000"
+    },
+    "awx_job_template_name": {
+      "__ansible_unsafe": "callback"
+    },
+    "awx_project_revision": {
+      "__ansible_unsafe": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "awx_project_scm_branch": {
+      "__ansible_unsafe": "release"
+    },
+    "stackweaver_inventory_id": {
+      "__ansible_unsafe": "00000000-0000-0000-0000-000000000000"
+    },
+    "stackweaver_inventory_name": {
+      "__ansible_unsafe": "agentprep-inv-seeded"
+    },
+    "stackweaver_job_id": {
+      "__ansible_unsafe": "00000000-0000-0000-0000-000000000000"
+    },
+    "stackweaver_job_launch_type": {
+      "__ansible_unsafe": "callback"
+    },
+    "stackweaver_job_template_id": {
+      "__ansible_unsafe": "00000000-0000-0000-0000-000000000000"
+    },
+    "stackweaver_job_template_name": {
+      "__ansible_unsafe": "callback"
+    },
+    "stackweaver_playbook_id": {
+      "__ansible_unsafe": "00000000-0000-0000-0000-000000000000"
+    },
+    "stackweaver_project_id": {
+      "__ansible_unsafe": "00000000-0000-0000-0000-000000000000"
+    },
+    "stackweaver_project_revision": {
+      "__ansible_unsafe": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "stackweaver_project_scm_branch": {
+      "__ansible_unsafe": "release"
+    },
+    "tower_inventory_id": {
+      "__ansible_unsafe": "00000000-0000-0000-0000-000000000000"
+    },
+    "tower_inventory_name": {
+      "__ansible_unsafe": "agentprep-inv-seeded"
+    },
+    "tower_job_id": {
+      "__ansible_unsafe": "00000000-0000-0000-0000-000000000000"
+    },
+    "tower_job_launch_type": {
+      "__ansible_unsafe": "callback"
+    },
+    "tower_job_template_id": {
+      "__ansible_unsafe": "00000000-0000-0000-0000-000000000000"
+    },
+    "tower_job_template_name": {
+      "__ansible_unsafe": "callback"
+    },
+    "tower_project_revision": {
+      "__ansible_unsafe": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "tower_project_scm_branch": {
+      "__ansible_unsafe": "release"
+    }
+  },
+  "job_config": {
+    "job_type": "run",
+    "verbosity": 0,
+    "forks": 5,
+    "become_enabled": false,
+    "diff_mode": false,
+    "timeout_seconds": 7200,
+    "provisioning_callback": true
+  },
+  "project_id": "00000000-0000-0000-0000-000000000000",
+  "playbook_source": {
+    "mode": "cached",
+    "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "captured_at": "2026-12-26T00:00:00Z",
+    "size_bytes": 0,
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "validator": "\"00000000-0000-0000-0000-000000000000\""
+  }
+}
