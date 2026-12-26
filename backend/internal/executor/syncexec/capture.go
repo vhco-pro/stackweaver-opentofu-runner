@@ -29,32 +29,35 @@ import (
 // what they lead to. A tree over executor.ExtractLimits, which no job could unpack, is refused before
 // anything is archived. Each link leads straight to its final target, so the archive needs no other link
 // to follow it.
-func capturePaths(ctx context.Context, root string, paths []string) ([]byte, error) {
+//
+// It also returns how many of the archive's files are Git LFS pointers.
+func capturePaths(ctx context.Context, root string, paths []string) (archive []byte, pointers int, err error) {
 	repo, err := os.OpenRoot(root)
 	if err != nil {
-		return nil, fmt.Errorf("opening the repository: %w", err)
+		return nil, 0, fmt.Errorf("opening the repository: %w", err)
 	}
 	defer func() { _ = repo.Close() }()
 	c := capture{repo: newRepoPaths(repo), entries: map[string]fs.FileInfo{}, links: map[string]string{}}
 	if err := c.add(ctx, paths); err != nil {
-		return nil, fmt.Errorf("reading the repository: %w", err)
+		return nil, 0, fmt.Errorf("reading the repository: %w", err)
 	}
 	buf := boundedBuffer{limit: archiveLimits.playbook}
 	if err := c.write(ctx, &buf); err != nil {
 		if tooLarge, ok := errors.AsType[archiveTooLargeError](err); ok {
-			return nil, fmt.Errorf("%s; its largest files are: %s", tooLarge.size(), c.largestFiles(5))
+			return nil, 0, fmt.Errorf("%s; its largest files are: %s", tooLarge.size(), c.largestFiles(5))
 		}
-		return nil, fmt.Errorf("writing the archive: %w", err)
+		return nil, 0, fmt.Errorf("writing the archive: %w", err)
 	}
-	return buf.Bytes(), nil
+	return buf.Bytes(), int(c.pointers), nil
 }
 
 // capture is what an archive of a repository will hold.
 type capture struct {
-	repo    *repoPaths
-	entries map[string]fs.FileInfo // files and directories by their real path
-	links   map[string]string      // symbolic links by their real path, to their target's
-	bytes   int64                  // what the files take
+	repo     *repoPaths
+	entries  map[string]fs.FileInfo // files and directories by their real path
+	links    map[string]string      // symbolic links by their real path, to their target's
+	bytes    int64                  // what the files take
+	pointers lfsPointers
 }
 
 // add takes the files and directories at names, whole, and the links that lead to them. One that does
@@ -108,14 +111,8 @@ func (c *capture) add(ctx context.Context, names []string) error {
 // checkLimits counts the entry just taken, and fails when a job could not unpack what the capture
 // holds now.
 func (c *capture) checkLimits(name string, info fs.FileInfo) error {
-	limits := executor.ExtractLimits
-	if info.Mode().IsRegular() {
-		if info.Size() > limits.PerFile {
-			return fmt.Errorf("%s is %s, and the largest file a job can unpack is %s", name, formatSize(info.Size()), formatSize(limits.PerFile))
-		}
-		if c.bytes += info.Size(); c.bytes > limits.Total {
-			return fmt.Errorf("the repository's files are larger than %s in total, which is the most a job can unpack", formatSize(limits.Total))
-		}
+	if err := checkFile(name, info, &c.bytes); err != nil {
+		return err
 	}
 	return c.checkEntries()
 }
@@ -126,6 +123,27 @@ func (c *capture) checkEntries() error {
 	if _, ok := c.entries["."]; ok {
 		entries-- // the root itself is not in the archive
 	}
+	return checkEntryCount(entries)
+}
+
+// checkFile adds a file, or a directory, which takes nothing, to total, and fails when a job could not
+// unpack it or all of them.
+func checkFile(name string, info fs.FileInfo, total *int64) error {
+	limits := executor.ExtractLimits
+	if !info.Mode().IsRegular() {
+		return nil
+	}
+	if info.Size() > limits.PerFile {
+		return fmt.Errorf("%s is %s, and the largest file a job can unpack is %s", name, formatSize(info.Size()), formatSize(limits.PerFile))
+	}
+	if *total += info.Size(); *total > limits.Total {
+		return fmt.Errorf("the repository's files are larger than %s in total, which is the most a job can unpack", formatSize(limits.Total))
+	}
+	return nil
+}
+
+// checkEntryCount fails when a job could not unpack an archive of that many entries.
+func checkEntryCount(entries int) error {
 	if limit := executor.ExtractLimits.Entries; entries > limit {
 		return fmt.Errorf("the repository holds more than %d files, directories and links, which is the most a job can unpack", limit)
 	}
@@ -173,6 +191,9 @@ func (c *capture) write(ctx context.Context, w io.Writer) error {
 		}
 		if name == "." {
 			continue
+		}
+		if err := c.pointers.look(c.repo.root, name, c.entries[name]); err != nil {
+			return err
 		}
 		if err := writeEntry(tw, c.repo.root, name, name, c.entries[name]); err != nil {
 			return err

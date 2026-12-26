@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -187,6 +188,7 @@ type fakeControlPlane struct {
 	snapshotAuth          string
 	snapshotValidators    []string
 	completion            map[string]any // the body of the completion report
+	completionBody        []byte         // the same, as it was sent
 	outputs               []string       // the output lines streamed
 }
 
@@ -244,7 +246,8 @@ func (cp *fakeControlPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_, _ = w.Write([]byte(`{"status":"` + status + `"}`))
 	case strings.HasSuffix(r.URL.Path, "/complete"):
-		_ = json.NewDecoder(r.Body).Decode(&cp.completion)
+		cp.completionBody, _ = io.ReadAll(r.Body)
+		_ = json.Unmarshal(cp.completionBody, &cp.completion)
 	case strings.HasSuffix(r.URL.Path, "/output"):
 		var body struct{ Output string }
 		_ = json.NewDecoder(r.Body).Decode(&body)
@@ -1484,6 +1487,425 @@ func TestExecute_AdHocCheckModeAddsTheFlag(t *testing.T) {
 			}
 			if got := slices.Contains(args, "-D"); got != c.diff {
 				t.Errorf("args %q carry -D: %t, want %t", args, got, c.diff)
+			}
+		})
+	}
+}
+
+// requireAnsiblePlaybook skips a test that needs the real ansible-playbook on a host without it. The
+// job image's run sets REQUIRE_ANSIBLE_GALAXY, where a missing program fails.
+func requireAnsiblePlaybook(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("ansible-playbook"); err != nil {
+		if os.Getenv("REQUIRE_ANSIBLE_GALAXY") != "" {
+			t.Fatalf("finding ansible-playbook: %v", err)
+		}
+		t.Skip("needs ansible-playbook on PATH; run this test binary in the Ansible job image")
+	}
+}
+
+// publishingJob is a job that runs tasks, YAML at the indentation of a play's task list, on localhost.
+func publishingJob(t *testing.T, tasks string) *fakeControlPlane {
+	t.Helper()
+	return publishingJobWith(t, map[string]any{}, tasks)
+}
+
+// publishingJobWith is publishingJob for a job whose artifacts also have members.
+func publishingJobWith(t *testing.T, members map[string]any, tasks string) *fakeControlPlane {
+	t.Helper()
+	members["inventory_content"] = `{"all": {"hosts": {"localhost": {"ansible_connection": "local"}}}}`
+	return nestedPlaybookJob(t, members, map[string]string{"playbooks/x/site.yml": "- hosts: localhost\n  gather_facts: false\n  tasks:\n" + tasks})
+}
+
+// reportedArtifacts are the members of the completion that report what the play published, as sent.
+func reportedArtifacts(t *testing.T, cp *fakeControlPlane) (artifacts string, dropped int) {
+	t.Helper()
+	var body struct {
+		Artifacts        json.RawMessage `json:"artifacts"`
+		ArtifactsDropped int             `json:"artifacts_dropped"`
+	}
+	if err := json.Unmarshal(cp.completionBody, &body); err != nil {
+		t.Fatalf("reading the completion %q: %v", cp.completionBody, err)
+	}
+	return string(body.Artifacts), body.ArtifactsDropped
+}
+
+// setStatsResult is the result a line of the output reports for a set_stats task on localhost, nil for any
+// other line.
+func setStatsResult(line string) map[string]json.RawMessage {
+	var event struct {
+		Event string                                `json:"_event"`
+		Hosts map[string]map[string]json.RawMessage `json:"hosts"`
+	}
+	if json.Unmarshal([]byte(line), &event) != nil || event.Event != "v2_runner_on_ok" || !strings.Contains(string(event.Hosts["localhost"]["action"]), "set_stats") {
+		return nil
+	}
+	return event.Hosts["localhost"]
+}
+
+// TestExecute_CollectsSetStats runs the real set_stats: the completion carries what Ansible aggregated
+// for the run, and publishing puts nothing into the job's events.
+func TestExecute_CollectsSetStats(t *testing.T) {
+	requireAnsiblePlaybook(t)
+	const published = "PUBLISHED-4711"
+	const publish = `    - ansible.builtin.set_stats: {data: {n: 1}}
+    - ansible.builtin.set_stats: {data: {n: 2}, aggregate: true}
+    - ansible.builtin.set_stats: {data: {big: 9007199254740993, nested: {a: [1, {b: true}]}, text: "` + published + `"}}
+    - ansible.builtin.set_stats: {per_host: true, data: {mine: only}}
+`
+	const want = `{"big":9007199254740993,"n":3,"nested":{"a":[1,{"b":true}]},"text":"` + published + `"}`
+	const marked = `    - ansible.builtin.set_stats: {data: {_ansible_no_log: true, token: "` + published + `"}}
+`
+	for _, tt := range []struct {
+		name, tasks, status, want string
+		// tellers is how many lines may hold the published text: the result of the task that published it.
+		tellers int
+	}{
+		{"what Ansible aggregated", publish, "completed", want, 1},
+		{"a play that fails after publishing", publish + "    - ansible.builtin.fail: {}\n", "failed", want, 1},
+		{"a play that publishes nothing", "    - ansible.builtin.debug: {msg: hello}\n", "completed", "", 0},
+		{"marked as not to be logged", marked, "completed", `{"_ansible_no_log":true,"token":"` + published + `"}`, 0},
+		{
+			"marked, in a loop",
+			"    - ansible.builtin.set_stats: {data: {_ansible_no_log: true, token: \"{{ item }}\"}, aggregate: false}\n      loop: [" + published + "]\n",
+			"completed", `{"_ansible_no_log":true,"token":"` + published + `"}`, 0,
+		},
+		{
+			// A play of its own shares the environment, and its publication is not the job's.
+			"a play inside the play",
+			`    - ansible.builtin.copy: {dest: "{{ playbook_dir }}/inner.yml", content: "[{hosts: localhost, gather_facts: false, tasks: [{ansible.builtin.set_stats: {data: {inner: 1}}}]}]"}
+    - ansible.builtin.command: {cmd: "ansible-playbook -i localhost, -c local {{ playbook_dir }}/inner.yml"}
+`,
+			"completed", "", 0,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cp := publishingJob(t, tt.tasks)
+			if run := runJob(t, cp, Options{}); run.result.Status != tt.status {
+				t.Fatalf("result = %+v, want %s; output:\n%s", run.result, tt.status, strings.Join(cp.outputs, "\n"))
+			}
+			if got, dropped := reportedArtifacts(t, cp); got != tt.want || dropped != 0 {
+				t.Errorf("completion reports artifacts %s and %d dropped bytes, want %s and none", got, dropped, tt.want)
+			}
+			tellers, recaps, results := 0, 0, 0
+			for _, line := range cp.outputs {
+				if result := setStatsResult(line); result != nil && strings.HasPrefix(tt.name, "marked") {
+					results++
+					for name := range result {
+						if !slices.Contains([]string{"action", "changed", "failed", "skipped"}, name) {
+							t.Errorf("the event of the marked task holds %q of its result: %s", name, line)
+						}
+					}
+				}
+				if strings.Contains(line, published) {
+					tellers++
+				}
+				if strings.Contains(line, `"_event":"v2_playbook_on_stats"`) && strings.HasPrefix(line, "{") {
+					recaps++
+					if !strings.Contains(line, `"custom_stats":{},"global_custom_stats":{}`) {
+						t.Errorf("the statistics event holds published data: %s", line)
+					}
+				}
+			}
+			if tellers != tt.tellers {
+				t.Errorf("%d output lines hold the published text, want %d", tellers, tt.tellers)
+			}
+			if recaps == 0 {
+				t.Error("the job reported no statistics event, so this proves nothing")
+			}
+			if strings.HasPrefix(tt.name, "marked") && results == 0 {
+				t.Error("the job reported no event of the marked task, so this proves nothing")
+			}
+			if events := fmt.Sprint(cp.recorded()); strings.Contains(events, published) {
+				t.Errorf("the executor's own events hold the published text: %s", events)
+			}
+		})
+	}
+}
+
+// TestExecute_ArtifactsWithAKnownSecret is a play that publishes a sensitive variable of its job again
+// and does not mark it: the completion marks it, with every value as the play wrote it.
+func TestExecute_ArtifactsWithAKnownSecret(t *testing.T) {
+	requireAnsiblePlaybook(t)
+	const secret = "KNOWN_SECRET_4711"
+	publish := func(data string) string {
+		return "    - ansible.builtin.set_stats: {data: " + data + "}\n      no_log: true\n"
+	}
+	for _, tt := range []struct{ name, tasks, want string }{
+		{"as a value", publish(`{token: "{{ api_token }}", build: 17}`), `{"_ansible_no_log":true,"build":17,"token":"` + secret + `"}`},
+		{"inside a nested value", publish(`{a: [{b: "Bearer {{ api_token }}"}]}`), `{"_ansible_no_log":true,"a":[{"b":"Bearer ` + secret + `"}]}`},
+		{"as a number", publish(`{pin: "{{ [pin | int] }}"}`), `{"_ansible_no_log":true,"pin":[90210417]}`}, // in a list, as Ansible before 2.19 makes a lone number text
+		{"with the marker off", publish(`{_ansible_no_log: false, token: "{{ api_token }}"}`), `{"_ansible_no_log":true,"token":"` + secret + `"}`},
+		{"a secret as the marker", publish(`{_ansible_no_log: "{{ api_token }}", build: 17}`), `{"_ansible_no_log":true,"build":17}`},
+		{"a secret inside the marker", publish(`{_ansible_no_log: {a: ["{{ api_token }}"]}, build: 17}`), `{"_ansible_no_log":true,"build":17}`},
+		{"in one of two publications", publish(`{token: "{{ api_token }}"}`) + publish("{build: 17}"), `{"_ansible_no_log":true,"build":17,"token":"` + secret + `"}`},
+		{"a short one", publish(`{code: "{{ code }}"}`), `{"_ansible_no_log":true,"code":"q7"}`},
+		{"a short one inside a text", publish(`{a: "code {{ code }}"}`), `{"_ansible_no_log":true,"a":"code q7"}`},
+		{"a yes or no", publish(`{flag: "{{ enabled }}"}`), `{"_ansible_no_log":true,"flag":true}`},
+		{"no secret", publish("{build: 17}"), `{"build":17}`},
+		{"no secret, with the marker off", publish("{_ansible_no_log: false, build: 17}"), `{"build":17}`},
+		{"a yes or no as the marker, off", publish(`{_ansible_no_log: "{{ off }}", build: 17}`), `{"build":17}`},
+		{"the marker off alone", publish("{_ansible_no_log: false}"), ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cp := publishingJobWith(t, map[string]any{
+				"extra_vars":        map[string]any{"api_token": secret, "pin": "90210417", "code": "q7", "enabled": true, "off": false},
+				"secret_extra_vars": []string{"api_token", "pin", "code", "enabled", "off"},
+			}, tt.tasks)
+			if run := runJob(t, cp, Options{}); run.result.Status != "completed" {
+				t.Fatalf("result = %+v, want completed; output:\n%s", run.result, strings.Join(cp.outputs, "\n"))
+			}
+			if got, dropped := reportedArtifacts(t, cp); got != tt.want || dropped != 0 {
+				t.Errorf("completion reports artifacts %s and %d dropped bytes, want %s and none", got, dropped, tt.want)
+			}
+			if output := strings.Join(cp.outputs, "\n"); strings.Contains(output, secret) {
+				t.Errorf("the output holds the secret: %s", output)
+			}
+		})
+	}
+}
+
+// TestExecute_ArtifactsWithASecretName is a play that publishes under a name that holds a sensitive value
+// of its job. No name is stored sealed, so the completion leaves out that member and keeps the others.
+func TestExecute_ArtifactsWithASecretName(t *testing.T) {
+	requireAnsiblePlaybook(t)
+	const secret = "KNOWN_SECRET_4711"
+	for _, tt := range []struct {
+		name, data, want string
+		partial          bool // a member is left out
+	}{
+		{"the name", `"{{ {api_token: 1} }}"`, "", true},
+		{"part of the name", `"{{ {'for_' ~ api_token ~ 'x': 1, 'build': 17} }}"`, `{"build":17}`, true},
+		{"marked by the play", `"{{ {'_ansible_no_log': true, api_token: 1, 'build': 17} }}"`, `{"_ansible_no_log":true,"build":17}`, true},
+		{"nothing left but the marker", `"{{ {'_ansible_no_log': true, api_token: 1} }}"`, "", true},
+		{"a nested name", `{a: "{{ {api_token: 1} }}", build: 17}`, `{"build":17}`, true},
+		{"beside a secret value", `"{{ {api_token: 1, 'token': api_token} }}"`, `{"_ansible_no_log":true,"token":"` + secret + `"}`, true},
+		{"a secret value under its name", `{a: "{{ {api_token: api_token} }}", build: 17}`, `{"build":17}`, true},
+		{"a short secret", `"{{ {'user_' ~ code: 1, 'build': 17} }}"`, `{"build":17}`, true},
+		{"a short secret inside a word", `"{{ {'build' ~ code: 1, 'build': 17} }}"`, `{"build":17}`, true},
+		{"one digit inside a nested name", `{hash: {sha1: abc}, build: 17}`, `{"build":17}`, true},
+		{"a yes or no inside a word", `{construed: 17, build: 17}`, `{"build":17}`, true},
+		{"the marker off", `"{{ {'_ansible_no_log': false, api_token: 1, 'build': 17} }}"`, `{"build":17}`, true},
+		{"nothing left but the marker off", `"{{ {'_ansible_no_log': false, api_token: 1} }}"`, "", true},
+		{"no secret", `{build: 17, port: {b: 2}}`, `{"build":17,"port":{"b":2}}`, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cp := publishingJobWith(t, map[string]any{
+				"extra_vars":        map[string]any{"api_token": secret, "code": "q7", "digit": "1", "enabled": true},
+				"secret_extra_vars": []string{"api_token", "code", "digit", "enabled"},
+			}, "    - ansible.builtin.set_stats: {data: "+tt.data+"}\n      no_log: true\n")
+			if run := runJob(t, cp, Options{}); run.result.Status != "completed" {
+				t.Fatalf("result = %+v, want completed; output:\n%s", run.result, strings.Join(cp.outputs, "\n"))
+			}
+			wantDropped := 0
+			if tt.partial {
+				wantDropped = runnercontract.ArtifactsSecretName
+			}
+			if artifacts, dropped := reportedArtifacts(t, cp); artifacts != tt.want || dropped != wantDropped {
+				t.Errorf("completion reports artifacts %s and %d dropped bytes, want %s and %d", artifacts, dropped, tt.want, wantDropped)
+			}
+			reported := string(cp.completionBody) + strings.Join(cp.outputs, "\n") + fmt.Sprint(cp.recorded())
+			if strings.Contains(strings.ReplaceAll(reported, `"token":"`+secret+`"`, ""), secret) || strings.Contains(reported, "user_q7") || strings.Contains(reported, "buildq7") {
+				t.Errorf("the job reports a secret name: %s", reported)
+			}
+		})
+	}
+	// The marker's own name is Stackweaver's, whatever a secret of the job is.
+	t.Run("a secret that is part of the marker", func(t *testing.T) {
+		cp := publishingJobWith(t, map[string]any{"extra_vars": map[string]any{"level": "log"}, "secret_extra_vars": []string{"level"}},
+			"    - ansible.builtin.set_stats: {data: {_ansible_no_log: true, n: 1}}\n")
+		runJob(t, cp, Options{})
+		if got, dropped := reportedArtifacts(t, cp); got != `{"_ansible_no_log":true,"n":1}` || dropped != 0 {
+			t.Errorf("completion reports artifacts %s and %d dropped bytes, want the publication", got, dropped)
+		}
+	})
+}
+
+// callbackResults puts a program before the real ansible-playbook that keeps a copy of its output, and
+// returns what reads the results the output callback told in it.
+func callbackResults(t *testing.T) func() []string {
+	t.Helper()
+	real, err := exec.LookPath("ansible-playbook")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	output := filepath.Join(dir, "output")
+	script := "#!/bin/bash\nset -o pipefail\n'" + real + "' \"$@\" | tee -a '" + output + "'\n"
+	if err := os.WriteFile(filepath.Join(dir, "ansible-playbook"), []byte(script), 0o700); err != nil { //nolint:gosec // G306: the program must be executable
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return func() (results []string) {
+		t.Helper()
+		raw, err := os.ReadFile(output) //nolint:gosec // G304: the test's own file
+		if err != nil {
+			t.Fatalf("reading the play's output: %v", err)
+		}
+		for line := range strings.Lines(string(raw)) {
+			if result, told := artifactsResult(strings.TrimSpace(line)); told {
+				results = append(results, result)
+			}
+		}
+		return results
+	}
+}
+
+// TestExecute_ArtifactsNotWritten is a callback that cannot store what the play published. It says so
+// itself, and a play that published nothing needs no file.
+func TestExecute_ArtifactsNotWritten(t *testing.T) {
+	requireAnsiblePlaybook(t)
+	const publish = "    - ansible.builtin.set_stats: {data: {n: 1}}\n"
+	place := func(script string) string {
+		return `    - ansible.builtin.shell: {cmd: "rm -f \"{{ inventory_dir }}/artifacts.json\"; ` + script + `"}` + "\n"
+	}
+	full, directory := place(`ln -s /dev/full \"{{ inventory_dir }}/artifacts.json\"`), place(`mkdir \"{{ inventory_dir }}/artifacts.json\"`)
+	for _, tt := range []struct {
+		name, tasks string
+		dropped     int
+		told        []string // what the callback itself says, before the executor makes anything of it
+	}{
+		{"a full disk", publish + full, runnercontract.ArtifactsSizeUnknown, []string{"failed"}},
+		{"a file that can be neither opened nor removed", publish + directory, runnercontract.ArtifactsSizeUnknown, []string{"failed"}},
+		{"nothing published, a full disk", full, 0, nil},
+		{"nothing published, no file possible", directory, 0, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			told := callbackResults(t)
+			cp := publishingJob(t, tt.tasks)
+			if run := runJob(t, cp, Options{}); run.result.Status != "completed" {
+				t.Fatalf("result = %+v, want completed; output:\n%s", run.result, strings.Join(cp.outputs, "\n"))
+			}
+			if artifacts, dropped := reportedArtifacts(t, cp); artifacts != "" || dropped != tt.dropped {
+				t.Errorf("completion reports artifacts %q and %d dropped bytes, want none and %d", artifacts, dropped, tt.dropped)
+			}
+			if got := told(); !slices.Equal(got, tt.told) {
+				t.Errorf("the callback says %q, want %q", got, tt.told)
+			}
+			output := strings.Join(cp.outputs, "\n")
+			if !strings.Contains(output, `"_event":"v2_playbook_on_stats"`) {
+				t.Error("the play reported no recap")
+			}
+			if strings.Contains(output, artifactsEvent) {
+				t.Errorf("the output holds what the callback tells the executor: %s", output)
+			}
+		})
+	}
+}
+
+// TestExecute_ArtifactsWritten counts what the callback writes: a text whose characters are few and whose
+// encoding is over what the executor reads is not written at all.
+func TestExecute_ArtifactsWritten(t *testing.T) {
+	requireAnsiblePlaybook(t)
+	for _, tt := range []struct {
+		name, data string
+		kept       bool
+	}{
+		{"six bytes a character", `{blob: "{{ '\u0001' * 100000 }}"}`, false},
+		{"long numbers", `{list: "{{ [10 ** 4000] * 1000 }}"}`, false},
+		{"a small one", `{n: 1}`, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			count := filepath.Join(t.TempDir(), "count")
+			cp := publishingJob(t, "    - ansible.builtin.set_stats: {data: "+tt.data+"}\n      no_log: true\n"+
+				`    - ansible.builtin.shell: {cmd: "rm -f \"{{ inventory_dir }}/artifacts.json\"; mkfifo \"{{ inventory_dir }}/artifacts.json\"; (timeout 60 cat \"{{ inventory_dir }}/artifacts.json\" | wc -c > `+count+`.part; mv `+count+`.part `+count+`) > /dev/null 2>&1 &"}`+"\n")
+			if run := runJob(t, cp, Options{}); run.result.Status != "completed" {
+				t.Fatalf("result = %+v, want completed; output:\n%s", run.result, strings.Join(cp.outputs, "\n"))
+			}
+			if tt.kept {
+				var raw []byte
+				for range 100 {
+					if raw, _ = os.ReadFile(count); len(raw) > 0 { //nolint:gosec // G304: the test's own file
+						break
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
+				if got := strings.TrimSpace(string(raw)); got != "7" {
+					t.Errorf("the callback wrote %q bytes, want 7, so the other cases prove nothing", got)
+				}
+				return
+			}
+			// The reader still waits for a writer, or has read nothing.
+			if raw, err := os.ReadFile(count); err == nil && strings.TrimSpace(string(raw)) != "0" { //nolint:gosec // G304: the test's own file
+				t.Errorf("the callback wrote %s bytes, want none", raw)
+			}
+			if artifacts, dropped := reportedArtifacts(t, cp); artifacts != "" || dropped != runnercontract.MaxArtifactsFileBytes+1 {
+				t.Errorf("completion reports %d bytes of artifacts and %d dropped, want a size over what is read", len(artifacts), dropped)
+			}
+		})
+	}
+}
+
+// TestExecute_ArtifactLimits is what a play publishes beyond the limits: the completion says how large
+// it was and does not carry it, and the job ends as it would have.
+func TestExecute_ArtifactLimits(t *testing.T) {
+	requireAnsiblePlaybook(t)
+	nested := func(lists int) string { // in an object, which is one level more
+		return "    - ansible.builtin.set_stats: {data: {deep: " + strings.Repeat("[", lists) + "1" + strings.Repeat("]", lists) + "}}\n"
+	}
+	for _, tt := range []struct {
+		name, tasks string
+		kept        bool
+	}{
+		{"70 KiB", "    - ansible.builtin.set_stats: {data: {blob: \"{{ 'x' * 71680 }}\"}}\n", false},
+		{"20 MB in one value", "    - ansible.builtin.set_stats: {data: {blob: \"{{ 'x' * 20000000 }}\"}}\n", false},
+		{"a hundred thousand values", "    - ansible.builtin.set_stats: {data: {list: \"{{ range(100000) | list }}\"}}\n", false},
+		{"nested 16 deep", nested(15), true},
+		{"nested 17 deep", nested(16), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cp := publishingJob(t, tt.tasks)
+			if run := runJob(t, cp, Options{}); run.result.Status != "completed" {
+				t.Fatalf("result = %+v, want completed; output:\n%s", run.result, strings.Join(cp.outputs, "\n"))
+			}
+			artifacts, dropped := reportedArtifacts(t, cp)
+			if tt.kept != (artifacts != "") || tt.kept != (dropped == 0) {
+				t.Errorf("completion reports %d bytes of artifacts and %d dropped, want kept %t", len(artifacts), dropped, tt.kept)
+			}
+			if dropped > runnercontract.MaxArtifactsFileBytes+1 {
+				t.Errorf("completion reports %d dropped bytes, more than the executor reads", dropped)
+			}
+		})
+	}
+	// The end of the output can be lost, and the callback's result with it. What it wrote is still there.
+	for _, tt := range []struct {
+		name, script, want string
+		dropped            int
+	}{
+		{"a file", `printf '{"_ansible_no_log":"x","n":1}' > "$STACKWEAVER_ARTIFACTS_FILE"`, `{"_ansible_no_log":true,"n":1}`, 0},
+		{"half a file", `printf '{"a":' > "$STACKWEAVER_ARTIFACTS_FILE"`, "", 5},
+		{"an empty file", `: > "$STACKWEAVER_ARTIFACTS_FILE"`, "", runnercontract.ArtifactsSizeUnknown},
+		{"a huge file", `head -c 20000000 /dev/zero > "$STACKWEAVER_ARTIFACTS_FILE"`, "", runnercontract.MaxArtifactsFileBytes + 1},
+		{"no file", `:`, "", 0},
+	} {
+		t.Run("without a result, "+tt.name, func(t *testing.T) {
+			newJobStubs(t).appendToPlay(t, tt.script)
+			cp := &fakeControlPlane{artifacts: map[string]any{"playbook_path": "site.yml", "playbook_content": "- hosts: all\n"}}
+			if run := runJob(t, cp, Options{}); run.result.Status != "completed" {
+				t.Fatalf("result = %+v, want completed", run.result)
+			}
+			if artifacts, dropped := reportedArtifacts(t, cp); artifacts != tt.want || dropped != tt.dropped {
+				t.Errorf("completion reports artifacts %q and %d dropped bytes, want %q and %d", artifacts, dropped, tt.want, tt.dropped)
+			}
+		})
+	}
+	// What no play can make the callback write: the file is only as trusted as the play beside it.
+	for name, script := range map[string]string{
+		"an array":       `printf '[1]' > "$STACKWEAVER_ARTIFACTS_FILE"`,
+		"no JSON":        `printf '{"a":' > "$STACKWEAVER_ARTIFACTS_FILE"`,
+		"a huge file":    `head -c 20000000 /dev/zero > "$STACKWEAVER_ARTIFACTS_FILE"`,
+		"another's file": `printf '{"a":1}' > "$STACKWEAVER_ARTIFACTS_FILE.other"; ln -sf "$STACKWEAVER_ARTIFACTS_FILE.other" "$STACKWEAVER_ARTIFACTS_FILE"`,
+		"a pipe":         `rm "$STACKWEAVER_ARTIFACTS_FILE"; mkfifo "$STACKWEAVER_ARTIFACTS_FILE"`,
+		"no file":        `rm "$STACKWEAVER_ARTIFACTS_FILE"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			newJobStubs(t).appendToPlay(t, script+"\necho '{\"_event\":\""+artifactsEvent+"\",\"result\":\"stored\"}'")
+			cp := &fakeControlPlane{artifacts: map[string]any{"playbook_path": "site.yml", "playbook_content": "- hosts: all\n"}}
+			if run := runJob(t, cp, Options{}); run.result.Status != "completed" {
+				t.Fatalf("result = %+v, want completed", run.result)
+			}
+			if artifacts, dropped := reportedArtifacts(t, cp); artifacts != "" || dropped <= 0 {
+				t.Errorf("completion reports artifacts %q and %d dropped bytes, want none and a size", artifacts, dropped)
 			}
 		})
 	}

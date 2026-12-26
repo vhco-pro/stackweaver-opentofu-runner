@@ -123,9 +123,11 @@ func TestClient_SendsAgainThroughAnUpgrade(t *testing.T) {
 		"complete": func(c *Client) error {
 			return c.Complete(t.Context(), "run-1", runnercontract.JobCompleteRequest{Status: "completed"})
 		},
-		"plan":     func(c *Client) error { return c.UploadPlan(t.Context(), "run-1", []byte("PK plan")) },
-		"state":    func(c *Client) error { return c.UploadState(t.Context(), "run-1", []byte(`{"version":4}`)) },
-		"snapshot": func(c *Client) error { return c.UploadSnapshot(t.Context(), "wi-1", "abc", []byte("tarball")) },
+		"plan":  func(c *Client) error { return c.UploadPlan(t.Context(), "run-1", []byte("PK plan")) },
+		"state": func(c *Client) error { return c.UploadState(t.Context(), "run-1", []byte(`{"version":4}`)) },
+		"snapshot": func(c *Client) error {
+			return c.UploadSnapshot(t.Context(), "wi-1", "abc", runnercontract.CaptureManifest{}, []byte("tarball"))
+		},
 		"artifacts": func(c *Client) error {
 			var arts runnercontract.TofuArtifacts
 			return c.Artifacts(t.Context(), "run-1", &arts, func() int { return arts.ContractVersion })
@@ -489,7 +491,7 @@ func TestExcludedWrites_RetainNetworkAndInternalServerFailure(t *testing.T) {
 			return client.UploadPlan(ctx, "run-1", []byte("saved plan"))
 		}},
 		{"snapshot", func(ctx context.Context, client *Client) error {
-			return client.UploadSnapshot(ctx, "wi-1", "commit-1", []byte("snapshot"))
+			return client.UploadSnapshot(ctx, "wi-1", "commit-1", runnercontract.CaptureManifest{}, []byte("snapshot"))
 		}},
 		{"output", func(ctx context.Context, client *Client) error {
 			return client.Output(ctx, "run-1", runnercontract.JobOutputRequest{Output: "line", Stream: "stdout"})

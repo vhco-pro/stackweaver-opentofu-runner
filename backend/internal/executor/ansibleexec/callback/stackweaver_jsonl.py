@@ -6,6 +6,10 @@ The executor writes this file into each job and points ANSIBLE_CALLBACK_PLUGINS 
 in any image, an execution environment without ansible.posix included, reports the same events.
 The line format is the one the API ingests: ``_event`` names the callback, ``_timestamp`` is UTC,
 a result line carries the task and ``hosts[<name>]`` with the module result.
+
+What the play published for the run with ``set_stats`` is no event. It goes into the file that
+STACKWEAVER_ARTIFACTS_FILE names, for the executor to report with the job's completion. A line of its
+own, ``stackweaver_artifacts``, tells the executor whether that worked; the executor keeps it.
 """
 
 from __future__ import absolute_import, division, print_function
@@ -24,6 +28,7 @@ DOCUMENTATION = """
 
 import copy
 import datetime
+import itertools
 import json
 import os
 import pwd
@@ -39,9 +44,62 @@ from ansible.plugins.loader import connection_loader
 # event for all hosts. Under any other strategy each host starts a task on its own.
 _LOCKSTEP = frozenset(("linear", "debug"))
 
+# What a play publishes beside its values so that they are not logged, as AWX recognises it.
+_NO_LOG_MARKER = "_ansible_no_log"
+
+# How much of a publication the executor reads, MaxArtifactsFileBytes in core/runnercontract.
+_MAX_PUBLISHED = 8 * 64 * 1024
+
 
 def _now():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _published_unlogged(result):
+    """Whether result is of a set_stats task, or a loop of it, that published the marker."""
+    published = result.get("ansible_stats")
+    if isinstance(published, dict) and _NO_LOG_MARKER in (published.get("data") or {}):
+        return True
+    items = result.get("results")
+    return isinstance(items, list) and any(isinstance(item, dict) and _published_unlogged(item) for item in items)
+
+
+class _TooLarge(Exception):
+    pass
+
+
+class _BoundedEncoder(AnsibleJSONEncoder):
+    """Raises _TooLarge once the encoding is over _MAX_PUBLISHED bytes."""
+
+    def iterencode(self, o, _one_shot=False):
+        size = 0
+        for chunk in super(_BoundedEncoder, self).iterencode(o, _one_shot=False):
+            size += len(chunk.encode("utf-8"))
+            if size > _MAX_PUBLISHED:
+                raise _TooLarge()
+            yield chunk
+
+
+def _over(value, limit):
+    """Whether value takes more than limit bytes as JSON, by its characters and its number of values alone.
+
+    It stops there, so that _BoundedEncoder is given no text or list that is far over the limit, which it
+    would encode in one piece."""
+    waiting = [iter((value,))]
+    while waiting:
+        for item in waiting[-1]:
+            limit -= len(item) if isinstance(item, str) else 1
+            if limit < 0:
+                return True
+            if isinstance(item, dict):
+                waiting.append(itertools.chain.from_iterable(item.items()))
+                break
+            if isinstance(item, (list, tuple, set)):
+                waiting.append(iter(item))
+                break
+        else:
+            waiting.pop()
+    return False
 
 
 # Whether the operator requires host key checking, which the executor states either way (env.go).
@@ -163,6 +221,8 @@ class CallbackModule(CallbackBase):
         self._task = None
         self._per_host = {}
         self._lockstep = True
+        # Taken out of the environment: what a play that this one starts publishes is not the job's.
+        self._artifacts_file = os.environ.pop("STACKWEAVER_ARTIFACTS_FILE", None)
         if _HOST_KEYS_REQUIRED:
             _require_host_keys(self._display)
 
@@ -213,6 +273,8 @@ class CallbackModule(CallbackBase):
             self._play["play"]["duration"]["end"] = end
         doc = copy.deepcopy(started)
         outcome = dict(result._result)
+        if _published_unlogged(outcome):
+            outcome = {key: outcome[key] for key in ("changed", "failed", "skipped") if key in outcome}
         outcome.update(flags)
         outcome["action"] = task.action
         doc["hosts"] = {host.get_name(): outcome}
@@ -234,4 +296,22 @@ class CallbackModule(CallbackBase):
         summary = {}
         for name in sorted(stats.processed.keys()):
             summary[name] = stats.summarize(name)
+        self._publish(stats)
         self._emit("v2_playbook_on_stats", {"stats": summary, "custom_stats": {}, "global_custom_stats": {}})
+
+    def _publish(self, stats):
+        published = stats.custom.get("_run")
+        if not self._artifacts_file or not published:
+            return
+        try:
+            if _over(published, _MAX_PUBLISHED):
+                raise _TooLarge()
+            encoded = json.dumps(published, cls=_BoundedEncoder, separators=(",", ":")).encode("utf-8")
+            with open(self._artifacts_file, "wb") as out:
+                out.write(encoded)
+            result = "stored"
+        except _TooLarge:
+            result = "too-large"
+        except Exception:  # whatever a play published must not cost it the recap
+            result = "failed"
+        self._display.display(json.dumps({"_event": "stackweaver_artifacts", "result": result}))

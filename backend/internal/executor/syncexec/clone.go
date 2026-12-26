@@ -3,7 +3,6 @@
 package syncexec
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,7 +10,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/michielvha/stackweaver/backend/internal/executor"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 	"github.com/michielvha/stackweaver/core/security/gitargs"
 )
@@ -27,10 +25,14 @@ type cloner struct {
 	askpass string
 	// ssh is the ssh client GIT_SSH_COMMAND runs.
 	ssh string
-	// env is the clone's base environment: the inherited allowlist and the mirror block.
+	// env is the capture's environment, of which git gets what gitInherits names.
 	env []string
 	// secretDir is the job-private directory the askpass socket is created in.
 	secretDir string
+	// budget is what the capture may still check out; nil is that of an archive's consumer.
+	budget *checkoutBudget
+	// submoduleToken asks the API for the credential of one submodule's repository.
+	submoduleToken func(ctx context.Context, host, repository string) (runnercontract.SubmoduleToken, error)
 	// observe receives every git argument list and environment, for a test to read.
 	observe func(args, env []string)
 }
@@ -49,123 +51,99 @@ func (c *cloner) sshCommand() string {
 // or, when the host refuses a fetch by id, the fetch ref (or the branch) is fetched with its full
 // history; a commit still absent fails the clone.
 func (c *cloner) clone(ctx context.Context, src *runnercontract.CloneSource, dest string, out io.Writer) (string, error) {
+	commit, _, err := c.cloneTree(ctx, src, dest, out)
+	return commit, err
+}
+
+// cloneTree is clone that also returns what the commit's tree holds.
+func (c *cloner) cloneTree(ctx context.Context, src *runnercontract.CloneSource, dest string, out io.Writer) (string, *treeContent, error) {
+	if c.budget == nil {
+		c.budget = newCheckoutBudget("")
+	}
 	if src == nil || src.URL == "" {
-		return "", errors.New("the work item names no repository")
+		return "", nil, errors.New("the work item names no repository")
 	}
 	branch := src.Branch
 	if branch == "" {
 		branch = "main"
 	}
 	if !gitargs.RefNameRe.MatchString(branch) {
-		return "", fmt.Errorf("refusing branch %q", branch)
+		return "", nil, fmt.Errorf("refusing branch %q", branch)
 	}
 	if src.Commit != "" && gitargs.CommitSHARe.FindString(src.Commit) != src.Commit {
-		return "", fmt.Errorf("refusing commit %q", src.Commit)
+		return "", nil, fmt.Errorf("refusing commit %q", src.Commit)
 	}
 	if src.FetchRef != "" && gitargs.RefNameRe.FindString(src.FetchRef) != src.FetchRef {
-		return "", fmt.Errorf("refusing fetch ref %q", src.FetchRef)
+		return "", nil, fmt.Errorf("refusing fetch ref %q", src.FetchRef)
 	}
-	env := append([]string{}, c.env...)
-	env = append(env, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1")
-	var extra []*os.File
-	// credentials returns the environment for one git command that may authenticate. The askpass
-	// server answers a single command, so each such command gets its own; release closes it.
-	credentials := func() (cmdEnv []string, release func(), err error) {
-		if !gitargs.HTTPSCloneURLRe.MatchString(src.URL) || src.Token == "" {
-			return env, func() {}, nil
-		}
-		srv, err := serveAskpass(ctx, c.secretDir, src.Username, src.Token)
-		if err != nil {
-			return nil, nil, err
-		}
-		cmdEnv = append(append([]string{}, env...), "GIT_ASKPASS="+c.askpass, EnvAskpassSocket+"="+srv.path)
-		return cmdEnv, srv.Close, nil
-	}
+	var remote gitRemote
 	switch {
 	case gitargs.HTTPSCloneURLRe.MatchString(src.URL):
+		var err error
+		if remote, err = httpsRemote(src.URL, src.Username, src.Token); err != nil {
+			return "", nil, fmt.Errorf("reading the repository URL: %w", err)
+		}
 	case gitargs.SSHCloneURLRe.MatchString(src.URL):
 		if strings.TrimSpace(src.KnownHosts) == "" {
-			return "", errors.New("an SSH clone needs the connection's pinned host key")
+			return "", nil, errors.New("an SSH clone needs the connection's pinned host key")
 		}
 		if src.SSHPrivateKey == "" {
-			return "", errors.New("an SSH clone needs the connection's deploy key")
+			return "", nil, errors.New("an SSH clone needs the connection's deploy key")
 		}
 		key, err := memFile("deploy-key", []byte(strings.TrimRight(src.SSHPrivateKey, "\n")+"\n"))
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		defer func() { _ = key.Close() }()
 		hosts, err := memFile("known-hosts", []byte(src.KnownHosts))
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		defer func() { _ = hosts.Close() }()
-		extra = []*os.File{key, hosts}
-		env = append(env, "GIT_SSH_COMMAND="+c.sshCommand())
+		remote = gitRemote{ssh: c.sshCommand(), files: []*os.File{key, hosts}}
 	default:
-		return "", fmt.Errorf("refusing repository URL %q", src.URL)
+		return "", nil, fmt.Errorf("refusing repository URL %q", src.URL)
 	}
 
-	// No credential helper of the image is consulted, and the clone keeps no credential.
-	args := []string{"-c", "credential.helper=", "clone", "--depth", "1", "--single-branch", "--branch", branch, "--", src.URL, dest}
-	cloneEnv, release, err := credentials()
+	// No template: one of the machine could bring a configuration and hooks into the clone.
+	stderr, err := c.fetchGit(ctx, remote, "", dest, out, "clone", "--template=", "--no-checkout", "--depth", "1", "--single-branch", "--branch", branch, "--", src.URL, dest)
+	if limited, ok := errors.AsType[checkoutLimitError](err); ok {
+		return "", nil, limited
+	}
 	if err != nil {
-		return "", err
+		return "", nil, fmt.Errorf("cloning %s: %w: %s", src.URL, err, stderr)
 	}
-	defer release()
-	if c.observe != nil {
-		c.observe(args, cloneEnv)
-	}
-	cmd := executor.AuxiliaryCommand(ctx, "git", args...)
-	cmd.Env, cmd.ExtraFiles = cloneEnv, extra
-	var stderr bytes.Buffer
-	cmd.Stdout = out
-	cmd.Stderr = io.MultiWriter(out, &stderr)
-	if err := executor.Run(ctx, cmd); err != nil {
-		return "", fmt.Errorf("cloning %s: %w: %s", src.URL, err, strings.TrimSpace(stderr.String()))
-	}
-	rev := executor.AuxiliaryCommand(ctx, "git", "rev-parse", "HEAD")
-	rev.Dir, rev.Env = dest, env
-	commit, err := executor.Output(ctx, rev)
+	commit, err := c.localGit(ctx, dest, "rev-parse", "HEAD")
 	if err != nil {
-		return "", fmt.Errorf("reading the cloned commit: %w", err)
+		return "", nil, fmt.Errorf("reading the cloned commit: %w", err)
 	}
 	head := strings.TrimSpace(string(commit))
 	if src.Commit == "" || src.Commit == head {
-		return head, nil
+		tree, err := c.checkoutTree(ctx, dest, "", "HEAD")
+		return head, tree, err
 	}
-	// git runs a command in the clone with the same credential arrangement as the clone.
-	git := func(args ...string) error {
-		cmdEnv, release, err := credentials()
-		if err != nil {
-			return err
+	fetch := func(args ...string) error {
+		stderr, err := c.fetchGit(ctx, remote, dest, dest, out, append([]string{"fetch", "-q"}, args...)...)
+		if _, limited := errors.AsType[checkoutLimitError](err); err != nil && !limited {
+			return fmt.Errorf("git fetch: %w: %s", err, stderr)
 		}
-		defer release()
-		full := append([]string{"-c", "credential.helper="}, args...)
-		cmd := executor.AuxiliaryCommand(ctx, "git", full...)
-		cmd.Dir, cmd.Env, cmd.ExtraFiles = dest, cmdEnv, extra
-		var stderr bytes.Buffer
-		cmd.Stdout = out
-		cmd.Stderr = io.MultiWriter(out, &stderr)
-		if err := executor.Run(ctx, cmd); err != nil {
-			return fmt.Errorf("git %s: %w: %s", args[0], err, strings.TrimSpace(stderr.String()))
-		}
-		return nil
+		return err
 	}
-	if err := git("fetch", "-q", "--depth", "1", "origin", src.Commit); err != nil {
+	if err := fetch("--depth", "1", "origin", src.Commit); err != nil {
+		if limited, ok := errors.AsType[checkoutLimitError](err); ok {
+			return "", nil, limited
+		}
 		ref := src.FetchRef
 		if ref == "" {
 			ref = branch
 		}
 		_, _ = fmt.Fprintf(out, "The host refused a fetch of %s by id; fetching %s with its history\n", src.Commit, ref)
-		if err := git("fetch", "-q", "--unshallow", "origin", ref); err != nil {
-			return "", fmt.Errorf("fetching %s for commit %s: %w", ref, src.Commit, err)
+		if err := fetch("--unshallow", "origin", ref); err != nil {
+			return "", nil, fmt.Errorf("fetching %s for commit %s: %w", ref, src.Commit, err)
 		}
 	}
-	if err := git("checkout", "-q", "--detach", src.Commit); err != nil {
-		return "", fmt.Errorf("checking out commit %s: %w", src.Commit, err)
-	}
-	return src.Commit, nil
+	tree, err := c.checkoutTree(ctx, dest, "", "--detach", src.Commit)
+	return src.Commit, tree, err
 }
 
 // requireApproved fails unless the clone in repo was made of the remote's branch of that name and has
@@ -177,18 +155,14 @@ func (c *cloner) requireApproved(ctx context.Context, repo, branch, commit strin
 	if commit == "" {
 		return errors.New("the API named no commit to use the inventory's credential with; upgrade the API to the launcher's version")
 	}
-	cmd := executor.AuxiliaryCommand(ctx, "git", "rev-parse", "--verify", "--quiet", "--end-of-options", "refs/remotes/origin/"+branch+"^{commit}")
-	cmd.Dir, cmd.Env = repo, c.env
-	_, err := executor.Output(ctx, cmd)
+	_, err := c.localGit(ctx, repo, "rev-parse", "--verify", "--quiet", "--end-of-options", "refs/remotes/origin/"+branch+"^{commit}")
 	if ctx.Err() != nil {
 		return fmt.Errorf("reading the cloned branch: %w", ctx.Err())
 	}
 	if err != nil {
 		return errRefNotABranch
 	}
-	head := executor.AuxiliaryCommand(ctx, "git", "rev-parse", "--verify", "HEAD")
-	head.Dir, head.Env = repo, c.env
-	checkedOut, err := executor.Output(ctx, head)
+	checkedOut, err := c.localGit(ctx, repo, "rev-parse", "--verify", "HEAD")
 	if err != nil {
 		return fmt.Errorf("reading the cloned commit: %w", err)
 	}

@@ -372,7 +372,8 @@ func (s sshServer) knownHosts(t *testing.T) string {
 	return path
 }
 
-func newSSHServer(t *testing.T) sshServer {
+// newSSHServer listens on 127.0.0.1, and on the same port of the other addresses.
+func newSSHServer(t *testing.T, others ...string) sshServer {
 	t.Helper()
 	dir := t.TempDir()
 	for _, name := range []string{"host", "client"} {
@@ -389,6 +390,9 @@ func newSSHServer(t *testing.T) sshServer {
 	_ = spare.Close()
 	cfg := fmt.Sprintf("Port %d\nListenAddress 127.0.0.1\nHostKey %s/host\nAuthorizedKeysFile %s/client.pub\nStrictModes no\nUsePAM no\nPidFile none\n"+
 		"PasswordAuthentication no\nKbdInteractiveAuthentication no\nSubsystem sftp internal-sftp\n", port, dir, dir)
+	for _, address := range others {
+		cfg += "ListenAddress " + address + "\n"
+	}
 	path := filepath.Join(dir, "sshd_config")
 	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)

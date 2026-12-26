@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -155,7 +156,7 @@ func TestExecute_UnreadableCfg(t *testing.T) {
 			cp := nestedPlaybookJob(t, tc.artifacts, files)
 			run := runJob(t, cp, Options{})
 			want := Result{Status: "failed", ErrorMessage: "Ansible cannot read the " + owner + " ansible.cfg. Check it with `ansible-config dump`."}
-			if run.result != want {
+			if !reflect.DeepEqual(run.result, want) {
 				t.Errorf("result = %+v, want %+v", run.result, want)
 			}
 			if stubs.read(t, "playbook_path") != "" || len(galaxy.lines(t, "config.collection")) != 0 {

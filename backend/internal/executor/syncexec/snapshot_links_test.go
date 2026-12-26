@@ -36,7 +36,7 @@ func symlink(t *testing.T, repo, link, target string) {
 // restored builds a repository's playbook snapshot and unpacks it as the job does.
 func restored(t *testing.T, repo string) (dir string, data []byte) {
 	t.Helper()
-	data, err := BuildPlaybookSnapshot(t.Context(), repo)
+	data, _, err := BuildPlaybookSnapshot(t.Context(), repo)
 	if err != nil {
 		t.Fatalf("BuildPlaybookSnapshot: %v", err)
 	}
@@ -201,7 +201,7 @@ func TestCapturePaths_FollowsManyLinksOnce(t *testing.T) {
 	// The work is counted in allocations, which a busy host does not change. Following a link once
 	// allocates a few times for each part of its target; the detours are nearly all the parts.
 	allocs := testing.AllocsPerRun(1, func() {
-		if _, err := capturePaths(t.Context(), repo, []string{"."}); err != nil {
+		if _, _, err := capturePaths(t.Context(), repo, []string{"."}); err != nil {
 			t.Error(err)
 		}
 	})
@@ -210,7 +210,7 @@ func TestCapturePaths_FollowsManyLinksOnce(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := capturePaths(ctx, repo, []string{"."}); !errors.Is(err, context.Canceled) {
+	if _, _, err := capturePaths(ctx, repo, []string{"."}); !errors.Is(err, context.Canceled) {
 		t.Errorf("a cancelled capture = %v, want context.Canceled", err)
 	}
 }
@@ -222,7 +222,7 @@ func TestCaptureTree_IsAWalk(t *testing.T) {
 	for _, name := range []string{"a/x", "a-b", "a/y/z", "caf\xe9/file", ".git/config", "sub/.git"} {
 		writeFile(t, repo, name, "x")
 	}
-	data, err := captureTree(t.Context(), repo, models.WorkItemConfigurationSnapshot, io.Discard)
+	data, _, err := captureTree(t.Context(), repo, models.WorkItemConfigurationSnapshot, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}

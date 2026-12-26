@@ -5,7 +5,7 @@ package syncexec
 import (
 	"context"
 	"fmt"
-	"os/exec"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -21,7 +21,7 @@ const (
 // describeCommit reads the subject line and the author's name of the commit checked out in dir. It
 // never reads the author's email.
 func describeCommit(ctx context.Context, dir string, env []string) (subject, author string, err error) {
-	cmd := exec.CommandContext(ctx, "git", "log", "-1", "--format=%s%x00%an")
+	cmd := executor.AuxiliaryCommand(ctx, "git", slices.Concat(gitConfig, []string{"log", "-1", "--format=%s%x00%an"})...)
 	cmd.Dir, cmd.Env = dir, env
 	out, err := executor.Output(ctx, cmd)
 	if err != nil {

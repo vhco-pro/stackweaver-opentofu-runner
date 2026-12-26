@@ -53,6 +53,10 @@ type Result struct {
 	TimedOut bool
 	// Manifest is what a completed job installed beyond its cache descriptor.
 	Manifest *runnercontract.CacheManifest
+	// Artifacts is what the play published for the run, and ArtifactsDropped the size of a
+	// publication that was refused. A job whose play did not end by itself has neither.
+	Artifacts        json.RawMessage
+	ArtifactsDropped int
 }
 
 // maxPlaybookSnapshotBytes matches the API cap on a compressed playbook archive.
@@ -75,7 +79,7 @@ func Execute(ctx context.Context, c *executor.Client, job Job, opts Options) Res
 		res = run(ctx, c, job, &arts, mask, opts)
 	}
 	res.ErrorMessage = mask.Lines(res.ErrorMessage)
-	req := runnercontract.JobCompleteRequest{Status: res.Status, ErrorMessage: res.ErrorMessage, TimedOut: res.TimedOut}
+	req := runnercontract.JobCompleteRequest{Status: res.Status, ErrorMessage: res.ErrorMessage, TimedOut: res.TimedOut, Artifacts: res.Artifacts, ArtifactsDropped: res.ArtifactsDropped}
 	if res.TimedOut {
 		req.TimeoutPhase = runnercontract.TimeoutPhasePlay
 	}
@@ -399,6 +403,9 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		env = withJobCollectionsPath(env, repoDir, playbookDir, galaxyCollections)
 	}
 
+	artifactsPath := secrets.Path("artifacts.json")
+	env = append(withoutVars(env, []string{artifactsFileVar}), artifactsFileVar+"="+artifactsPath)
+
 	logger.Infof("Running: ansible-playbook %v (workdir: %s)", args, repoDir)
 	localTempNote := localTempNotice(env, ansibleCfgCandidates(envLookup(env, "ANSIBLE_CONFIG"), repoDir, envLookup(env, "HOME")))
 
@@ -437,6 +444,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		res.TimedOut = true
 		return res
 	}
+	artifacts, dropped := collectArtifacts(artifactsPath, stdoutW.artifactsResult(), mask)
 	if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState.Success() {
 		logger.Warnf("Job %s: the play succeeded, but the end of its output did not reach the API within the time limit", job.ID)
 		err = nil
@@ -444,11 +452,13 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
-			return failed(exitFailure(exitErr.ExitCode(), stderr.String()))
+			res := failed(exitFailure(exitErr.ExitCode(), stderr.String()))
+			res.Artifacts, res.ArtifactsDropped = artifacts, dropped
+			return res
 		}
 		return failed(err.Error())
 	}
-	res := Result{Status: "completed"}
+	res := Result{Status: "completed", Artifacts: artifacts, ArtifactsDropped: dropped}
 	if len(galaxyCache.Manifest) > 0 {
 		res.Manifest = &runnercontract.CacheManifest{Entries: galaxyCache.Manifest}
 	}
@@ -651,6 +661,14 @@ type streamWriter struct {
 
 	mu    sync.Mutex
 	lines executor.LineSplitter
+	// artifacts is what the output callback said last about a publication of the play.
+	artifacts string
+}
+
+func (w *streamWriter) artifactsResult() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.artifacts
 }
 
 func (w *streamWriter) Write(p []byte) (int, error) {
@@ -673,6 +691,10 @@ func (w *streamWriter) splitter() *executor.LineSplitter {
 
 func (w *streamWriter) send(line string) {
 	if w.tail == nil {
+		if result, told := artifactsResult(line); told {
+			w.artifacts = result
+			return
+		}
 		line = w.mask.Line(line)
 	} else {
 		line, w.rests = w.mask.StderrLine(line, w.rests)

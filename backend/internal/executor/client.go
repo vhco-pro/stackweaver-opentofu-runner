@@ -488,7 +488,11 @@ func (c *Client) artifacts(ctx context.Context, jobID string, out any, version f
 	if err != nil {
 		return fmt.Errorf("fetching artifacts: %w", err)
 	}
-	if err := json.Unmarshal(body, out); err != nil {
+	// The job's variables reach its play with every number as it was written; a double would round a
+	// large integer.
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	if err := decoder.Decode(out); err != nil {
 		return fmt.Errorf("decoding artifacts: %w", err)
 	}
 	if version != nil {
@@ -655,11 +659,17 @@ func (c *Client) UploadBoundPlan(ctx context.Context, jobID string, plan []byte,
 }
 
 // UploadSnapshot uploads the snapshot a work item captured, with the commit it was captured at
-// (#933, D2).
-func (c *Client) UploadSnapshot(ctx context.Context, jobID, commit string, data []byte) error {
+// (#933, D2) and what the capture records of its content. It may write past the end
+// of data, which the caller gives up.
+func (c *Client) UploadSnapshot(ctx context.Context, jobID, commit string, manifest runnercontract.CaptureManifest, data []byte) error {
+	encoded, err := manifest.Encode()
+	if err != nil {
+		return err
+	}
 	header := http.Header{}
+	header.Set(runnercontract.HeaderSnapshotManifestSize, strconv.Itoa(len(encoded)))
 	header.Set(runnercontract.HeaderSnapshotCommit, commit)
-	if _, err := c.send(ctx, writeRequest, http.MethodPost, jobPath(jobID, "/snapshot"), "application/gzip", data, header); err != nil {
+	if _, err := c.send(ctx, writeRequest, http.MethodPost, jobPath(jobID, "/snapshot"), "application/gzip", append(data, encoded...), header); err != nil {
 		return fmt.Errorf("uploading the snapshot: %w", err)
 	}
 	return nil

@@ -12,7 +12,9 @@ import (
 // BuildPlaybookSnapshot produces the gzipped tar a job runs its playbook from: the whole repository in
 // repoDir, as capturePaths captures it. No scan of a playbook can tell which files a play reads,
 // because modules, lookups and roles name them at run time.
-func BuildPlaybookSnapshot(ctx context.Context, repoDir string) ([]byte, error) {
+//
+// It also returns how many of the archive's files are Git LFS pointers.
+func BuildPlaybookSnapshot(ctx context.Context, repoDir string) (archive []byte, pointers int, err error) {
 	return capturePaths(ctx, repoDir, []string{"."})
 }
 
