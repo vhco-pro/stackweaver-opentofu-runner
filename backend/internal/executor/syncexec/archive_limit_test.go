@@ -3,6 +3,7 @@
 package syncexec
 
 import (
+	"bytes"
 	"io"
 	"math/rand/v2"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/michielvha/stackweaver/backend/internal/executor"
 	"github.com/michielvha/stackweaver/core/models"
 )
 
@@ -26,21 +28,16 @@ func TestArchivesStopAtTheAPIsLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	random := make([]byte, 1<<20)
-	for i := range random {
-		random[i] = byte(rand.IntN(256)) //nolint:gosec // G404: only has to be hard to compress
-	}
 	large, compressible := t.TempDir(), t.TempDir()
 	for _, repo := range []string{large, compressible} {
-		// The include makes the playbook snapshot hold the whole repository.
-		write(repo, "site.yml", []byte("- hosts: all\n  tasks:\n    - include_tasks: other.yml\n"))
+		write(repo, "site.yml", []byte("- hosts: all\n"))
 	}
-	write(large, "blob", random)
+	write(large, "blob", randomBytes(1<<20))
 	write(compressible, "zeros", make([]byte, 1<<20))
 
 	for name, capture := range map[string]func(repo string) error{
 		"playbook": func(repo string) error {
-			_, _, err := BuildPlaybookSnapshot(t.Context(), repo, "site.yml")
+			_, err := BuildPlaybookSnapshot(t.Context(), repo)
 			return err
 		},
 		"configuration": func(repo string) error {
@@ -54,5 +51,77 @@ func TestArchivesStopAtTheAPIsLimit(t *testing.T) {
 		if err := capture(compressible); err != nil {
 			t.Errorf("%s of a repository that compresses well = %v", name, err)
 		}
+	}
+}
+
+// randomBytes returns n bytes that do not compress.
+func randomBytes(n int) []byte {
+	data := make([]byte, n)
+	for i := range data {
+		data[i] = byte(rand.IntN(256)) //nolint:gosec // G404: only has to be hard to compress
+	}
+	return data
+}
+
+// The error of a repository over the limit says which files to look at first.
+func TestBuildPlaybookSnapshot_NamesTheLargestFilesOverTheLimit(t *testing.T) {
+	previous := archiveLimits
+	archiveLimits.playbook = 1 << 20
+	t.Cleanup(func() { archiveLimits = previous })
+
+	repo := t.TempDir()
+	for name, kib := range map[string]int{
+		"site.yml": 100, "roles/web/files/app.tar": 700, "docs/video.mp4": 600, "a.iso": 500,
+		"z.iso": 400, "images/logo.png": 300, "small.bin": 200,
+	} {
+		writeFile(t, repo, name, string(randomBytes(kib<<10)))
+	}
+	_, err := BuildPlaybookSnapshot(t.Context(), repo)
+	const want = "the repository's content is larger than 1 MiB once compressed; its largest files are: " +
+		"roles/web/files/app.tar (700 KiB), docs/video.mp4 (600 KiB), a.iso (500 KiB), z.iso (400 KiB), images/logo.png (300 KiB)"
+	if err == nil || err.Error() != want {
+		t.Errorf("BuildPlaybookSnapshot() = %v\nwant %s", err, want)
+	}
+}
+
+// A tree that a job would refuse to unpack fails the capture, however well it compresses.
+func TestBuildPlaybookSnapshot_RefusesATreeAJobCannotUnpack(t *testing.T) {
+	seed := func(t *testing.T) string {
+		repo := t.TempDir()
+		writeFile(t, repo, "site.yml", strings.Repeat("#", 1000))
+		writeFile(t, repo, "files/data", strings.Repeat("0", 2048))
+		symlink(t, repo, "linked", "files")
+		return repo
+	}
+	for _, tt := range []struct {
+		name           string
+		perFile, total int64
+		entries        int
+		want           string // "" is a tree within the limits
+	}{
+		{"at every limit", 2048, 3048, 4, ""},
+		{"entries", 2048, 3048, 3, "the repository holds more than 3 files, directories and links, which is the most a job can unpack"},
+		{"one file", 1024, 3048, 4, "files/data is 2 KiB, and the largest file a job can unpack is 1 KiB"},
+		{"the total", 2048, 3047, 4, "the repository's files are larger than 3 KiB in total, which is the most a job can unpack"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			old := executor.ExtractLimits
+			executor.ExtractLimits.PerFile, executor.ExtractLimits.Total, executor.ExtractLimits.Entries = tt.perFile, tt.total, tt.entries
+			t.Cleanup(func() { executor.ExtractLimits = old })
+
+			data, err := BuildPlaybookSnapshot(t.Context(), seed(t))
+			if tt.want != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.want) {
+					t.Errorf("BuildPlaybookSnapshot() = %v, want %q", err, tt.want)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := executor.ExtractPlaybookSnapshot(bytes.NewReader(data), t.TempDir()); err != nil {
+				t.Errorf("a captured tree does not unpack: %v", err)
+			}
+		})
 	}
 }

@@ -13,7 +13,7 @@ require (
 	github.com/hashicorp/jsonapi v1.4.3-0.20250220162346-81a76b606f3e
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/michielvha/logger v0.1.2
-	github.com/michielvha/stackweaver/core v0.684.0
+	github.com/michielvha/stackweaver/core v0.685.0
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/robfig/cron/v3 v3.0.1
 	github.com/zclconf/go-cty v1.20.1

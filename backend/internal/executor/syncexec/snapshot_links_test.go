@@ -33,10 +33,10 @@ func symlink(t *testing.T, repo, link, target string) {
 	}
 }
 
-// restored builds a playbook's snapshot and unpacks it as the job does.
-func restored(t *testing.T, repo, playbook string) (dir string, data []byte, whole bool) {
+// restored builds a repository's playbook snapshot and unpacks it as the job does.
+func restored(t *testing.T, repo string) (dir string, data []byte) {
 	t.Helper()
-	data, whole, err := BuildPlaybookSnapshot(t.Context(), repo, playbook)
+	data, err := BuildPlaybookSnapshot(t.Context(), repo)
 	if err != nil {
 		t.Fatalf("BuildPlaybookSnapshot: %v", err)
 	}
@@ -44,14 +44,12 @@ func restored(t *testing.T, repo, playbook string) (dir string, data []byte, who
 	if err := executor.ExtractPlaybookSnapshot(bytes.NewReader(data), dir); err != nil {
 		t.Fatalf("ExtractPlaybookSnapshot: %v", err)
 	}
-	return dir, data, whole
+	return dir, data
 }
 
 // Repositories share variables, roles and plugins between playbook directories through symbolic
-// links. A job finds the same content through them as in the repository, in a scoped snapshot and in
-// one of the whole repository.
+// links. A job finds the same content through them as in the repository.
 func TestPlaybookSnapshot_KeepsLinksInsideTheRepository(t *testing.T) {
-	const play = "- hosts: all\n  roles: [web]\n"
 	tests := []struct {
 		name  string
 		files map[string]string
@@ -115,33 +113,23 @@ func TestPlaybookSnapshot_KeepsLinksInsideTheRepository(t *testing.T) {
 		},
 	}
 	for _, tt := range tests {
-		for _, whole := range []bool{false, true} {
-			name := tt.name + "/scoped"
-			content := play
-			if whole {
-				name, content = tt.name+"/whole repository", play+"  vars_files: [x.yml]\n"
+		t.Run(tt.name, func(t *testing.T) {
+			repo := t.TempDir()
+			writeFile(t, repo, "playbooks/site.yml", "- hosts: all\n  roles: [web]\n")
+			for file, content := range tt.files {
+				writeFile(t, repo, file, content)
 			}
-			t.Run(name, func(t *testing.T) {
-				repo := t.TempDir()
-				writeFile(t, repo, "playbooks/site.yml", content)
-				for file, content := range tt.files {
-					writeFile(t, repo, file, content)
+			for link, target := range tt.links {
+				symlink(t, repo, link, target)
+			}
+			dir, _ := restored(t, repo)
+			for file, want := range tt.want {
+				got, err := os.ReadFile(filepath.Join(dir, file)) //nolint:gosec // G304: the test's own directory
+				if err != nil || string(got) != want {
+					t.Errorf("%s = %q, %v; want %q", file, got, err, want)
 				}
-				for link, target := range tt.links {
-					symlink(t, repo, link, target)
-				}
-				dir, _, gotWhole := restored(t, repo, "playbooks/site.yml")
-				if gotWhole != whole {
-					t.Fatalf("whole repository = %v, want %v", gotWhole, whole)
-				}
-				for file, want := range tt.want {
-					got, err := os.ReadFile(filepath.Join(dir, file)) //nolint:gosec // G304: the test's own directory
-					if err != nil || string(got) != want {
-						t.Errorf("%s = %q, %v; want %q", file, got, err, want)
-					}
-				}
-			})
-		}
+			}
+		})
 	}
 }
 
@@ -166,7 +154,7 @@ func TestPlaybookSnapshot_LeavesOutLinksThatLeaveTheRepository(t *testing.T) {
 	for link, target := range links {
 		symlink(t, repo, link, target)
 	}
-	dir, _, _ := restored(t, repo, "site.yml")
+	dir, _ := restored(t, repo)
 	for link := range links {
 		if _, err := os.Lstat(filepath.Join(dir, link)); err == nil {
 			t.Errorf("the job has %s, which leads to %s", link, links[link])
@@ -184,7 +172,7 @@ func TestPlaybookSnapshot_RequirementsAreReadThroughLinks(t *testing.T) {
 	writeFile(t, repo, "shared/requirements.yml", "collections: [acme.base]\n")
 	symlink(t, repo, "collections", "shared")
 	symlink(t, repo, "requirements.yml", "shared/requirements.yml")
-	_, data, _ := restored(t, repo, "site.yml")
+	_, data := restored(t, repo)
 	files, err := cachedesc.ReadSnapshotFiles(bytes.NewReader(data), cachedesc.RequirementsFiles("site.yml"), 1<<20)
 	if err != nil {
 		t.Fatal(err)
@@ -256,45 +244,5 @@ func TestCaptureTree_IsAWalk(t *testing.T) {
 	want := []string{"a/", "a/x", "a/y/", "a/y/z", "a-b", "caf\xe9/", "caf\xe9/file", "sub/"}
 	if !slices.Equal(got, want) {
 		t.Errorf("archive = %q, want %q", got, want)
-	}
-}
-
-// Roles that all depend on each other, in as many directories, are each read once.
-func TestResolveSnapshotPaths_FollowsARolesDependenciesOnce(t *testing.T) {
-	repo := t.TempDir()
-	const dirs = 200
-	var play, meta strings.Builder
-	play.WriteString("- hosts: all\n  roles:\n")
-	meta.WriteString("dependencies:\n")
-	for i := range dirs {
-		role := "d" + strconv.Itoa(i) + "/r"
-		play.WriteString("    - " + role + "\n")
-		meta.WriteString("  - " + role + "\n  - ../" + role + "\n")
-	}
-	writeFile(t, repo, "site.yml", play.String())
-	for i := range dirs {
-		writeFile(t, repo, "roles/d"+strconv.Itoa(i)+"/r/meta/main.yml", meta.String())
-	}
-	// The work is counted in allocations, which a busy host does not change, against those of reading
-	// one role's dependencies. Looking the dependencies up takes a few readings' worth for each role;
-	// reading a role again for every role that depends on it takes about two hundred.
-	root, err := os.OpenRoot(repo)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = root.Close() }()
-	one := testing.AllocsPerRun(1, func() {
-		if deps := roleDependencies(root, "roles/d0/r"); len(deps) != 2*dirs {
-			t.Errorf("a role has %d dependencies, want %d", len(deps), 2*dirs)
-		}
-	})
-	var paths []string
-	var whole bool
-	all := testing.AllocsPerRun(1, func() { paths, whole = resolvePlaybookSnapshotPaths(repo, "site.yml") })
-	if whole || !slices.Contains(paths, "roles/d0/r") || !slices.Contains(paths, "roles/d199/r") {
-		t.Errorf("paths = %v, whole = %v; want every role", paths, whole)
-	}
-	if all > 10*dirs*one {
-		t.Errorf("finding %d roles allocated as often as %.0f readings of a role, want each read once", dirs, all/one)
 	}
 }

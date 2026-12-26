@@ -90,3 +90,29 @@ func TestReadSnapshotFiles_LinksAreBounded(t *testing.T) {
 		})
 	}
 }
+
+// A cache descriptor reads a snapshot's requirements files up to a bound on what the archive unpacks
+// to, not on its compressed size.
+func TestReadSnapshotFiles_StopsAtTheUnpackedLimit(t *testing.T) {
+	var buf bytes.Buffer
+	gz, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(gz)
+	if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: "data", Mode: 0o644, Size: MaxSnapshotBytes}); err != nil {
+		t.Fatal(err)
+	}
+	zeros := make([]byte, 1<<20)
+	for range MaxSnapshotBytes / len(zeros) {
+		if _, err := tw.Write(zeros); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(tw.Close(), gz.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadSnapshotFiles(bytes.NewReader(buf.Bytes()), []string{"requirements.yml"}, 10); !errors.Is(err, ErrSnapshotTooLarge) {
+		t.Errorf("a %d byte archive that unpacks to more than %d bytes: %v, want ErrSnapshotTooLarge", buf.Len(), MaxSnapshotBytes, err)
+	}
+}

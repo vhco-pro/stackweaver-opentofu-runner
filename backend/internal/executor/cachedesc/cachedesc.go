@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"path"
 	"regexp"
 	"slices"
@@ -335,14 +336,47 @@ var ErrFileTooLarge = errors.New("the file is too large")
 // ReadFromTarGz reads the files of names (relative paths) that a gzipped tar carries, up to maxBytes
 // each, keyed by the name as given. It passes over symbolic links, as executor.ExtractTarGz does.
 func ReadFromTarGz(r io.Reader, names []string, maxBytes int64) (map[string][]byte, error) {
-	return readTarGz(r, names, maxBytes, false)
+	return readTarGz(r, names, tarRead{maxFile: maxBytes, maxTotal: math.MaxInt64})
 }
 
 // ReadSnapshotFiles reads the files of names that a playbook snapshot carries as ReadFromTarGz does,
 // also through the snapshot's symbolic links, as executor.ExtractPlaybookSnapshot restores them. A
-// snapshot holds its links before its files.
+// snapshot holds its links before its files. It fails with ErrSnapshotTooLarge once MaxSnapshotBytes
+// of the archive are unpacked.
 func ReadSnapshotFiles(r io.Reader, names []string, maxBytes int64) (map[string][]byte, error) {
-	return readTarGz(r, names, maxBytes, true)
+	return readTarGz(r, names, tarRead{maxFile: maxBytes, maxTotal: MaxSnapshotBytes, links: true})
+}
+
+// MaxSnapshotBytes bounds how much of one playbook snapshot the API reads to answer a request.
+const MaxSnapshotBytes = 256 << 20
+
+// ErrSnapshotTooLarge marks a snapshot that unpacks to more than MaxSnapshotBytes.
+var ErrSnapshotTooLarge = errors.New("the snapshot unpacks to more than the API reads")
+
+// ReadSnapshotFile reads one file as ReadSnapshotFiles does, and stops once it is found, so what the
+// archive holds behind it counts against no bound. The file is absent when ok is false.
+func ReadSnapshotFile(r io.Reader, name string, maxBytes int64) (content []byte, ok bool, err error) {
+	files, err := readTarGz(r, []string{name}, tarRead{maxFile: maxBytes, maxTotal: MaxSnapshotBytes, links: true, first: true})
+	if err != nil {
+		return nil, false, err
+	}
+	content, ok = files[name]
+	return content, ok, nil
+}
+
+// unpackLimit reads up to left bytes, and fails with ErrSnapshotTooLarge on more.
+type unpackLimit struct {
+	r    io.Reader
+	left int64
+}
+
+func (l *unpackLimit) Read(p []byte) (int, error) {
+	if l.left <= 0 {
+		return 0, ErrSnapshotTooLarge
+	}
+	n, err := l.r.Read(p[:min(int64(len(p)), l.left)])
+	l.left -= int64(n)
+	return n, err
 }
 
 // The bounds on a snapshot's links: customers' repositories shape them, and the API follows them.
@@ -352,7 +386,16 @@ const (
 	maxPathSegments = 10_000  // what following one name may walk
 )
 
-func readTarGz(r io.Reader, names []string, maxBytes int64, follow bool) (map[string][]byte, error) {
+// tarRead is how readTarGz reads an archive.
+type tarRead struct {
+	maxFile  int64 // the bytes of one named file
+	maxTotal int64 // the unpacked bytes read of the archive
+	links    bool  // follow the archive's symbolic links
+	first    bool  // stop at the first named file
+}
+
+// readTarGz reads the named files of an archive.
+func readTarGz(r io.Reader, names []string, opts tarRead) (map[string][]byte, error) {
 	links := map[string]string{}
 	linkBytes := 0
 	var want map[string][]string // by the path of the file itself; built once the links are read
@@ -361,7 +404,7 @@ func readTarGz(r io.Reader, names []string, maxBytes int64, follow bool) (map[st
 		return nil, fmt.Errorf("reading the archive: %w", err)
 	}
 	defer func() { _ = gz.Close() }()
-	tr := tar.NewReader(gz)
+	tr := tar.NewReader(&unpackLimit{r: gz, left: opts.maxTotal})
 	found := map[string][]byte{}
 	for {
 		h, err := tr.Next()
@@ -371,7 +414,7 @@ func readTarGz(r io.Reader, names []string, maxBytes int64, follow bool) (map[st
 		if err != nil {
 			return nil, fmt.Errorf("reading the archive: %w", err)
 		}
-		if h.Typeflag == tar.TypeSymlink && follow {
+		if h.Typeflag == tar.TypeSymlink && opts.links {
 			if linkBytes += len(h.Name) + len(h.Linkname); linkBytes > maxLinkBytes {
 				return nil, fmt.Errorf("the archive's symbolic links take more than %d bytes", maxLinkBytes)
 			}
@@ -393,15 +436,18 @@ func readTarGz(r io.Reader, names []string, maxBytes int64, follow bool) (map[st
 		if len(wanted) == 0 {
 			continue
 		}
-		if h.Size > maxBytes {
-			return nil, fmt.Errorf("%w: %s, over %d bytes", ErrFileTooLarge, h.Name, maxBytes)
+		if h.Size > opts.maxFile {
+			return nil, fmt.Errorf("%w: %s, over %d bytes", ErrFileTooLarge, h.Name, opts.maxFile)
 		}
-		b, err := io.ReadAll(io.LimitReader(tr, maxBytes))
+		b, err := io.ReadAll(io.LimitReader(tr, opts.maxFile))
 		if err != nil {
 			return nil, fmt.Errorf("reading %s: %w", h.Name, err)
 		}
 		for _, name := range wanted {
 			found[name] = b
+		}
+		if opts.first {
+			return found, nil
 		}
 	}
 }

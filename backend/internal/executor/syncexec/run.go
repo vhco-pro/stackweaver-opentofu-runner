@@ -187,12 +187,9 @@ func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runner
 		if err := checkPlaybookFile(repo, playbook); err != nil {
 			return err
 		}
-		data, whole, err := BuildPlaybookSnapshot(ctx, repo, playbook)
+		data, err := BuildPlaybookSnapshot(ctx, repo)
 		if err != nil {
 			return fmt.Errorf("building the playbook snapshot: %w", err)
-		}
-		if whole {
-			_, _ = fmt.Fprintln(out, "The playbook's dependencies could not be scoped statically: the snapshot holds the whole repository.")
 		}
 		_, _ = fmt.Fprintf(out, "Captured %s at %s (%d bytes)\n", arts.PlaybookPath, result.Commit, len(data))
 		return c.UploadSnapshot(ctx, jobID, result.Commit, data)

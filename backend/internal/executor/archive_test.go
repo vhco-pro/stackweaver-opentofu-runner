@@ -40,9 +40,9 @@ func buildTarGz(t *testing.T, names []string, content func(name string) []byte) 
 // withExtractLimits shrinks the extraction limits for one test.
 func withExtractLimits(t *testing.T, perFile, total int64, entries int) {
 	t.Helper()
-	old := extractLimits
-	extractLimits.perFile, extractLimits.total, extractLimits.entries = perFile, total, entries
-	t.Cleanup(func() { extractLimits = old })
+	old := ExtractLimits
+	ExtractLimits.PerFile, ExtractLimits.Total, ExtractLimits.Entries = perFile, total, entries
+	t.Cleanup(func() { ExtractLimits = old })
 }
 
 func TestExtractTarGz_Limits(t *testing.T) {
