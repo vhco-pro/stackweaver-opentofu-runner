@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -158,5 +159,35 @@ func TestGitSource(t *testing.T) {
 		if repo, subdir := GitSource(tc.name); repo != tc.repo || subdir != tc.subdir {
 			t.Errorf("GitSource(%q) = %q, %q, want %q, %q", tc.name, repo, subdir, tc.repo, tc.subdir)
 		}
+	}
+}
+
+// An entry whose anchor the rest of the file refers to is not left out; one whose anchor nothing else
+// uses is.
+func TestParseRequirementsWithout(t *testing.T) {
+	pin := Requirement{Name: "acme.tools", Version: "1.0.0"}
+	other := Requirement{Name: "acme.other", Version: "2.0.0"}
+	for name, tc := range map[string]struct {
+		src         string
+		collections []Requirement
+		left        []Requirement
+		empty       bool
+	}{
+		"a pin":                {src: "collections:\n  - {name: acme.tools, version: 1.0.0}\n  - {name: acme.other, version: 2.0.0}\n", collections: []Requirement{other}, left: []Requirement{pin}},
+		"nothing else":         {src: "collections:\n  - {name: acme.tools, version: 1.0.0}\n", left: []Requirement{pin}, empty: true},
+		"not named":            {src: "collections:\n  - {name: acme.other, version: 2.0.0}\n", collections: []Requirement{other}},
+		"an unused anchor":     {src: "collections:\n  - {name: acme.tools, version: &v 1.0.0}\n  - {name: acme.other, version: 2.0.0}\n", collections: []Requirement{other}, left: []Requirement{pin}},
+		"an anchor in the pin": {src: "collections:\n  - &p {name: acme.tools, version: 1.0.0}\n  - {name: acme.other, version: 2.0.0}\n  - *p\n", collections: []Requirement{pin, other}},
+		"an anchor redefined":  {src: "v: &v 2.0.0\ncollections:\n  - {name: acme.tools, version: &v 1.0.0}\n  - {name: acme.other, version: 2.0.0}\nroles:\n  - {name: acme.base, version: *v}\n", collections: []Requirement{pin, other}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, left, err := ParseRequirementsWithout([]byte(tc.src), []string{"acme.tools"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got.Collections, tc.collections) || !slices.Equal(left, tc.left) || got.Empty != tc.empty {
+				t.Errorf("got %+v, left out %+v; want %+v, left out %+v, empty %v", got, left, tc.collections, tc.left, tc.empty)
+			}
+		})
 	}
 }

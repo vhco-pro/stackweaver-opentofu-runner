@@ -39,6 +39,8 @@ type GalaxyInstall struct {
 	// ResolveRef resolves a git source's branch or tag to the commit it names now, so the source
 	// is cached and reused by that commit (#933, D7). Nil runs git ls-remote.
 	ResolveRef func(ctx context.Context, repo, ref string) (string, error)
+	// Image is what the job takes from its image instead of from the requirements; nil for nothing.
+	Image *imageCollections
 	// Mask hides the job's secret values in what the executor logs of ansible-galaxy; nil hides none.
 	Mask *outputmask.Mask
 }
@@ -95,12 +97,16 @@ type requirementsFile struct {
 	roleList bool
 	// roles is whether it names any roles.
 	roles bool
+	// filter is whether it names collections the job takes from its image.
+	filter bool
 }
 
 // requirements returns the requirements files the job installs, in order, and what they name
-// together. It looks where the job's cache descriptor looks (cachedesc.InstalledRequirements). A file
-// that declares nothing is left out: ansible-galaxy refuses one.
-func (in GalaxyInstall) requirements() ([]requirementsFile, cachedesc.Requirements) {
+// together, without the collections the job takes from its image. It looks where the job's cache
+// descriptor looks (cachedesc.InstalledRequirements). A file that declares nothing is left out:
+// ansible-galaxy refuses one. So is a file that names nothing but the image's collections; onlyImage
+// is whether there was one.
+func (in GalaxyInstall) requirements() (files []requirementsFile, all cachedesc.Requirements, onlyImage bool) {
 	playbook := ""
 	if rel, err := filepath.Rel(in.RepoDir, in.PlaybookDir); err == nil && in.PlaybookDir != "" {
 		playbook = filepath.ToSlash(filepath.Join(rel, "playbook.yml"))
@@ -110,20 +116,26 @@ func (in GalaxyInstall) requirements() ([]requirementsFile, cachedesc.Requiremen
 		info, err := os.Stat(path(name))
 		return err == nil && info.Mode().IsRegular()
 	})
-	var files []requirementsFile
-	var all cachedesc.Requirements
 	for _, name := range names {
 		// One that does not parse still goes to ansible-galaxy, whose error is the one to report.
-		reqs, err := readRequirements(path(name))
+		reqs, left, err := readRequirements(path(name), in.Image.names())
+		if len(left) > 0 {
+			in.Image.skip(left)
+			if reqs.Empty {
+				logger.Infof("The Galaxy requirements file %s names only collections of the job image", name)
+				onlyImage = true
+				continue
+			}
+		}
 		if err == nil && reqs.Empty {
 			logger.Infof("The Galaxy requirements file %s declares nothing", name)
 			continue
 		}
-		files = append(files, requirementsFile{name: name, path: path(name), roleList: reqs.RoleList, roles: len(reqs.Roles) > 0})
+		files = append(files, requirementsFile{name: name, path: path(name), roleList: reqs.RoleList, roles: len(reqs.Roles) > 0, filter: len(left) > 0})
 		all.Collections = append(all.Collections, reqs.Collections...)
 		all.Roles = append(all.Roles, reqs.Roles...)
 	}
-	return files, all
+	return files, all, onlyImage
 }
 
 // InstallGalaxyRequirements installs the collections and roles that the playbook repository's
@@ -139,17 +151,14 @@ func (in GalaxyInstall) requirements() ([]requirementsFile, cachedesc.Requiremen
 // requirements installed, and empty strings otherwise: a repository without a
 // requirements file stages nothing (and that is not an error), and a failed install
 // returns the error, whose diagnostics are in the job output. A non-empty collections directory is
-// therefore how a caller knows there is a staged install to put on the job's search paths.
+// therefore how a caller knows there is a staged install to put on the job's search paths. Requirements
+// that name nothing but collections of the job's image stage both directories empty, so that the job's
+// search paths are the ones it has without the setting.
 func InstallGalaxyRequirements(ctx context.Context, sink EventSink, in GalaxyInstall) (collectionsDir, rolesDir string, err error) {
-	files, reqs := in.requirements()
-	if len(files) == 0 {
+	files, reqs, onlyImage := in.requirements()
+	if len(files) == 0 && !onlyImage {
 		return "", "", nil
 	}
-	var names []string
-	for _, f := range files {
-		names = append(names, f.name)
-	}
-	logger.Infof("Found Galaxy requirements: %s", strings.Join(names, ", "))
 
 	stageCollections := filepath.Join(in.JobDir, "galaxy", "collections")
 	stageRoles := filepath.Join(in.JobDir, "galaxy", "roles")
@@ -158,6 +167,14 @@ func InstallGalaxyRequirements(ctx context.Context, sink EventSink, in GalaxyIns
 			return "", "", fmt.Errorf("creating the Galaxy staging dir: %w", mkErr)
 		}
 	}
+	if len(files) == 0 {
+		return stageCollections, stageRoles, nil
+	}
+	var names []string
+	for _, f := range files {
+		names = append(names, f.name)
+	}
+	logger.Infof("Found Galaxy requirements: %s", strings.Join(names, ", "))
 
 	// Events are recorded on a context that outlives the install: the one that says the
 	// install was stopped has to be written after the context that stopped it has ended.
@@ -167,6 +184,11 @@ func InstallGalaxyRequirements(ctx context.Context, sink EventSink, in GalaxyIns
 
 	commits := in.gitCommits(ctx, reqs)
 	seeded := in.seedFromCache(ctx, files, reqs, commits, stageCollections, stageRoles)
+	defer func() {
+		for _, path := range seeded.rewritten {
+			_ = os.Remove(path)
+		}
+	}()
 	if summary := seeded.summary(); summary != "" {
 		EmitEvent(eventCtx, sink, Event{
 			Event:  "galaxy_cache_seeded",
@@ -186,6 +208,14 @@ func InstallGalaxyRequirements(ctx context.Context, sink EventSink, in GalaxyIns
 		requirements := f.path
 		if rewritten := seeded.rewritten[f.path]; rewritten != "" {
 			requirements = rewritten
+		}
+		if f.filter {
+			filtered, err := in.filtered(f, requirements)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = os.Remove(filtered) }()
+			requirements = filtered
 		}
 		output, err := executor.CombinedOutput(ctx, in.galaxyCommand(ctx, kind, "install", "-r", requirements, "-p", stage))
 		if err != nil {

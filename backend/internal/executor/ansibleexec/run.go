@@ -143,8 +143,10 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		return failed("Failed to create the job's home directory: " + err.Error())
 	}
 	defer removeHome()
+	var homeEnv []string
 	if home != "" {
-		toolEnv = append(toolEnv, "HOME="+home, "ANSIBLE_HOME="+filepath.Join(home, ".ansible"))
+		homeEnv = []string{"HOME=" + home, "ANSIBLE_HOME=" + filepath.Join(home, ".ansible")}
+		toolEnv = append(toolEnv, homeEnv...)
 	}
 
 	// Prepare the exact capture assigned by the control plane.
@@ -230,6 +232,15 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 
 	playbookDir := filepath.Dir(playbookPath)
 
+	imageContent, err := checkImageCollections(jobCtx, arts, workDir, repoDir, homeEnv)
+	if stopped() {
+		return endStopped()
+	}
+	if err != nil {
+		EmitEvent(jobCtx, events, imageCollectionFailedEvent(err))
+		return failed(err.Error())
+	}
+
 	// The organization's or project's ansible.cfg comes first, then the repository's. A stored file
 	// is written twice: whole for the Galaxy install, which reads its servers and their
 	// credentials, and without its Galaxy sections for the play. The whole file is removed before
@@ -279,6 +290,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		// The later ANSIBLE_CONFIG wins: the install reads the whole stored file.
 		Env:   slices.Concat(toolEnv, galaxyTokenEnv, []string{"ANSIBLE_CONFIG=" + galaxyCfgPath}),
 		Cache: galaxyCache,
+		Image: imageContent,
 		Mask:  mask,
 	})
 	if installCfgPath != "" {
@@ -292,8 +304,12 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	if galaxyErr != nil {
 		return failed("Failed to install the Galaxy requirements: " + galaxyErr.Error())
 	}
-	// Staged means the repository has requirements: the helper returns directories only then.
-	galaxyStaged := galaxyCollections != ""
+	if galaxyCollections, err = imageContent.link(workDir, galaxyCollections); err != nil {
+		return failed("Failed to use the job image's collections: " + err.Error())
+	}
+	for _, ev := range imageContent.events() {
+		EmitEvent(jobCtx, events, ev)
+	}
 
 	// The inventory is written as .json so Ansible parses it as JSON and picks up host vars such as
 	// ansible_password.
@@ -334,7 +350,8 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		args = append(args, "-e", "@"+extraVarsPath)
 	}
 
-	// Vault credentials: one file per vault, labelled with --vault-id. A single unlabelled vault
+	// Vault credentials: one file per vault, labelled with --vault-id. The label and its option are one
+	// argument, so a label that starts with a dash is not read as an option. A single unlabelled vault
 	// keeps the historical environment variable.
 	var unlabeledVaultFile string
 	for i, vault := range arts.Vaults {
@@ -343,7 +360,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 			return failed("Failed to write vault password file: " + err.Error())
 		}
 		if vault.VaultID != "" {
-			args = append(args, "--vault-id", vault.VaultID+"@"+vaultFile)
+			args = append(args, "--vault-id="+vault.VaultID+"@"+vaultFile)
 		} else {
 			unlabeledVaultFile = vaultFile
 		}
@@ -373,8 +390,11 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	if warning := vault.Warning(); warning != "" {
 		EmitEvent(jobCtx, events, Event{Event: "workload_identity", Task: "Workload identity", Stdout: warning + "\n"})
 	}
-	if galaxyStaged {
+	switch {
+	case galaxyRoles != "": // the install staged the repository's requirements
 		env = WithJobSearchPaths(env, repoDir, playbookDir, galaxyCollections, galaxyRoles)
+	case galaxyCollections != "": // the job has only links to its image's collections
+		env = withJobCollectionsPath(env, repoDir, playbookDir, galaxyCollections)
 	}
 
 	logger.Infof("Running: ansible-playbook %v (workdir: %s)", args, repoDir)

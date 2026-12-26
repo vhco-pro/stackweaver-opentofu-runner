@@ -143,6 +143,22 @@ func envLookup(env []string, name string) string {
 // without one keeps both variables as it found them, because an environment variable
 // beats ansible.cfg and would override the paths configured there.
 func WithJobSearchPaths(env []string, repoDir, playbookDir, galaxyCollections, galaxyRoles string) []string {
+	env = withJobCollectionsPath(env, repoDir, playbookDir, galaxyCollections)
+	return prependAnsiblePath(
+		withConfiguredAnsiblePath(env, "ANSIBLE_ROLES_PATH", ansibleCfgSearchPath(jobCfgFiles(env, repoDir), "roles_path")),
+		"ANSIBLE_ROLES_PATH", galaxyRoles, filepath.Join(playbookDir, "roles"))
+}
+
+// withJobCollectionsPath is the ANSIBLE_COLLECTIONS_PATH half of WithJobSearchPaths. A job that only
+// links its image's collections (#1600) gets it alone, so its roles resolve as without the links.
+func withJobCollectionsPath(env []string, repoDir, playbookDir, collections string) []string {
+	return prependAnsiblePath(
+		withConfiguredAnsiblePath(env, "ANSIBLE_COLLECTIONS_PATH", ansibleCfgSearchPath(jobCfgFiles(env, repoDir), "collections_path", "collections_paths")),
+		"ANSIBLE_COLLECTIONS_PATH", collections, filepath.Join(playbookDir, "collections"))
+}
+
+// jobCfgFiles are the places Ansible looks for the configuration of a job that runs with env.
+func jobCfgFiles(env []string, repoDir string) []string {
 	// The configuration consulted is the one Ansible will read for this job, so both the
 	// file ANSIBLE_CONFIG names and the home directory come from the job's environment.
 	// The platform runner gives each job its own HOME; only a job that inherits this
@@ -151,13 +167,7 @@ func WithJobSearchPaths(env []string, repoDir, playbookDir, galaxyCollections, g
 	if home == "" {
 		home, _ = os.UserHomeDir() // no home at all leaves the home entry out
 	}
-	cfgFiles := ansibleCfgCandidates(envLookup(env, "ANSIBLE_CONFIG"), repoDir, home)
-	env = prependAnsiblePath(
-		withConfiguredAnsiblePath(env, "ANSIBLE_COLLECTIONS_PATH", ansibleCfgSearchPath(cfgFiles, "collections_path", "collections_paths")),
-		"ANSIBLE_COLLECTIONS_PATH", galaxyCollections, filepath.Join(playbookDir, "collections"))
-	return prependAnsiblePath(
-		withConfiguredAnsiblePath(env, "ANSIBLE_ROLES_PATH", ansibleCfgSearchPath(cfgFiles, "roles_path")),
-		"ANSIBLE_ROLES_PATH", galaxyRoles, filepath.Join(playbookDir, "roles"))
+	return ansibleCfgCandidates(envLookup(env, "ANSIBLE_CONFIG"), repoDir, home)
 }
 
 // ansibleDefaultPaths are Ansible's own system-wide defaults for the search paths a job
