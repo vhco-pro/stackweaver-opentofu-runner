@@ -109,6 +109,12 @@ func archiveModules(dataDir string) ([]byte, error) {
 // extractModules restores an archive into dataDir, accepting only directories and regular files
 // under modules/ and refusing everything else before writing it.
 func extractModules(r io.Reader, dataDir string) error {
+	root, err := os.OpenRoot(dataDir)
+	if err != nil {
+		return fmt.Errorf("opening the modules root directory: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+
 	tr := tar.NewReader(r)
 	var entries int
 	var unpacked int64
@@ -135,10 +141,10 @@ func extractModules(r io.Reader, dataDir string) error {
 				return fmt.Errorf("the modules archive holds a parent path: %q", name)
 			}
 		}
-		target := filepath.Join(dataDir, filepath.FromSlash(clean))
+		rel := filepath.FromSlash(clean)
 		switch h.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(target, 0o755); err != nil { //nolint:gosec // G301: module sources, read by the engine
+			if err := root.MkdirAll(rel, 0o755); err != nil { //nolint:gosec // G301: module sources, read by the engine
 				return err
 			}
 		case tar.TypeReg:
@@ -146,10 +152,12 @@ func extractModules(r io.Reader, dataDir string) error {
 				return fmt.Errorf("the modules archive unpacks to more than %d bytes", maxModulesUnpackedBytes)
 			}
 			unpacked += h.Size
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil { //nolint:gosec // G301: as above
-				return err
+			if parent := filepath.Dir(rel); parent != "." {
+				if err := root.MkdirAll(parent, 0o755); err != nil { //nolint:gosec // G301: as above
+					return err
+				}
 			}
-			f, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, os.FileMode(h.Mode&0o755)|0o600) //nolint:gosec // G304: the path was checked above
+			f, err := root.OpenFile(rel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, os.FileMode(h.Mode&0o755)|0o600) //nolint:gosec // G304: contained by os.Root and checked above
 			if err != nil {
 				return err
 			}

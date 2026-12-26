@@ -84,7 +84,8 @@ func TestRunStopsTheWholeGroupOfAStoppedCommand(t *testing.T) {
 	}
 	cancel()
 	select {
-	case <-done:
+	case err := <-done:
+		_ = err
 	case <-time.After(5 * time.Second):
 		t.Fatal("the stopped command did not return")
 	}
