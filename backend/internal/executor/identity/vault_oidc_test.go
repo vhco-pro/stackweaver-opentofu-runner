@@ -70,10 +70,12 @@ func TestVaultLoginAgainstMockVault(t *testing.T) {
 	defer mockVault.Close()
 
 	dir := t.TempDir()
-	env, err := BuildVaultOIDCEnv(context.Background(), mockVault.URL, "stackweaver", "", "jwt", "", token, dir)
-	if err != nil {
-		t.Fatalf("BuildVaultOIDCEnv: %v", err)
+	env := map[string]string{"VAULT_OIDC_RAW_TOKEN": token, "VAULT_OIDC_ADDRESS": mockVault.URL, "VAULT_OIDC_ROLE": "stackweaver", "VAULT_OIDC_AUTH_PATH": "jwt"}
+	session, err := MaterializeVaultToken(context.Background(), env, dir)
+	if err != nil || session.Warning() != "" {
+		t.Fatalf("MaterializeVaultToken: %v, warning %q", err, session.Warning())
 	}
+	defer session.Close()
 	if gotRole != "stackweaver" {
 		t.Errorf("mock Vault saw role %q, want stackweaver", gotRole)
 	}
@@ -92,15 +94,18 @@ func TestVaultLoginAgainstMockVault(t *testing.T) {
 }
 
 func TestVaultLogin_RejectsEmptyInputs(t *testing.T) {
-	ctx := context.Background()
-	if _, err := vaultLogin(ctx, "", "jwt", "role", "", nil, "tok"); err == nil {
-		t.Error("expected error for empty address")
-	}
-	if _, err := vaultLogin(ctx, "https://v", "jwt", "", "", nil, "tok"); err == nil {
-		t.Error("expected error for empty role")
-	}
-	if _, err := vaultLogin(ctx, "https://v", "jwt", "role", "", nil, ""); err == nil {
-		t.Error("expected error for empty token")
+	for _, tt := range []struct{ name, address, role, token string }{
+		{"address", "", "role", "tok"},
+		{"role", "https://v", "", "tok"},
+		{"token", "https://v", "role", ""},
+	} {
+		c, err := newVaultClient(tt.address, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.login(t.Context(), "jwt", tt.role, tt.token); err == nil {
+			t.Errorf("expected an error for an empty %s", tt.name)
+		}
 	}
 }
 
@@ -144,9 +149,11 @@ func TestDecodeVaultCACert(t *testing.T) {
 
 func TestMaterializeVaultToken_NoopWhenAbsent(t *testing.T) {
 	env := map[string]string{"FOO": "bar"}
-	if err := MaterializeVaultToken(context.Background(), env, t.TempDir()); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	session, err := MaterializeVaultToken(context.Background(), env, t.TempDir())
+	if err != nil || session != nil {
+		t.Fatalf("session %v, error %v; want neither", session, err)
 	}
+	session.Close()
 	if _, ok := env["VAULT_TOKEN"]; ok {
 		t.Error("should not set VAULT_TOKEN when no raw token present")
 	}

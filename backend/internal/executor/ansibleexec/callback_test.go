@@ -16,7 +16,7 @@ import (
 // (#933, D6, AC28).
 func TestPlayEnvUsesTheInjectedCallback(t *testing.T) {
 	secrets := t.TempDir()
-	env, msg := playEnv(t.Context(), &runnercontract.AnsibleArtifacts{}, secrets, "", nil)
+	env, _, msg := playEnv(t.Context(), &runnercontract.AnsibleArtifacts{}, secrets, "", nil)
 	if msg != "" {
 		t.Fatal(msg)
 	}
@@ -46,7 +46,7 @@ func TestPlayEnvGivesAnsibleWritableDirectories(t *testing.T) {
 		t.Setenv(name, "")
 	}
 	secrets := t.TempDir()
-	env, msg := playEnv(t.Context(), &runnercontract.AnsibleArtifacts{}, secrets, "", nil)
+	env, _, msg := playEnv(t.Context(), &runnercontract.AnsibleArtifacts{}, secrets, "", nil)
 	if msg != "" {
 		t.Fatal(msg)
 	}
@@ -57,7 +57,7 @@ func TestPlayEnvGivesAnsibleWritableDirectories(t *testing.T) {
 	}
 
 	t.Setenv("ANSIBLE_LOCAL_TEMP", "/tmp/image-local-tmp")
-	env, _ = playEnv(t.Context(), &runnercontract.AnsibleArtifacts{}, secrets, "", nil)
+	env, _, _ = playEnv(t.Context(), &runnercontract.AnsibleArtifacts{}, secrets, "", nil)
 	if v, _ := envValue(env, "ANSIBLE_LOCAL_TEMP"); v != "/tmp/image-local-tmp" {
 		t.Errorf("ANSIBLE_LOCAL_TEMP = %q, want the image's own", v)
 	}
@@ -74,7 +74,7 @@ func TestPlayEnvLeavesTheTemporaryDirectoryOnManagedHostsAlone(t *testing.T) {
 		for _, name := range names {
 			t.Setenv(name, launcherValue)
 		}
-		env, msg := playEnv(t.Context(), &runnercontract.AnsibleArtifacts{}, t.TempDir(), "", nil)
+		env, _, msg := playEnv(t.Context(), &runnercontract.AnsibleArtifacts{}, t.TempDir(), "", nil)
 		if msg != "" {
 			t.Fatal(msg)
 		}
@@ -91,7 +91,7 @@ func TestPlayEnvLeavesTheTemporaryDirectoryOnManagedHostsAlone(t *testing.T) {
 func TestPlayEnvWritesTheAzureFederatedTokenFile(t *testing.T) {
 	secrets := t.TempDir()
 	arts := &runnercontract.AnsibleArtifacts{EnvironmentVars: map[string]string{"AZURE_CLIENT_ID": "c", "AZURE_FEDERATED_TOKEN": "h.p.s"}}
-	env, msg := playEnv(t.Context(), arts, secrets, "", nil)
+	env, _, msg := playEnv(t.Context(), arts, secrets, "", nil)
 	if msg != "" {
 		t.Fatal(msg)
 	}

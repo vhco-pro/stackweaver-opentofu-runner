@@ -9,12 +9,17 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/michielvha/logger"
 )
 
 // Vault OIDC (JWT auth) runtime wiring. Unlike the cloud providers - where we mint a token and let the
@@ -27,6 +32,15 @@ const (
 	vaultCACertFile = ".stackweaver-vault-ca.pem"
 	// defaultVaultAuthPath is the default JWT auth mount path when the config leaves auth_path empty.
 	defaultVaultAuthPath = "jwt"
+	// vaultRequestTimeout bounds one request to Vault, so an unreachable one cannot hold a job back.
+	vaultRequestTimeout = 30 * time.Second
+	// vaultRevokeTimeout bounds the revocation at the end of a job.
+	vaultRevokeTimeout = 10 * time.Second
+	// vaultMinRenewInterval keeps a token close to its maximum lifetime from being renewed in a loop.
+	// It is well below half of the shortest lease, one second.
+	vaultMinRenewInterval = 100 * time.Millisecond
+	// vaultMaxTTLHint is what to do when a job outlives its token.
+	vaultMaxTTLHint = "raise token_max_ttl on the Vault role to at least the job's timeout"
 )
 
 // decodeVaultCACert accepts the config's encoded-cacert value, which may be either a raw PEM string or
@@ -44,71 +58,254 @@ func decodeVaultCACert(encoded string) []byte {
 	return []byte(encoded)
 }
 
-// vaultLoginResponse is the subset of Vault's auth login response we consume.
-type vaultLoginResponse struct {
-	Auth struct {
-		ClientToken string `json:"client_token"`
-	} `json:"auth"`
+// vaultClient talks to one Vault on behalf of one job. It honours the registration's namespace
+// (X-Vault-Namespace header) and custom CA certificate.
+type vaultClient struct {
+	http      *http.Client
+	address   string
+	namespace string
 }
 
-// vaultLogin exchanges a signed OIDC JWT for a Vault client token via the JWT auth method:
-// POST {address}/v1/auth/{authPath}/login  {"role": role, "jwt": token}. It honours the optional
-// namespace (X-Vault-Namespace header) and a custom CA cert for Vault's TLS.
-func vaultLogin(ctx context.Context, address, authPath, role, namespace string, caPEM []byte, token string) (string, error) {
-	if address == "" {
-		return "", fmt.Errorf("vault oidc: address is empty")
-	}
-	if role == "" {
-		return "", fmt.Errorf("vault oidc: role is empty")
-	}
-	if token == "" {
-		return "", fmt.Errorf("vault oidc: token is empty")
-	}
-	if authPath == "" {
-		authPath = defaultVaultAuthPath
-	}
-
+func newVaultClient(address, namespace string, caPEM []byte) (*vaultClient, error) {
 	transport := &http.Transport{}
 	if len(caPEM) > 0 {
 		pool := x509.NewCertPool()
 		if !pool.AppendCertsFromPEM(caPEM) {
-			return "", fmt.Errorf("vault oidc: failed to parse encoded-cacert")
+			return nil, errors.New("vault oidc: encoded-cacert holds no usable certificate")
 		}
 		transport.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
 	}
-	client := &http.Client{Timeout: 30 * time.Second, Transport: transport}
+	return &vaultClient{
+		http:    &http.Client{Timeout: vaultRequestTimeout, Transport: transport, CheckRedirect: sameOrigin},
+		address: strings.TrimRight(address, "/"), namespace: namespace,
+	}, nil
+}
 
-	body, err := json.Marshal(map[string]string{"role": role, "jwt": token})
-	if err != nil {
-		return "", fmt.Errorf("vault oidc: marshal login body: %w", err)
+// errVaultRedirect refuses a redirect the client does not follow.
+var errVaultRedirect = errors.New("redirected to another address; register the address of the active Vault node or its load balancer")
+
+// errVaultRedirectLoop ends a chain of redirects within the registered address.
+var errVaultRedirectLoop = errors.New("redirected too many times")
+
+// requestFailure says why a request got no answer, without the error's own text: that text can quote
+// a URL or a response header, and it ends in the job's log.
+func requestFailure(err error) string {
+	var (
+		dns     *net.DNSError
+		cert    *tls.CertificateVerificationError
+		timeout net.Error
+		op      *net.OpError
+	)
+	switch {
+	case errors.Is(err, errVaultRedirect):
+		return errVaultRedirect.Error()
+	case errors.Is(err, errVaultRedirectLoop):
+		return errVaultRedirectLoop.Error()
+	case errors.Is(err, context.Canceled):
+		return "the job was stopped"
+	case errors.As(err, &dns):
+		return "the registered host name could not be resolved"
+	case errors.As(err, &cert):
+		return "the server's TLS certificate is not trusted for the registered address"
+	case errors.As(err, &timeout) && timeout.Timeout():
+		return "no answer in time"
+	case errors.As(err, &op):
+		return "the registered address could not be reached"
 	}
-	url := fmt.Sprintf("%s/v1/auth/%s/login", strings.TrimRight(address, "/"), authPath)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	return "no usable answer"
+}
+
+// sameOrigin follows a redirect only within the registered address, because every request carries the
+// job's signed token or its Vault token.
+func sameOrigin(req *http.Request, via []*http.Request) error {
+	first := via[0].URL
+	if req.URL.Scheme != first.Scheme || req.URL.Host != first.Host {
+		return errVaultRedirect
+	}
+	if len(via) >= 3 {
+		return errVaultRedirectLoop
+	}
+	return nil
+}
+
+// close lets go of the client's idle connections: the in-process launcher outlives its jobs.
+func (c *vaultClient) close() { c.http.CloseIdleConnections() }
+
+// vaultAuth is the part of Vault's auth responses the executor uses.
+type vaultAuth struct {
+	ClientToken   string `json:"client_token"`
+	LeaseDuration int    `json:"lease_duration"` // seconds; zero never expires
+	Renewable     bool   `json:"renewable"`
+}
+
+// vaultStatusError is a request Vault answered with a status other than success.
+type vaultStatusError struct {
+	action string
+	code   int
+}
+
+func (e *vaultStatusError) Error() string {
+	return fmt.Sprintf("vault oidc: %s rejected (HTTP %d)", e.action, e.code)
+}
+
+// post sends body to path, authenticated with token when there is one, and returns the auth block
+// of the answer, which is empty for one without content.
+func (c *vaultClient) post(ctx context.Context, action, path, token string, body any) (vaultAuth, error) {
+	raw, err := json.Marshal(body)
 	if err != nil {
-		return "", fmt.Errorf("vault oidc: build login request: %w", err)
+		return vaultAuth{}, fmt.Errorf("vault oidc: encoding the %s request: %w", action, err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.address+"/v1/auth/"+path, bytes.NewReader(raw))
+	if err != nil {
+		return vaultAuth{}, fmt.Errorf("vault oidc: %s failed: the registered address or auth path is not a valid URL", action)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if namespace != "" {
-		req.Header.Set("X-Vault-Namespace", namespace)
+	if token != "" {
+		req.Header.Set("X-Vault-Token", token)
 	}
-
-	resp, err := client.Do(req)
+	if c.namespace != "" {
+		req.Header.Set("X-Vault-Namespace", c.namespace)
+	}
+	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("vault oidc: login request: %w", err)
+		return vaultAuth{}, fmt.Errorf("vault oidc: %s failed: %s", action, requestFailure(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("vault oidc: login rejected (HTTP %d)", resp.StatusCode)
+	switch resp.StatusCode {
+	case http.StatusNoContent:
+		return vaultAuth{}, nil
+	case http.StatusOK:
+	default:
+		return vaultAuth{}, &vaultStatusError{action: action, code: resp.StatusCode}
 	}
-	var parsed vaultLoginResponse
+	var parsed struct {
+		Auth vaultAuth `json:"auth"`
+	}
 	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
-		return "", fmt.Errorf("vault oidc: decode login response: %w", err)
+		return vaultAuth{}, fmt.Errorf("vault oidc: %s failed: the answer is not valid JSON", action)
 	}
-	if parsed.Auth.ClientToken == "" {
-		return "", fmt.Errorf("vault oidc: login response contained no client token")
+	return parsed.Auth, nil
+}
+
+// login exchanges the job's signed token for a Vault client token through the JWT auth method at
+// authPath.
+func (c *vaultClient) login(ctx context.Context, authPath, role, token string) (vaultAuth, error) {
+	if c.address == "" {
+		return vaultAuth{}, errors.New("vault oidc: address is empty")
 	}
-	return parsed.Auth.ClientToken, nil
+	if role == "" {
+		return vaultAuth{}, errors.New("vault oidc: role is empty")
+	}
+	if token == "" {
+		return vaultAuth{}, errors.New("vault oidc: token is empty")
+	}
+	if authPath == "" {
+		authPath = defaultVaultAuthPath
+	}
+	auth, err := c.post(ctx, "login", authPath+"/login", "", map[string]string{"role": role, "jwt": token})
+	if err != nil {
+		return vaultAuth{}, err
+	}
+	if auth.ClientToken == "" {
+		return vaultAuth{}, errors.New("vault oidc: login response contained no client token")
+	}
+	return auth, nil
+}
+
+// VaultSession is a job's login to Vault. The job reads its token from the environment it was
+// started with, so the same token has to last until the job ends: the session renews it until
+// Close, which revokes it. A nil session, a job without a Vault registration, does nothing.
+type VaultSession struct {
+	client  *vaultClient
+	auth    vaultAuth
+	warning string
+	stop    context.CancelFunc
+	done    chan struct{}
+}
+
+// Warning says why the job runs without a Vault token although its organization registered a Vault,
+// or is empty.
+func (s *VaultSession) Warning() string {
+	if s == nil {
+		return ""
+	}
+	return s.warning
+}
+
+// Close stops the renewal and revokes the token. The token's own expiry is the fallback when Vault
+// cannot be reached. It must be called once, after the job's processes have ended.
+func (s *VaultSession) Close() {
+	if s == nil || s.client == nil {
+		return
+	}
+	s.stop()
+	<-s.done
+	defer s.client.close()
+	ctx, cancel := context.WithTimeout(context.Background(), vaultRevokeTimeout)
+	defer cancel()
+	if _, err := s.client.post(ctx, "token revocation", "token/revoke-self", s.auth.ClientToken, struct{}{}); err != nil {
+		logger.Warnf("The job's Vault token stays valid until it expires: %v", err)
+	}
+}
+
+// CloseOnPanic is deferred by a function that holds a session it has not yet handed to the code that
+// closes it at the job's end. When that function panics the session is closed, so its renewal does
+// not go on in a launcher that recovers the panic, and the panic goes on.
+func (s *VaultSession) CloseOnPanic() {
+	if r := recover(); r != nil {
+		s.Close()
+		panic(r)
+	}
+}
+
+// keep renews the token at half of what is left of its lease, until ctx ends, Vault refuses, or the
+// lease cannot be extended any further.
+func (s *VaultSession) keep(ctx context.Context) {
+	defer close(s.done)
+	if !s.auth.Renewable || s.auth.LeaseDuration <= 0 {
+		return
+	}
+	renewedOnce, failing := false, false
+	expires := time.Now().Add(time.Duration(s.auth.LeaseDuration) * time.Second)
+	for {
+		left := time.Until(expires)
+		if left <= 0 {
+			logger.Warnf("The job's Vault token expired before the job ended: %s", vaultMaxTTLHint)
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(max(left/2, vaultMinRenewInterval)):
+		}
+		if left = time.Until(expires); left <= 0 {
+			continue
+		}
+		// Half of what is left, so a request that hangs leaves time for another.
+		attempt, cancel := context.WithTimeout(ctx, left/2)
+		renewed, err := s.client.post(attempt, "token renewal", "token/renew-self", s.auth.ClientToken, struct{}{})
+		cancel()
+		if ctx.Err() != nil {
+			return
+		}
+		var refused *vaultStatusError
+		switch {
+		case errors.As(err, &refused) && refused.code == http.StatusForbidden && renewedOnce:
+			logger.Warnf("Vault ended the job's token before the job ended: %s", vaultMaxTTLHint)
+			return
+		case errors.As(err, &refused) && refused.code == http.StatusForbidden:
+			logger.Warnf("Vault does not let the job's token renew itself, so it lasts %s from login: %v", time.Duration(s.auth.LeaseDuration)*time.Second, err)
+			return
+		case err != nil:
+			if !failing {
+				logger.Warnf("Renewing the job's Vault token failed and is tried again until it expires: %v", err)
+			}
+			failing = true
+		default:
+			renewedOnce, failing = true, false
+			expires = time.Now().Add(time.Duration(renewed.LeaseDuration) * time.Second)
+		}
+	}
 }
 
 // vaultRunEnv assembles the environment a Terraform run needs to talk to Vault after a successful
@@ -140,44 +337,70 @@ func vaultRunEnv(address, namespace, authPath, clientToken, role string, caPEM [
 	return env, nil
 }
 
-// BuildVaultOIDCEnv is the platform-hosted-runner path: perform the Vault JWT login with the minted
-// token and return the run environment (VAULT_ADDR + VAULT_TOKEN + metadata).
-func BuildVaultOIDCEnv(ctx context.Context, address, role, namespace, authPath, encodedCACert, token, dir string) (map[string]string, error) {
-	caPEM := decodeVaultCACert(encodedCACert)
-	clientToken, err := vaultLogin(ctx, address, authPath, role, namespace, caPEM, token)
-	if err != nil {
-		return nil, err
-	}
-	return vaultRunEnv(address, namespace, authPath, clientToken, role, caPEM, dir)
+// vaultTransportVars carry the registration and the signed token from the API to the executor. The
+// job itself never sees them.
+var vaultTransportVars = []string{
+	"VAULT_OIDC_RAW_TOKEN", "VAULT_OIDC_ADDRESS", "VAULT_OIDC_ROLE", "VAULT_OIDC_NAMESPACE", "VAULT_OIDC_AUTH_PATH", "VAULT_OIDC_ENCODED_CACERT",
 }
 
-// MaterializeVaultToken is the self-hosted-agent counterpart. The API handler injects the raw token +
-// Vault config attrs (VAULT_OIDC_*) because only the agent's host can reach the customer's Vault. Here
-// the agent performs the login, sets VAULT_ADDR + VAULT_TOKEN (+ namespace/CA/metadata), and drops the
-// raw VAULT_OIDC_* keys. No-op when the raw token is absent.
-func MaterializeVaultToken(ctx context.Context, env map[string]string, dir string) error {
+// vaultRequired reports whether the job's owner said it needs Vault, with the variable HCP Terraform
+// uses to turn Vault credentials on for a workspace.
+func vaultRequired(env map[string]string) bool {
+	required, err := strconv.ParseBool(env["TFC_VAULT_PROVIDER_AUTH"])
+	return err == nil && required
+}
+
+// MaterializeVaultToken logs in to the Vault the organization registered, whose settings and signed
+// token arrive as VAULT_OIDC_* variables, and replaces them in env with VAULT_ADDR, VAULT_TOKEN and
+// their companions; a variable the job already sets keeps its value. The caller closes the session
+// when the job's processes have ended. Without a token in env there is nothing to do.
+//
+// The registration applies to every job of the organization, and a Vault role usually admits only
+// some of them, so a login that fails leaves the job without a Vault token and the session says why.
+// It is an error for a job that needs Vault (see vaultRequired).
+func MaterializeVaultToken(ctx context.Context, env map[string]string, dir string) (*VaultSession, error) {
 	token := env["VAULT_OIDC_RAW_TOKEN"]
 	if token == "" {
-		return nil
+		return nil, nil //nolint:nilnil // a job without a Vault registration has no session
 	}
-	address := env["VAULT_OIDC_ADDRESS"]
-	role := env["VAULT_OIDC_ROLE"]
-	namespace := env["VAULT_OIDC_NAMESPACE"]
-	authPath := env["VAULT_OIDC_AUTH_PATH"]
-	encodedCACert := env["VAULT_OIDC_ENCODED_CACERT"]
+	address, role, namespace, authPath := env["VAULT_OIDC_ADDRESS"], env["VAULT_OIDC_ROLE"], env["VAULT_OIDC_NAMESPACE"], env["VAULT_OIDC_AUTH_PATH"]
+	caPEM := decodeVaultCACert(env["VAULT_OIDC_ENCODED_CACERT"])
+	for _, name := range vaultTransportVars {
+		delete(env, name)
+	}
 
-	runEnv, err := BuildVaultOIDCEnv(ctx, address, role, namespace, authPath, encodedCACert, token, dir)
+	var auth vaultAuth
+	client, err := newVaultClient(address, namespace, caPEM)
+	if err == nil {
+		auth, err = client.login(ctx, authPath, role, token)
+	}
 	if err != nil {
-		return err
+		if client != nil {
+			client.close()
+		}
+		if ctx.Err() != nil || vaultRequired(env) {
+			return nil, err
+		}
+		// A token the operator passes through from the launcher's own environment is not this job's.
+		if os.Getenv("VAULT_TOKEN") != "" {
+			env["VAULT_TOKEN"] = ""
+		}
+		return &VaultSession{warning: fmt.Sprintf("Warning: continuing without a Vault token: %v.", err)}, nil
 	}
-	for k, v := range runEnv {
-		env[k] = v
+
+	keepCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
+	session := &VaultSession{client: client, auth: auth, stop: stop, done: make(chan struct{})}
+	go session.keep(keepCtx)
+	defer session.CloseOnPanic() //nolint:contextcheck // the revocation outlives a canceled job
+	runEnv, err := vaultRunEnv(address, namespace, authPath, auth.ClientToken, role, caPEM, dir)
+	if err != nil {
+		session.Close() //nolint:contextcheck // the revocation outlives a canceled job
+		return nil, err
 	}
-	delete(env, "VAULT_OIDC_RAW_TOKEN")
-	delete(env, "VAULT_OIDC_ADDRESS")
-	delete(env, "VAULT_OIDC_ROLE")
-	delete(env, "VAULT_OIDC_NAMESPACE")
-	delete(env, "VAULT_OIDC_AUTH_PATH")
-	delete(env, "VAULT_OIDC_ENCODED_CACERT")
-	return nil
+	for name, value := range runEnv {
+		if env[name] == "" {
+			env[name] = value
+		}
+	}
+	return session, nil
 }
