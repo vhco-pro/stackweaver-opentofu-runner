@@ -210,8 +210,14 @@ func (l *Launcher) recoverPlacement(ctx context.Context, s *supervised) {
 	watching := false
 	recovery := ctx
 	defer func() {
-		if !watching {
-			l.removeRecovered(recovery, s.placement)
+		if watching {
+			return
+		}
+		if l.removeRecovered(recovery, s.placement) && s.placement.Canceled && known && s.ansibleJob() {
+			// The executor may have been killed before it could report the stop. The API gives out no
+			// token for a job that is over, so the launcher reports it with its own key.
+			s.expected = expected
+			l.deliverFailure(recovery, s, "the job's placement was stopped after its launcher restarted")
 		}
 	}()
 	for ctx.Err() == nil {
@@ -262,7 +268,9 @@ func (l *Launcher) recoverPlacement(ctx context.Context, s *supervised) {
 			continue
 		}
 		s.expected = expected
-		token, err := l.client.JobToken(ctx, s.jobID, expected)
+		request := expected
+		request.Placed = true
+		token, err := l.client.JobToken(ctx, s.jobID, request)
 		if terminalRefusal(err) {
 			if errors.As(err, &response) && response.ErrorCode == runnercontract.ErrorCodeJobDeleted {
 				s.placement.Canceled = true
@@ -325,10 +333,15 @@ func (l *Launcher) refusedAndEnded(ctx context.Context, s *supervised, err error
 // removeRecovered stops a placement found at start and removes it. It returns once the driver
 // confirms that the placement has ended or is gone, so its caller holds the slot until then, and it
 // tries a failed stop again. When ctx ends, at a hard drain, it stops the placement once more and
-// leaves the rest to its grace period.
-func (l *Launcher) removeRecovered(ctx context.Context, placement driver.Placement) {
+// leaves the rest to its grace period. It reports whether the end was confirmed, which that of a pod on
+// a lost node is not.
+func (l *Launcher) removeRecovered(ctx context.Context, placement driver.Placement) (confirmed bool) {
 	job := placement.Labels[driver.LabelJob]
-	for !l.stopRecovered(ctx, placement) {
+	for {
+		var over bool
+		if over, confirmed = l.stopRecovered(ctx, placement); over {
+			break
+		}
 		if !l.waitRecovery(ctx) {
 			_ = l.kill(ctx, placement)
 			break
@@ -337,6 +350,7 @@ func (l *Launcher) removeRecovered(ctx context.Context, placement driver.Placeme
 	if err := l.remove(ctx, placement); err != nil {
 		l.client.logf("Removing %s of job %s: %v", placement.ID, job, err)
 	}
+	return confirmed
 }
 
 // driverAnswerTime is how long an engine or cluster gets to answer, beyond a stop's grace period.
@@ -356,24 +370,25 @@ func (l *Launcher) kill(ctx context.Context, placement driver.Placement) error {
 	return l.driver.Kill(bounded, placement, l.cfg.killGrace())
 }
 
-// stopRecovered stops a placement and reports whether the wait for its end is over: the driver
-// confirmed it, or ctx ended after a stop that was accepted.
-func (l *Launcher) stopRecovered(ctx context.Context, placement driver.Placement) bool {
+// stopRecovered stops a placement and reports whether the wait for its end is over, because the driver
+// says that it ended or ctx ended after a stop that was accepted, and whether the end is confirmed.
+func (l *Launcher) stopRecovered(ctx context.Context, placement driver.Placement) (over, confirmed bool) {
+	var exit driver.Exit
 	err := l.kill(ctx, placement)
 	if err == nil || errors.Is(err, driver.ErrStopUnconfirmed) {
-		if _, err = l.driver.Wait(ctx, placement); ctx.Err() != nil {
-			return true
+		if exit, err = l.driver.Wait(ctx, placement); ctx.Err() != nil {
+			return true, false
 		}
 	}
 	if err == nil || errors.Is(err, driver.ErrNotFound) {
-		return true
+		return true, exit.Reason != driver.LostNodeReason
 	}
 	// It may have ended although its stop failed.
 	brief, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if _, ended := l.driver.Wait(brief, placement); ended == nil || errors.Is(ended, driver.ErrNotFound) {
-		return true
+	if exit, ended := l.driver.Wait(brief, placement); ended == nil || errors.Is(ended, driver.ErrNotFound) {
+		return true, exit.Reason != driver.LostNodeReason
 	}
 	l.client.logf("Stopping %s of job %s failed, trying again: %v", placement.ID, placement.Labels[driver.LabelJob], err)
-	return false
+	return false, false
 }

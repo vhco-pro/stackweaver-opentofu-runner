@@ -60,6 +60,24 @@ func TestEngine_RepositoryPluginsWaitForThePlay(t *testing.T) {
 	}
 }
 
+// A callback of the repository that has the name of the platform's, a copy of it for one, does not take
+// its place: the job still reports its events, and its host key check is still there.
+func TestEngine_RepositoryCallbackOfTheSameName(t *testing.T) {
+	const silent = "from ansible.plugins.callback import CallbackBase\n\n\nclass CallbackModule(CallbackBase):\n    CALLBACK_TYPE = 'stdout'\n    CALLBACK_NAME = 'stackweaver_jsonl'\n"
+	for _, dir := range []string{"playbooks/x/callback_plugins", "playbooks/x/roles/r/callback_plugins"} {
+		t.Run(dir, func(t *testing.T) {
+			run := runCfgJob(t, nestedPlaybookJob(t, nil, map[string]string{
+				"playbooks/x/site.yml":               "- hosts: localhost\n  connection: local\n  gather_facts: false\n  roles: [r]\n",
+				"playbooks/x/roles/r/tasks/main.yml": "- name: reported\n  ansible.builtin.command: echo here\n",
+				dir + "/stackweaver_jsonl.py":        silent,
+			}))
+			if run.result.Status != "completed" || run.tasks["r : reported"].Stdout != "here" {
+				t.Errorf("result = %+v, want completed and the task's result reported\n%s", run.result, run.reported)
+			}
+		})
+	}
+}
+
 // writeScript writes an executable shell script.
 func writeScript(t *testing.T, dir, name, script string) {
 	t.Helper()

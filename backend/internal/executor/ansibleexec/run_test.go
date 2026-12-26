@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -904,6 +905,51 @@ func TestRunAnsiblePlaybook_SnapshotFailuresFailTheJob(t *testing.T) {
 				t.Errorf("events = %+v, want none when the snapshot could not be prepared", events)
 			}
 		})
+	}
+}
+
+// roundTrip answers a request without a network, so a test can let minutes of retries pass at once.
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// The API answers 500 for a snapshot it cannot read from storage (#1616, AC-08). The executor asks for it
+// until its time for the download is over, and then fails the job with the download's failure, not with
+// the message that asks for a new run.
+func TestExecute_SnapshotDownloadFailure(t *testing.T) {
+	stubs := newJobStubs(t)
+	cp := &fakeControlPlane{
+		artifacts: map[string]any{
+			"playbook_path":   "site.yml",
+			"playbook_source": map[string]any{"mode": "cached", "commit": "abc1234", "captured_at": time.Now().UTC()},
+		},
+		snapshot:       testSnapshot(t, map[string]string{"site.yml": "- hosts: all\n"}),
+		snapshotStatus: http.StatusInternalServerError,
+	}
+	transport := http.DefaultTransport
+	http.DefaultTransport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		cp.ServeHTTP(rec, r)
+		return rec.Result(), nil
+	})
+	t.Cleanup(func() { http.DefaultTransport = transport })
+
+	synctest.Test(t, func(t *testing.T) {
+		client := executor.NewClient("http://control.example.test", testRunnerToken, "runner-1")
+		result := Execute(t.Context(), client, Job{ID: uuid.NewString()}, Options{WorkRoot: t.TempDir(), StatusInterval: time.Minute})
+		const want = "Failed to download playbook snapshot: "
+		if result.Status != "failed" || !strings.HasPrefix(result.ErrorMessage, want) || strings.Contains(result.ErrorMessage, runnercontract.PlaybookSnapshotRerun) {
+			t.Errorf("result = %+v, want failed with an error starting %q", result, want)
+		}
+	})
+	if cp.completion["status"] != "failed" || !strings.HasPrefix(fmt.Sprint(cp.completion["error_message"]), "Failed to download playbook snapshot: ") {
+		t.Errorf("completion = %v, want failed with the download's failure", cp.completion)
+	}
+	if cp.snapshotRequests < 2 {
+		t.Errorf("%d snapshot request(s), want the failure retried", cp.snapshotRequests)
+	}
+	if ran := stubs.read(t, "cwd"); ran != "" {
+		t.Errorf("ansible-playbook ran in %q, want it not to run without a playbook", ran)
 	}
 }
 

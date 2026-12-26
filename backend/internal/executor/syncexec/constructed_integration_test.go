@@ -151,7 +151,12 @@ func executeWorkItem(t *testing.T, rt *ansible.WorkItemRuntime, item *models.Wor
 	if err != nil {
 		t.Fatalf("building the command of work item %s: %v", item.ID, err)
 	}
-	arts := runnercontract.WorkItemArtifacts{ContractVersion: runnercontract.Version, JobID: item.ID, Kind: item.Kind, Inventory: cmd}
+	executeArtifacts(t, rt, item, runnercontract.WorkItemArtifacts{ContractVersion: runnercontract.Version, JobID: item.ID, Kind: item.Kind, Inventory: cmd})
+}
+
+// executeArtifacts runs a started work item on arts and persists what the executor reports.
+func executeArtifacts(t *testing.T, rt *ansible.WorkItemRuntime, item *models.WorkItem, arts runnercontract.WorkItemArtifacts) {
+	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/artifacts"):

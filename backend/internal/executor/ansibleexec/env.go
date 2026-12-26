@@ -16,14 +16,26 @@ const (
 	sshHostKeyCheckingVar = "ANSIBLE_SSH_HOST_KEY_CHECKING"
 	sshArgsVar            = "ANSIBLE_SSH_ARGS"
 	retryFilesVar         = "ANSIBLE_RETRY_FILES_ENABLED"
+	// hostKeyPolicyVar tells the output callback whether the operator requires host key checking. It is
+	// Stackweaver's own, so that no setting of Ansible's stands in for it, and is set either way.
+	hostKeyPolicyVar = "STACKWEAVER_HOST_KEY_POLICY"
 )
 
 // sshSharing are ssh's arguments for one connection per host and play.
 const sshSharing = "-o ControlMaster=auto -o ControlPersist=60s"
 
-// paramikoChecking makes the paramiko connection plugin, which an execution environment can hold,
-// check the host's key and never accept an unknown one.
-var paramikoChecking = []string{"ANSIBLE_PARAMIKO_HOST_KEY_CHECKING=true", "ANSIBLE_PARAMIKO_HOST_KEY_AUTO_ADD=false"}
+// pluginChecking makes the connection plugins that do not run ssh check the host's key and never
+// accept an unknown one: network_cli, libssh, netconf, and the paramiko plugin, which an execution
+// environment can hold. Each has a variable of its own beside ANSIBLE_HOST_KEY_CHECKING, and a setting
+// that adds an unknown key and goes on, which an ansible.cfg could turn on.
+var pluginChecking = []string{
+	"ANSIBLE_PARAMIKO_HOST_KEY_CHECKING=true",
+	"ANSIBLE_LIBSSH_HOST_KEY_CHECKING=true",
+	"ANSIBLE_NETCONF_HOST_KEY_CHECKING=true",
+	"ANSIBLE_HOST_KEY_AUTO_ADD=false", // network_cli
+	"ANSIBLE_LIBSSH_HOST_KEY_AUTO_ADD=false",
+	"ANSIBLE_PARAMIKO_HOST_KEY_AUTO_ADD=false",
+}
 
 // decidedVars are the variables the executor alone decides. One it leaves out is left to the job's
 // ansible.cfg, so no other source may set it.
@@ -70,7 +82,7 @@ func inheritedEnv() []string {
 	for _, setting := range boundSSHSettings {
 		names = append(names, setting.variable)
 	}
-	for _, kv := range paramikoChecking {
+	for _, kv := range pluginChecking {
 		name, _, _ := strings.Cut(kv, "=")
 		names = append(names, name)
 	}
@@ -83,14 +95,15 @@ func inheritedEnv() []string {
 type stageEnv struct {
 	// tool holds the deployment's mirrors, proxy and CA, the job's home and its ANSIBLE_CONFIG.
 	tool []string
-	// secretDir is the job's secret directory, callbackPlugins the directory of the output callback.
-	secretDir, callbackPlugins string
+	// secretDir is the job's secret directory, callback the name of the output callback and
+	// callbackPlugins where Ansible finds it.
+	secretDir, callback, callbackPlugins string
 }
 
 // newStageEnv writes the output callback into secretDir and returns the job's environment for tool.
 func newStageEnv(tool []string, secretDir string) (stageEnv, error) {
-	plugins, err := writeCallback(secretDir)
-	return stageEnv{tool: tool, secretDir: secretDir, callbackPlugins: plugins}, err
+	name, plugins, err := writeCallback(secretDir)
+	return stageEnv{tool: tool, secretDir: secretDir, callback: name, callbackPlugins: plugins}, err
 }
 
 // with returns the environment of a stage whose job variables are own: what inheritedEnv admits of the
@@ -106,9 +119,14 @@ func (e stageEnv) with(own ...string) []string {
 	}
 	// The JSONL callback gives structured events as they happen, which the API parses into host
 	// facts, task details and stats. The executor brings it, so every image reports alike (#933, D6).
-	env = append(withoutVars(env, decidedVars),
+	policy := "optional"
+	if hostKeyCheckingForced() {
+		policy = "required"
+	}
+	env = append(withoutVars(env, append(slices.Clone(decidedVars), hostKeyPolicyVar)),
+		hostKeyPolicyVar+"="+policy,
 		"ANSIBLE_CALLBACK_PLUGINS="+e.callbackPlugins,
-		"ANSIBLE_STDOUT_CALLBACK="+CallbackName,
+		"ANSIBLE_STDOUT_CALLBACK="+e.callback,
 		"ANSIBLE_LOAD_CALLBACK_PLUGINS=true",
 		retryFilesVar+"=false",
 	)
@@ -140,8 +158,8 @@ func withoutVars(env, names []string) []string {
 // sshEnv is the play's SSH settings, given what its ansible.cfg sets. An environment variable beats
 // the file, so a setting the file may choose gets no variable.
 //
-//   - forced, the operator's switch: the ssh and paramiko plugins check the host's key, whatever the
-//     file says. The ssh arguments, which Ansible gives to scp and sftp as well, state it, so that it
+//   - forced, the operator's switch: the ssh, paramiko and network plugins check the host's key,
+//     whatever the file says. The ssh arguments, which Ansible gives to scp and sftp as well, state it, so that it
 //     does not rest on a default of ssh. A file that selects another connection plugin is outside it.
 //   - callback, a job a provisioning callback started: it is for the host that called, so the file's
 //     settings of the ssh plugin, which could name another, do not apply.
@@ -155,7 +173,7 @@ func sshEnv(file cfgSettings, forced, callback bool, controlDir string) []string
 	switch {
 	case forced:
 		env = append(env, hostKeyCheckingVar+"=true", sshHostKeyCheckingVar+"=true")
-		env = append(env, paramikoChecking...)
+		env = append(env, pluginChecking...)
 	case !checking:
 		env = append(env, hostKeyCheckingVar+"=false")
 	}

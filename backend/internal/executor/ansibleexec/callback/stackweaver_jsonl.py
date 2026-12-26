@@ -25,10 +25,15 @@ DOCUMENTATION = """
 import copy
 import datetime
 import json
+import os
+import pwd
+import sys
 
+from ansible.errors import AnsibleError
 from ansible.module_utils.common.text.converters import to_text
 from ansible.parsing.ajson import AnsibleJSONEncoder
 from ansible.plugins.callback import CallbackBase
+from ansible.plugins.loader import connection_loader
 
 # Strategies that run a task on every host before the next task starts: a task's start is one
 # event for all hosts. Under any other strategy each host starts a task on its own.
@@ -37,6 +42,114 @@ _LOCKSTEP = frozenset(("linear", "debug"))
 
 def _now():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+# Whether the operator requires host key checking, which the executor states either way (env.go).
+_HOST_KEYS_REQUIRED = os.environ.get("STACKWEAVER_HOST_KEY_POLICY") == "required"
+
+_NETCOMMON = "ansible_collections.ansible.netcommon.plugins.connection."
+_CHECKED = tuple(_NETCOMMON + name for name in ("network_cli", "libssh", "netconf"))
+
+
+def _refuse(connection, reason):
+    raise AnsibleError(
+        "Stackweaver did not connect to %s: this installation requires host key checking, and %s"
+        % (connection._play_context.remote_addr, reason)
+    )
+
+
+def _turned_off_by(connection):
+    """What turns host key checking off for this connection, or None when it is on."""
+    connections = [connection]
+    if getattr(connection, "ssh_type", None) == "libssh":
+        connections.append(connection.ssh_type_conn)  # it has a variable of its own
+    for each in connections:
+        value, origin = each.get_option_and_origin("host_key_checking")
+        if not value:
+            kind, _, name = to_text(origin).partition("var: ")
+            return "the variable " + name if not kind and name else "a setting of the connection"
+    return None
+
+
+def _other_known_hosts(libssh_file):
+    """The known hosts file the libssh connection in this file reads by default, None for the job's own.
+
+    Unless a connection names the file, libssh reads the one in the home directory of the password
+    database, which is not the job's home in every image, and the machine's own."""
+    with open(libssh_file, encoding="utf-8") as f:
+        if "knownhosts" in f.read():
+            return None
+    try:
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        return None  # libssh takes HOME then
+    if os.path.realpath(home) == os.path.realpath(os.path.expanduser("~")):
+        return None
+    return os.path.join(home, ".ssh", "known_hosts")
+
+
+def _check_host_key_settings(connection, options, display):
+    """Raises when a network connection is about to connect without checking the device's host key.
+
+    options are those it connects with. An ansible.netcommon the image did not correct can drop the
+    settings on the way to paramiko. Its libssh connection checks the key, so that one goes on, with a
+    warning when its default is not the file of the job's own, whether that other file exists or not."""
+    off = _turned_off_by(connection)
+    if off is not None:
+        _refuse(connection, "%s turns it off for this device. Remove it, and give the job the device's key." % off)
+    plugin_file = sys.modules[type(connection).__module__].__file__
+    directory = os.path.dirname(plugin_file)
+    if os.path.basename(plugin_file) == "netconf.py":
+        return
+    collection = os.path.dirname(os.path.dirname(directory))
+    remove = (
+        "remove ansible.netcommon from the repository's requirements and collections directories, so that "
+        "the job uses the one in Stackweaver's job image."
+    )
+    if not options.get("host_key_checking") or options.get("host_key_auto_add"):
+        _refuse(
+            connection,
+            "the ansible.netcommon collection in %s does not pass it on to the library that connects. %s"
+            % (collection, remove[0].upper() + remove[1:]),
+        )
+    if getattr(connection, "ssh_type", "libssh") != "libssh":
+        return
+    known_hosts = _other_known_hosts(os.path.join(directory, "libssh.py"))
+    if known_hosts is not None:
+        display.warning(
+            "The libssh connection of the ansible.netcommon collection in %s by default looks for known host keys in "
+            "%s, not in the job's ~/.ssh/known_hosts. If it refuses a device whose key the job has, %s"
+            % (collection, known_hosts, remove)
+        )
+
+
+def _require_host_keys(display):
+    """Puts the check above in front of every network_cli, libssh and netconf connection of the play.
+
+    A task's worker loads its connection plugin through this loader. The persistent ones then hand
+    their options, by get_options, to the process that connects."""
+    load = connection_loader.get_with_context
+
+    def get_with_context(name, *args, **kwargs):
+        result = load(name, *args, **kwargs)
+        connection = result.object
+        if type(connection).__module__ not in _CHECKED:
+            return result
+        get_options, connect = connection.get_options, connection._connect
+
+        def checked_options(*args, **kwargs):
+            options = get_options(*args, **kwargs)
+            _check_host_key_settings(connection, options, display)
+            return options
+
+        def checked_connect(*args, **kwargs):
+            _check_host_key_settings(connection, get_options(), display)
+            return connect(*args, **kwargs)
+
+        connection.get_options, connection._connect = checked_options, checked_connect
+        return result
+
+    connection_loader.get_with_context = get_with_context
 
 
 class CallbackModule(CallbackBase):
@@ -50,6 +163,8 @@ class CallbackModule(CallbackBase):
         self._task = None
         self._per_host = {}
         self._lockstep = True
+        if _HOST_KEYS_REQUIRED:
+            _require_host_keys(self._display)
 
     def _emit(self, event, doc):
         doc["_event"] = event

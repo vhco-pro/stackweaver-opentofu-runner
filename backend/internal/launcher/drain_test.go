@@ -212,8 +212,8 @@ func TestSupervisionReportsACrashAndStopsACancel(t *testing.T) {
 }
 
 // A job deleted while it runs answers 404 with job-deleted. Its
-// placement is stopped and removed as a cancel is, nobody is waiting for the play any more, and no
-// failure is reported for a job that no longer exists.
+// placement is stopped and removed as a cancel is, and the launcher reports nothing: the executor
+// reported the stop itself.
 func TestSupervisionStopsAPlacementWhoseJobWasDeleted(t *testing.T) {
 	api := newFakeAPI(t, runnercontract.CapabilityJobToken, runnercontract.CapabilityClaimRecovery)
 	d := newFakeDriver("container")
@@ -237,6 +237,67 @@ func TestSupervisionStopsAPlacementWhoseJobWasDeleted(t *testing.T) {
 	}
 	if _, _, failed, _ := api.snapshot(); failed["job-deleted"] != "" {
 		t.Errorf("a deleted job was reported failed: %q", failed["job-deleted"])
+	}
+}
+
+// An executor of a deleted job that was killed before it could report is reported by the launcher: its
+// execution outlives the job's row, and a workflow run waits for its end.
+func TestSupervisionReportsAKilledExecutorOfADeletedJob(t *testing.T) {
+	const job = "job-killed"
+	api := newFakeAPI(t, runnercontract.CapabilityJobToken, runnercontract.CapabilityClaimRecovery)
+	d := newFakeDriver("container")
+	d.onKill = func(id string) { d.end(id, 137) }
+	l := New(testConfig(api), d)
+	l.goos = "linux"
+	api.offer(runnercontract.PendingJob{JobID: job, JobType: "ansible_job"})
+
+	runLauncher(t, l)
+	eventually(t, "the job placed", func() bool { return len(d.placements()) == 1 })
+	api.mu.Lock()
+	api.statuses[job] = "deleted"
+	api.mu.Unlock()
+	eventually(t, "its placement removed", func() bool { _, ok := d.removal(job); return ok })
+	if p, _ := d.removal(job); !p.Canceled {
+		t.Errorf("the deleted job's placement was removed as a failure: %+v", p)
+	}
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	reason, token := api.failed[job], api.failedBy[job]
+	if want := "the job's process ended with exit code 137 without reporting"; reason != want || token != "swj-"+job {
+		t.Errorf("the launcher reported %q with %q, want %q with the job token", reason, token, want)
+	}
+}
+
+// A job deleted while it runs gives its slot back once it has stopped, whichever engine ran it: the API's
+// answer to the report of its end is final.
+func TestSupervisionFreesTheSlotsOfDeletedJobs(t *testing.T) {
+	jobs := []runnercontract.PendingJob{{JobID: "job-gone", JobType: "ansible_job"}, {JobID: "run-gone", JobType: "tofu_run"}}
+	api := newFakeAPI(t, runnercontract.CapabilityJobToken, runnercontract.CapabilityClaimRecovery)
+	d := newFakeDriver("container")
+	d.onKill = func(id string) { d.end(id, 137) } // killed before it could report
+	l := New(testConfig(api), d)
+	l.goos = "linux"
+	free := func(want int) func() bool {
+		return func() bool {
+			api.mu.Lock()
+			defer api.mu.Unlock()
+			return api.free == want
+		}
+	}
+	api.offer(jobs...)
+
+	runLauncher(t, l)
+	eventually(t, "both slots taken", func() bool { return len(d.placements()) == 2 && free(0)() })
+	api.mu.Lock()
+	for _, job := range jobs {
+		api.statuses[job.JobID] = "deleted"
+	}
+	api.mu.Unlock()
+	eventually(t, "both slots free", free(2))
+	for _, job := range jobs {
+		if n := len(api.reports(job.JobID)); n != 1 {
+			t.Errorf("the end of %s was reported %d times, want once", job.JobID, n)
+		}
 	}
 }
 

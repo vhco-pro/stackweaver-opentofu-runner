@@ -116,9 +116,13 @@ func TestPlayEnv_SSHSettings(t *testing.T) {
 		"ANSIBLE_SSH_EXECUTABLE": "ssh", "ANSIBLE_SCP_EXECUTABLE": "scp", "ANSIBLE_SFTP_EXECUTABLE": "sftp",
 		"ANSIBLE_SSH_CONTROL_PATH": "", "ANSIBLE_SSH_CONTROL_PATH_DIR": controlDir,
 	}
-	paramiko := map[string]string{"ANSIBLE_PARAMIKO_HOST_KEY_CHECKING": "true", "ANSIBLE_PARAMIKO_HOST_KEY_AUTO_ADD": "false"}
+	// plugins are the variables of the connection plugins that do not run ssh.
+	plugins := map[string]string{
+		"ANSIBLE_PARAMIKO_HOST_KEY_CHECKING": "true", "ANSIBLE_LIBSSH_HOST_KEY_CHECKING": "true", "ANSIBLE_NETCONF_HOST_KEY_CHECKING": "true",
+		"ANSIBLE_PARAMIKO_HOST_KEY_AUTO_ADD": "false", "ANSIBLE_LIBSSH_HOST_KEY_AUTO_ADD": "false", "ANSIBLE_HOST_KEY_AUTO_ADD": "false",
+	}
 	with := func(sets ...map[string]string) map[string]string {
-		all := map[string]string{"ANSIBLE_RETRY_FILES_ENABLED": "false"}
+		all := map[string]string{"ANSIBLE_RETRY_FILES_ENABLED": "false", "STACKWEAVER_HOST_KEY_POLICY": "optional"}
 		for _, set := range sets {
 			for name, value := range set {
 				all[name] = value
@@ -126,9 +130,9 @@ func TestPlayEnv_SSHSettings(t *testing.T) {
 		}
 		return all
 	}
-	forced := with(bound, paramiko, map[string]string{"ANSIBLE_HOST_KEY_CHECKING": "true", "ANSIBLE_SSH_HOST_KEY_CHECKING": "true", "ANSIBLE_SSH_ARGS": strict})
-	names := []string{"ANSIBLE_HOST_KEY_CHECKING", "ANSIBLE_SSH_HOST_KEY_CHECKING", "ANSIBLE_SSH_ARGS", "ANSIBLE_RETRY_FILES_ENABLED"}
-	for _, set := range []map[string]string{bound, paramiko} {
+	forced := with(bound, plugins, map[string]string{"ANSIBLE_HOST_KEY_CHECKING": "true", "ANSIBLE_SSH_HOST_KEY_CHECKING": "true", "ANSIBLE_SSH_ARGS": strict, "STACKWEAVER_HOST_KEY_POLICY": "required"})
+	names := []string{"ANSIBLE_HOST_KEY_CHECKING", "ANSIBLE_SSH_HOST_KEY_CHECKING", "ANSIBLE_SSH_ARGS", "ANSIBLE_RETRY_FILES_ENABLED", "STACKWEAVER_HOST_KEY_POLICY"}
+	for _, set := range []map[string]string{bound, plugins} {
 		names = slices.AppendSeq(names, maps.Keys(set))
 	}
 	slices.Sort(names)

@@ -179,8 +179,8 @@ github.com/mattn/go-sqlite3 v1.14.22 h1:2gZY6PC6kBnID23Tichd1K+Z0oS6nE/XwU+Vz/5o
 github.com/mattn/go-sqlite3 v1.14.22/go.mod h1:Uh1q+B4BYcTPb+yiD3kU8Ct7aC0hY9fxUwlHK0RXw+Y=
 github.com/michielvha/logger v0.1.2 h1:vmw6YpoYP/DBZInSuLzOMxI6+n5wTkHKV5cMrIeCdQs=
 github.com/michielvha/logger v0.1.2/go.mod h1:YJjpbm0AlPmmLBFO8tPyBAruWMJisu2sPo/DX9qxKJk=
-github.com/michielvha/stackweaver/core v0.687.0 h1:If19K5BBglf+l7he7v9JsaRtsbImLueKT8nswGkmlII=
-github.com/michielvha/stackweaver/core v0.687.0/go.mod h1:uafwK44CvI6ObI/3dzcc25ipACCbbe7Ac0sZKdOr0JI=
+github.com/michielvha/stackweaver/core v0.688.0 h1:4TGZTdQGC1qi8UtK8QL67tVD15S9I3rPoqQZmUo/T0A=
+github.com/michielvha/stackweaver/core v0.688.0/go.mod h1:uafwK44CvI6ObI/3dzcc25ipACCbbe7Ac0sZKdOr0JI=
 github.com/microsoft/go-mssqldb v1.7.2 h1:CHkFJiObW7ItKTJfHo1QX7QBBD1iV+mn1eOyRP3b/PA=
 github.com/microsoft/go-mssqldb v1.7.2/go.mod h1:kOvZKUdrhhFQmxLZqbwUV0rHkNkZpthMITIb2Ko1IoA=
 github.com/mitchellh/go-wordwrap v1.0.1 h1:TLuKupo69TCn6TQSyGxwI1EblZZEsQ0vMlAFQflz0v0=
