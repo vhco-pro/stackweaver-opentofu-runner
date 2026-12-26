@@ -193,3 +193,33 @@ func createTemp(t *testing.T) (*os.File, error) {
 	}
 	return f, err
 }
+
+// RunStopped says what ended the command, not whether its context has ended by the time its output is
+// delivered.
+func TestRunStoppedSaysWhatEndedTheCommand(t *testing.T) {
+	shortOrphanPipeWait(t)
+	for _, c := range []struct {
+		name, script string
+		writer       time.Duration
+		want         bool
+	}{
+		{"running at the deadline", "echo started; exec sleep 30", 0, true},
+		{"failed before the deadline, its output delivered after it", "echo done; exit 2", 700 * time.Millisecond, false},
+		{"succeeded before the deadline, its output delivered after it", "echo done", 700 * time.Millisecond, false},
+		{"killed by something else before the deadline", "echo done; kill -9 $$", 700 * time.Millisecond, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "sh", "-c", c.script) //nolint:gosec // the scripts are the constants of the table above
+			cmd.Stdout = &slowWriter{delay: c.writer}
+			stopped, err := RunStopped(ctx, cmd)
+			if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				t.Fatal("the deadline had not passed when the output was delivered")
+			}
+			if stopped != c.want {
+				t.Errorf("stopped = %t (%v), want %t", stopped, err, c.want)
+			}
+		})
+	}
+}

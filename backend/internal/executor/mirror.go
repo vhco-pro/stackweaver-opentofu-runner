@@ -124,3 +124,40 @@ func GalaxyTokenEnv(m *runnercontract.Mirror) []string {
 	}
 	return env
 }
+
+// galaxyServerOptions are the options of a Galaxy server that Ansible reads from a variable.
+var galaxyServerOptions = []string{"URL", "TOKEN", "USERNAME", "PASSWORD", "AUTH_URL", "CLIENT_ID", "CLIENT_SECRET", "VALIDATE_CERTS", "API_VERSION", "TIMEOUT"}
+
+// GalaxyServerVars are the variables Ansible reads the server called name from, its URL first. Two servers can share
+// one: the URL of hub_auth and the AUTH_URL of hub are the same variable.
+func GalaxyServerVars(name string) []string {
+	names := make([]string, len(galaxyServerOptions))
+	for i, option := range galaxyServerOptions {
+		names[i] = "ANSIBLE_GALAXY_SERVER_" + strings.ToUpper(name) + "_" + option
+	}
+	return names
+}
+
+// StoredGalaxyServerEnv is a server of a stored ansible.cfg as the variables Ansible reads it from,
+// for the ansible-galaxy commands alone. Every option is set, one the file leaves out to the empty
+// value, so that nothing of the server comes from a section or a deployment server of the same name:
+// its credential goes to its own address and nowhere else.
+func StoredGalaxyServerEnv(s runnercontract.GalaxyServer) []string {
+	validateCerts := "true"
+	if s.ValidateCerts != nil && !*s.ValidateCerts {
+		validateCerts = "false"
+	}
+	prefix := "ANSIBLE_GALAXY_SERVER_" + strings.ToUpper(s.Name) + "_"
+	return []string{
+		prefix + "URL=" + s.URL,
+		prefix + "TOKEN=" + s.Token,
+		prefix + "USERNAME=" + s.Username,
+		prefix + "PASSWORD=" + s.Password,
+		prefix + "AUTH_URL=" + s.AuthURL,
+		prefix + "CLIENT_ID=" + s.ClientID,
+		prefix + "CLIENT_SECRET=" + s.ClientSecret,
+		prefix + "VALIDATE_CERTS=" + validateCerts,
+		prefix + "API_VERSION=" + s.APIVersion,
+		prefix + "TIMEOUT=" + s.Timeout,
+	}
+}

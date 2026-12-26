@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,11 +30,19 @@ type GalaxyInstall struct {
 	// PlaybookDir is the directory the job's playbook is in. Its requirements files are used when
 	// the repository root has none; empty means the root.
 	PlaybookDir string
-	// Env is extra environment for the ansible-galaxy commands, added to what
-	// ansible.InheritedEnv admits of the runner's environment. The executor uses it to point
-	// ansible-galaxy at the job's ansible.cfg, which is where a private Galaxy server is
-	// configured, and at the deployment's mirror block.
+	// Env is the environment of the install's commands, which stageEnv builds: the job's ansible.cfg
+	// and the deployment's mirror block among them. Nil stands for what ansible.InheritedEnv admits of
+	// the runner's environment, never for the whole of it.
 	Env []string
+	// AuthEnv is the environment of the ansible-galaxy commands alone, after Env: the Galaxy servers
+	// that come with a credential. No other command of the install gets it, whether the executor
+	// starts it, as a Git lookup, or ansible-galaxy does (hideFromSCM).
+	AuthEnv []string
+	// Refused is why the job's Galaxy servers cannot be used; nil when they can. It fails an install,
+	// and a job without requirements does not notice it.
+	Refused error
+	// ServersNote is what the job's output says of the servers before an install; empty for nothing.
+	ServersNote string
 	// Cache is the job's organization's verified cache; nil for none.
 	Cache *GalaxyCache
 	// ResolveRef resolves a git source's branch or tag to the commit it names now, so the source
@@ -43,6 +52,88 @@ type GalaxyInstall struct {
 	Image *imageCollections
 	// Mask hides the job's secret values in what the executor logs of ansible-galaxy; nil hides none.
 	Mask *outputmask.Mask
+}
+
+// galaxyServers is what the Galaxy install of one job is told of its servers.
+type galaxyServers struct {
+	// defaultList is the deployment's server list, for a job for which nothing else names one.
+	defaultList string
+	// authEnv holds the servers' credentials with the settings that decide where each is sent.
+	authEnv []string
+	// stored names the stored servers the install can use, in the order of the list it uses.
+	stored []string
+	// conflict is set when two of the servers cannot be used in one job.
+	conflict error
+}
+
+const galaxyServerListVar = "ANSIBLE_GALAXY_SERVER_LIST"
+
+// selectGalaxyServers decides which servers a job's install uses. repositoryList is the list its
+// repository's ansible.cfg names. That one wins and selects by name, so a stored server it leaves out
+// is not used; then the stored list, then the deployment's. Of two servers whose names differ only in
+// case, the stored one replaces the deployment's, because Ansible reads both from the same variables.
+// A credential goes to the install only for a server of the list.
+func selectGalaxyServers(arts *runnercontract.AnsibleArtifacts, repositoryList []string) galaxyServers {
+	var out galaxyServers
+	stored, mirror := arts.StoredGalaxy, arts.Mirror
+	if stored == nil {
+		stored = &runnercontract.StoredGalaxy{}
+	}
+	if mirror == nil {
+		mirror = &runnercontract.Mirror{}
+	}
+	list := repositoryList
+	if len(list) == 0 {
+		list = stored.ServerList
+	}
+	if len(list) > 0 {
+		// Also for the repository's own list, so that the servers checked here are the ones used.
+		out.authEnv = append(out.authEnv, galaxyServerListVar+"="+strings.Join(list, ","))
+	} else if out.defaultList = executor.GalaxyServerList(mirror); out.defaultList != "" {
+		list = strings.Split(out.defaultList, ",")
+	}
+
+	named := func(servers []runnercontract.GalaxyServer, name string) int {
+		return slices.IndexFunc(servers, func(s runnercontract.GalaxyServer) bool { return strings.EqualFold(s.Name, name) })
+	}
+	var active []string
+	for i, name := range list {
+		if slices.ContainsFunc(list[:i], func(earlier string) bool { return strings.EqualFold(earlier, name) }) {
+			continue
+		}
+		active = append(active, name)
+		if i := named(stored.Servers, name); i >= 0 {
+			out.stored = append(out.stored, stored.Servers[i].Name)
+			out.authEnv = append(out.authEnv, executor.StoredGalaxyServerEnv(stored.Servers[i])...)
+		} else if i := named(mirror.GalaxyServers, name); i >= 0 {
+			out.authEnv = append(out.authEnv, executor.GalaxyTokenEnv(&runnercontract.Mirror{GalaxyServers: mirror.GalaxyServers[i : i+1]})...)
+		}
+	}
+	out.conflict = sharedServerVar(active, out.authEnv, mirror)
+	return out
+}
+
+// sharedServerVar refuses two active servers of which Ansible would read a setting from one variable
+// that the job sets: what one of them is given would be the other's address too.
+func sharedServerVar(active, authEnv []string, mirror *runnercontract.Mirror) error {
+	set := map[string]bool{}
+	for _, kv := range authEnv {
+		name, _, _ := strings.Cut(kv, "=")
+		set[name] = true
+	}
+	for _, server := range mirror.GalaxyServers {
+		set[executor.GalaxyServerVars(server.Name)[0]] = true // MirrorEnv sets the URL of each
+	}
+	owner := map[string]string{}
+	for _, name := range active {
+		for _, variable := range executor.GalaxyServerVars(name) {
+			if other, taken := owner[variable]; taken && set[variable] {
+				return fmt.Errorf("the servers %s and %s cannot be used in one job, because Ansible reads a setting of each from %s; rename one of them", other, name, variable)
+			}
+			owner[variable] = name
+		}
+	}
+	return nil
 }
 
 // GalaxyCache is a job's use of its organization's cache (#933, D7): the collections, roles and
@@ -80,13 +171,58 @@ func galaxyStopReason(ctx context.Context) string {
 
 // galaxyCommand builds one ansible-galaxy invocation for the install.
 func (in GalaxyInstall) galaxyCommand(ctx context.Context, args ...string) *exec.Cmd {
+	// Ansible keeps the answers of a Galaxy server in a directory the job's ansible.cfg can name, so
+	// what is in it is the repository's to write, and an answer decides where the next request goes. An
+	// install that carries a credential does not read it. The organization's own cache is another one,
+	// whose entries are verified. Only collections have the option.
+	if len(in.AuthEnv) > 0 && args[0] == "collection" {
+		args = append(slices.Clone(args), "--no-cache")
+	}
 	cmd := executor.AuxiliaryCommand(ctx, "ansible-galaxy", args...)
 	cmd.Dir = in.RepoDir
 	cmd.WaitDelay = galaxyKillGrace
-	// Always set: a nil Env would hand ansible-galaxy, and the requirements it resolves, the
-	// runner's whole environment.
-	cmd.Env = append(ansible.InheritedEnv(), in.Env...)
+	cmd.Env = slices.Concat(in.env(), in.AuthEnv)
 	return cmd
+}
+
+// env is the environment of a command of the install that gets no server credential.
+func (in GalaxyInstall) env() []string {
+	if in.Env == nil {
+		return ansible.InheritedEnv()
+	}
+	return in.Env
+}
+
+// hideFromSCM returns in with the servers' credentials kept from the version control programs that
+// ansible-galaxy starts, which inherit its environment: they are found first in dir, as scripts that
+// drop AuthEnv and start the real program.
+func (in GalaxyInstall) hideFromSCM(dir string) (GalaxyInstall, error) {
+	if len(in.AuthEnv) == 0 {
+		return in, nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return in, fmt.Errorf("creating the directory of the version control programs: %w", err)
+	}
+	script := "#!/bin/sh\nunset"
+	for _, kv := range in.AuthEnv {
+		name, _, _ := strings.Cut(kv, "=")
+		script += " " + name
+	}
+	for _, program := range []string{"git", "hg"} {
+		path, err := exec.LookPath(program)
+		if err != nil {
+			continue // ansible-galaxy does not find it either
+		}
+		if path, err = filepath.Abs(path); err != nil {
+			return in, fmt.Errorf("locating %s: %w", program, err)
+		}
+		quoted := "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
+		if err := os.WriteFile(filepath.Join(dir, program), []byte(script+"\nexec "+quoted+" \"$@\"\n"), 0o700); err != nil { //nolint:gosec // G306: ansible-galaxy executes it
+			return in, fmt.Errorf("writing the script for %s: %w", program, err)
+		}
+	}
+	in.AuthEnv = append(slices.Clone(in.AuthEnv), "PATH="+dir+string(os.PathListSeparator)+envLookup(in.env(), "PATH"))
+	return in, nil
 }
 
 // requirementsFile is one requirements file a job installs.
@@ -159,6 +295,9 @@ func InstallGalaxyRequirements(ctx context.Context, sink EventSink, in GalaxyIns
 	if len(files) == 0 && !onlyImage {
 		return "", "", nil
 	}
+	if len(files) > 0 && in.Refused != nil {
+		return "", "", in.Refused
+	}
 
 	stageCollections := filepath.Join(in.JobDir, "galaxy", "collections")
 	stageRoles := filepath.Join(in.JobDir, "galaxy", "roles")
@@ -176,9 +315,18 @@ func InstallGalaxyRequirements(ctx context.Context, sink EventSink, in GalaxyIns
 	}
 	logger.Infof("Found Galaxy requirements: %s", strings.Join(names, ", "))
 
+	in, err = in.hideFromSCM(filepath.Join(in.JobDir, "galaxy", "bin"))
+	if err != nil {
+		logger.Errorf("Preparing the Galaxy install: %v", err)
+		return "", "", errors.New("preparing the version control programs failed")
+	}
+
 	// Events are recorded on a context that outlives the install: the one that says the
 	// install was stopped has to be written after the context that stopped it has ended.
 	eventCtx := context.WithoutCancel(ctx)
+	if in.ServersNote != "" {
+		EmitEvent(eventCtx, sink, Event{Event: "galaxy_servers", Task: "Galaxy servers", Stdout: in.ServersNote})
+	}
 	ctx, cancel := context.WithTimeout(ctx, galaxyInstallTimeout)
 	defer cancel()
 

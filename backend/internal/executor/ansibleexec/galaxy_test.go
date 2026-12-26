@@ -22,6 +22,7 @@ import (
 
 	"github.com/michielvha/stackweaver/backend/internal/executor"
 	"github.com/michielvha/stackweaver/core/runnercontract"
+	"github.com/michielvha/stackweaver/core/services/ansible"
 )
 
 // recordingSink captures every job event the shared helpers emit, in order.
@@ -61,6 +62,7 @@ type galaxyStub struct {
 
 const galaxyStubScript = `#!/bin/sh
 dir="$(dirname "$0")"
+echo "$*" >> "$dir/args.log"
 kind="$1"; shift; shift
 req=""; dest=""; files=""
 while [ $# -gt 0 ]; do
@@ -83,6 +85,7 @@ echo "$kind $req $dest" >> "$dir/calls.log"
 ls "$dest" 2>/dev/null | tr '\n' ' ' >> "$dir/seen.$kind"
 echo >> "$dir/seen.$kind"
 echo "${ANSIBLE_CONFIG:-}" >> "$dir/config.$kind"
+env | sort > "$dir/env.$kind"
 cat "${ANSIBLE_CONFIG:-/dev/null}" >> "$dir/config_content.$kind" 2>/dev/null
 echo "${ANSIBLE_GALAXY_SERVER_LIST:-}" >> "$dir/server_list.$kind"
 cp "$req" "$dir/req.$kind" 2>/dev/null
@@ -536,7 +539,7 @@ func TestInstallGalaxyRequirements_ExtraEnvReachesAnsibleGalaxy(t *testing.T) {
 			stub := newGalaxyStub(t)
 			playbookDir := t.TempDir()
 			writeRequirements(t, playbookDir, "requirements.yml")
-			in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: playbookDir, Env: tt.env}
+			in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: playbookDir, Env: append(ansible.InheritedEnv(), tt.env...)}
 
 			if _, _, err := InstallGalaxyRequirements(t.Context(), &recordingSink{}, in); err != nil {
 				t.Fatalf("InstallGalaxyRequirements() error = %v", err)

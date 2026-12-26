@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/michielvha/stackweaver/backend/internal/launcher/jobproc"
@@ -35,25 +36,48 @@ func Run(ctx context.Context, cmd *exec.Cmd) error {
 // it is waited on, so a caller can bind something to exactly that process (#1384: the Git credential
 // broker answers only init's descendants).
 func RunStarted(ctx context.Context, cmd *exec.Cmd, started func(pid int)) error {
+	_, err := run(ctx, cmd, started)
+	return err
+}
+
+// RunStopped is Run that also reports whether the end of ctx is what ended the command. The answer is
+// fixed when the command exits: one that exited on its own was not stopped, also when ctx ends while
+// its output is still being delivered.
+func RunStopped(ctx context.Context, cmd *exec.Cmd) (stopped bool, err error) {
+	return run(ctx, cmd, nil)
+}
+
+func run(ctx context.Context, cmd *exec.Cmd, started func(pid int)) (stopped bool, err error) {
 	jobproc.Isolate(cmd)
+	var killed atomic.Bool
+	if kill := cmd.Cancel; kill != nil {
+		cmd.Cancel = func() error {
+			err := kill()
+			killed.Store(err == nil)
+			return err
+		}
+	}
 	var pipes outputPipes
 	if err := pipes.attach(cmd); err != nil {
-		return err
+		return false, err
 	}
 	if err := cmd.Start(); err != nil {
 		pipes.abort()
-		return err
+		return false, err
 	}
 	if started != nil {
 		started(cmd.Process.Pid)
 	}
 	pipes.start()
 	jobproc.Settle(cmd)
-	err := cmd.Wait()
+	err = cmd.Wait()
+	// The kill also succeeds on a command that has just exited and is not reaped yet. That one has an
+	// exit code; a killed one has none.
+	stopped = killed.Load() && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == -1
 	if copyErr := pipes.wait(ctx); err == nil {
 		err = copyErr
 	}
-	return err
+	return stopped, err
 }
 
 // Output runs cmd like cmd.Output, with the bounded stop of Run.

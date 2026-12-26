@@ -9,9 +9,14 @@
 package ansibleexec
 
 import (
+	"maps"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/michielvha/stackweaver/core/runnercontract"
 )
 
 // runnerSecrets are variables a runner deployment holds for its own use, plus one a future
@@ -92,4 +97,99 @@ func TestRunAnsiblePlaybook_UserCodeCannotReadRunnerSecrets(t *testing.T) {
 		t.Fatal("the stand-in ansible-playbook recorded no environment")
 	}
 	assertNoRunnerSecrets(t, "ansible-playbook", strings.Split(seen, "\n"))
+}
+
+// The SSH settings of a play follow from what its ansible.cfg sets and whether the operator forces
+// host key checking. No value the launcher passes on stands in for one the platform leaves to the
+// file, and retry files stay off throughout.
+func TestPlayEnv_SSHSettings(t *testing.T) {
+	const (
+		unchecked = "-o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -o ControlMaster=auto -o ControlPersist=60s"
+		checked   = "-o ControlMaster=auto -o ControlPersist=60s"
+		strict    = "-o StrictHostKeyChecking=yes " + checked
+		// controlDir stands for the job's own directory of control sockets.
+		controlDir = "<the job's>"
+	)
+	// bound are the variables that keep a file from choosing how, or to where, ssh connects.
+	bound := map[string]string{
+		"ANSIBLE_SSH_COMMON_ARGS": "", "ANSIBLE_SSH_EXTRA_ARGS": "", "ANSIBLE_SCP_EXTRA_ARGS": "", "ANSIBLE_SFTP_EXTRA_ARGS": "",
+		"ANSIBLE_SSH_EXECUTABLE": "ssh", "ANSIBLE_SCP_EXECUTABLE": "scp", "ANSIBLE_SFTP_EXECUTABLE": "sftp",
+		"ANSIBLE_SSH_CONTROL_PATH": "", "ANSIBLE_SSH_CONTROL_PATH_DIR": controlDir,
+	}
+	paramiko := map[string]string{"ANSIBLE_PARAMIKO_HOST_KEY_CHECKING": "true", "ANSIBLE_PARAMIKO_HOST_KEY_AUTO_ADD": "false"}
+	with := func(sets ...map[string]string) map[string]string {
+		all := map[string]string{"ANSIBLE_RETRY_FILES_ENABLED": "false"}
+		for _, set := range sets {
+			for name, value := range set {
+				all[name] = value
+			}
+		}
+		return all
+	}
+	forced := with(bound, paramiko, map[string]string{"ANSIBLE_HOST_KEY_CHECKING": "true", "ANSIBLE_SSH_HOST_KEY_CHECKING": "true", "ANSIBLE_SSH_ARGS": strict})
+	names := []string{"ANSIBLE_HOST_KEY_CHECKING", "ANSIBLE_SSH_HOST_KEY_CHECKING", "ANSIBLE_SSH_ARGS", "ANSIBLE_RETRY_FILES_ENABLED"}
+	for _, set := range []map[string]string{bound, paramiko} {
+		names = slices.AppendSeq(names, maps.Keys(set))
+	}
+	slices.Sort(names)
+
+	checks, args := cfgSettings{hostKeyChecking: true, hostKeyCheckingSet: true}, cfgSettings{ssh: []string{"ssh_args"}}
+	both := cfgSettings{hostKeyChecking: true, hostKeyCheckingSet: true, ssh: []string{"ssh_args", "ssh_common_args"}}
+	for _, tc := range []struct {
+		name             string
+		forced, callback bool
+		file             cfgSettings
+		want             map[string]string
+	}{
+		{"the file sets neither", false, false, cfgSettings{}, with(map[string]string{"ANSIBLE_HOST_KEY_CHECKING": "false", "ANSIBLE_SSH_ARGS": unchecked})},
+		{"the file turns checking on", false, false, checks, with(map[string]string{"ANSIBLE_SSH_ARGS": checked})},
+		{"the file sets ssh_args", false, false, args, with(map[string]string{"ANSIBLE_HOST_KEY_CHECKING": "false"})},
+		{"the file sets both", false, false, both, with()},
+		{"forced, the file sets neither", true, false, cfgSettings{}, forced},
+		{"forced, the file turns checking on", true, false, checks, forced},
+		{"forced, the file sets ssh_args", true, false, args, forced},
+		{"forced, the file sets both", true, false, both, forced},
+		{"a callback, the file sets neither", false, true, cfgSettings{}, with(bound, map[string]string{"ANSIBLE_HOST_KEY_CHECKING": "false", "ANSIBLE_SSH_ARGS": unchecked})},
+		{"a callback, the file sets ssh_args", false, true, args, with(bound, map[string]string{"ANSIBLE_HOST_KEY_CHECKING": "false", "ANSIBLE_SSH_ARGS": unchecked})},
+		{"a callback, the file sets both", false, true, both, with(bound, map[string]string{"ANSIBLE_SSH_ARGS": checked})},
+		{"a callback, forced, the file sets both", true, true, both, forced},
+	} {
+		for _, inherited := range []bool{false, true} {
+			name := tc.name
+			if inherited {
+				name += ", with every variable passed on"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Setenv("STACKWEAVER_RUN_ENV_PASSTHROUGH", "")
+				for _, name := range names {
+					t.Setenv(name, "")
+				}
+				if inherited {
+					t.Setenv("STACKWEAVER_RUN_ENV_PASSTHROUGH", strings.Join(names, ","))
+					for _, name := range names {
+						t.Setenv(name, "inherited")
+					}
+				}
+				if tc.forced {
+					t.Setenv("ANSIBLE_HOST_KEY_CHECKING", "true")
+				}
+				arts := &runnercontract.AnsibleArtifacts{JobConfig: &runnercontract.AnsibleJobConfig{ProvisioningCallback: tc.callback}}
+				secrets := t.TempDir()
+				env, _, msg := playEnv(t.Context(), arts, testStage(t, secrets), "", tc.file)
+				if msg != "" {
+					t.Fatal(msg)
+				}
+				for _, name := range names {
+					got, n := envValue(env, name)
+					want, set := tc.want[name]
+					if want == controlDir {
+						want = filepath.Join(secrets, "cp")
+					}
+					if (n > 0) != set || got != want {
+						t.Errorf("%s = %q (set %d times), want %q (set: %t)", name, got, n, want, set)
+					}
+				}
+			})
+		}
+	}
 }

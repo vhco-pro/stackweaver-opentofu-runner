@@ -30,7 +30,16 @@ func newJobMask(arts *runnercontract.AnsibleArtifacts) *outputmask.Mask {
 		_ = json.Unmarshal([]byte(arts.GCPServiceAccount), &account)
 		m.Add(arts.GCPServiceAccount, account.PrivateKey)
 	}
-	// The Galaxy servers an ansible.cfg names carry their credentials in it.
+	// The stored Galaxy servers' credentials, whether or not the job's install uses them. They are at
+	// least eight characters, so the mask leaves none of them out.
+	if arts.StoredGalaxy != nil {
+		for _, s := range arts.StoredGalaxy.Servers {
+			m.Add(s.Token, s.Password, s.ClientSecret)
+			m.AddURLs(s.URL)
+			m.AddURLs(s.AuthURL)
+		}
+	}
+	// The rest of a stored ansible.cfg can configure a plugin with a credential of its own.
 	for line := range strings.Lines(arts.AnsibleCfg) {
 		i := strings.IndexAny(line, "=:")
 		if i < 0 {
