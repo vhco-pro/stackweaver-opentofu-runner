@@ -1,0 +1,9 @@
+# The engine tests write the key they generated to /keys while the server runs.
+Port 22
+Port 2222
+AuthorizedKeysFile /keys/authorized_keys
+StrictModes no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM no
+Subsystem sftp internal-sftp

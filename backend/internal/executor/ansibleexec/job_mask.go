@@ -18,7 +18,7 @@ func newJobMask(arts *runnercontract.AnsibleArtifacts) *outputmask.Mask {
 		m.Add(outputmask.LeafTexts(arts.ExtraVars[name])...)
 	}
 	if c := arts.Credential; c != nil {
-		m.Add(c.Password, c.SSHKey, c.VaultToken, c.BecomePassword)
+		m.Add(c.Password, c.SSHKey, c.SSHKeyPassphrase, c.VaultToken, c.BecomePassword)
 	}
 	for _, vault := range arts.Vaults {
 		m.Add(vault.Password)

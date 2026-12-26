@@ -15,8 +15,12 @@ import (
 // (#933, D2 "Secrets on disk", AC25): the inventory with injected credentials, vault password and
 // key files, cloud identity tokens and configuration, tfvars, the CLI configuration, the CA bundle
 // and the saved plan. Files are 0600 in a 0700 directory, never in a cache or the job's working
-// tree, and Shred overwrites and removes all of them on every exit path, so a container kept for
-// inspection under keep_failed_jobs_for holds logs and the working tree but no credential.
+// tree. The executor defers Shred, so a job that ends, fails or is canceled leaves no credential in
+// a container kept for inspection under keep_failed_jobs_for, which holds logs and the working tree.
+//
+// That is best effort, not a guarantee: a killed process runs no deferred call, a failure to
+// overwrite or remove a file does not fail the job, and on copy-on-write or journaling storage an
+// overwrite may leave the old blocks behind.
 type SecretDir struct {
 	dir  string
 	once sync.Once
@@ -52,7 +56,7 @@ func (s *SecretDir) Write(name string, data []byte) (string, error) {
 }
 
 // Shred overwrites every regular file in the directory with zeros, syncs it, and removes the
-// directory. It is safe to call more than once and from a deferred call during a panic; only the
+// directory, as far as it can. It is safe to call more than once and from a deferred call during a panic; only the
 // first call does the work.
 func (s *SecretDir) Shred() error {
 	s.once.Do(func() {

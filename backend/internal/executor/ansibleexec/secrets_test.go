@@ -26,7 +26,7 @@ func TestRunAnsiblePlaybook_CredentialsLiveInTheShreddedSecretDir(t *testing.T) 
 				"playbook_content":  "- hosts: all\n",
 				"inventory_content": `{"all":{"hosts":{"h1":{"ansible_password":"placeholder-host-password"}}}}`,
 				"vaults":            []map[string]any{{"vault_id": "prod", "password": "placeholder-vault-password"}},
-				"credential":        map[string]any{"type": "ssh", "username": "deploy", "ssh_key": "placeholder-ssh-key"},
+				"credential":        map[string]any{"type": "ssh", "username": "deploy", "ssh_key": sshKey(t, newEd25519(t), "")},
 			}}
 
 			run := runJob(t, cp, Options{})

@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/michielvha/logger"
 	"github.com/michielvha/stackweaver/backend/internal/executor"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 )
@@ -390,6 +392,323 @@ func TestExecute_ReportsTheCompletion(t *testing.T) {
 	}
 	if cp.completion["status"] != "failed" || !strings.Contains(fmt.Sprint(cp.completion["error_message"]), "Playbook file not found") {
 		t.Errorf("completion = %v, want failed with the reason", cp.completion)
+	}
+}
+
+// recordingTools puts an ansible-playbook and an ansible-galaxy first on PATH that each record, in
+// <tool>.args, <tool>.env and <tool>.files, their arguments, their environment and the content of
+// every file under root, the job's own directories. <tool>.modes lists the files with their mode.
+func recordingTools(t *testing.T, root string) *jobStubs {
+	t.Helper()
+	dir := t.TempDir()
+	script := `#!/bin/sh
+rec="$(dirname "$0")/$(basename "$0")"
+printf '%s\n' "$@" >> "$rec.args"
+env >> "$rec.env"
+find '` + root + `' -type f -exec cat {} + >> "$rec.files"
+find '` + root + `' -type f -exec stat -c '%a %n' {} + >> "$rec.modes"
+echo "$(basename "$0") ok"
+`
+	for _, tool := range []string{"ansible-playbook", "ansible-galaxy"} {
+		if err := os.WriteFile(filepath.Join(dir, tool), []byte(script), 0o700); err != nil { //nolint:gosec // G306: the stub must be executable
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return &jobStubs{dir: dir}
+}
+
+// credentialJob is a snapshot-backed job with Galaxy requirements and the given machine credential.
+func credentialJob(t *testing.T, become bool, credential map[string]any) *fakeControlPlane {
+	t.Helper()
+	return &fakeControlPlane{
+		artifacts: map[string]any{
+			"playbook_path":     "site.yml",
+			"playbook_source":   map[string]any{"mode": "cached", "commit": "0123456789", "captured_at": time.Now().UTC()},
+			"inventory_content": `{"all":{"hosts":{"web-1":{"ansible_host":"web-1.example"}}}}`,
+			"extra_vars":        map[string]any{"region": "eu-west"},
+			"job_config":        map[string]any{"become_enabled": become},
+			"credential":        credential,
+		},
+		snapshot: testSnapshot(t, map[string]string{"site.yml": "- hosts: all\n", "requirements.yml": "---\ncollections: []\n"}),
+	}
+}
+
+// flagValue is the argument that follows flag, or "" when the flag is absent.
+func flagValue(args []string, flag string) string {
+	if i := slices.Index(args, flag); i >= 0 && i+1 < len(args) {
+		return args[i+1]
+	}
+	return ""
+}
+
+func TestExecute_WrongPassphraseFailsFirst(t *testing.T) {
+	root := t.TempDir()
+	tools := recordingTools(t, root)
+	cp := credentialJob(t, false, map[string]any{
+		"type": "ssh", "ssh_key": sshKey(t, newEd25519(t), "correct horse battery"), "ssh_key_passphrase": "wrong",
+	})
+	run := runJob(t, cp, Options{WorkRoot: root})
+
+	const want = "The credential's passphrase does not open its SSH key"
+	if run.result.Status != "failed" || run.result.ErrorMessage != want || cp.completion["error_message"] != want {
+		t.Errorf("result = %+v, completion %v, want failed with %q", run.result, cp.completion, want)
+	}
+	for _, tool := range []string{"ansible-galaxy", "ansible-playbook"} {
+		if ran := tools.read(t, tool+".env"); ran != "" {
+			t.Errorf("%s was started", tool)
+		}
+	}
+}
+
+// A row from before the pair was checked can hold a passphrase and no key. The job ends with what to do
+// about it, and does not go on with another way to log in.
+func TestExecute_PassphraseWithoutAKeyFailsFirst(t *testing.T) {
+	for name, credential := range map[string]map[string]any{
+		"alone":             {"type": "ssh", "ssh_key_passphrase": "correct horse battery"},
+		"beside a password": {"type": "machine-ssh", "password": "ssh-pass-1", "ssh_key_passphrase": "correct horse battery"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			tools := recordingTools(t, root)
+			run := runJob(t, credentialJob(t, false, credential), Options{WorkRoot: root})
+			const want = "The credential holds a key passphrase but no SSH key. Add the key to the credential, or remove the passphrase from it"
+			if run.result.Status != "failed" || run.result.ErrorMessage != want {
+				t.Errorf("result = %+v, want failed with %q", run.result, want)
+			}
+			for _, tool := range []string{"ansible-galaxy", "ansible-playbook"} {
+				if tools.read(t, tool+".env") != "" {
+					t.Errorf("%s was started", tool)
+				}
+			}
+		})
+	}
+}
+
+// The key a protected one is unlocked into is another text than the stored one, and is masked as well.
+func TestExecute_MasksTheUnlockedKey(t *testing.T) {
+	stubs := newJobStubs(t)
+	const printsKey = "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = --private-key ] && cat \"$2\" && echo printed; shift; done\n"
+	for tool, script := range map[string]string{"ansible-playbook": printsKey, "ansible-galaxy": "#!/bin/sh\n"} {
+		if err := os.WriteFile(filepath.Join(stubs.dir, tool), []byte(script), 0o700); err != nil { //nolint:gosec // G306: the stub must be executable
+			t.Fatal(err)
+		}
+	}
+	cp := credentialJob(t, false, map[string]any{
+		"type": "ssh", "ssh_key": sshKey(t, newEd25519(t), "correct horse battery"), "ssh_key_passphrase": "correct horse battery",
+	})
+	if run := runJob(t, cp, Options{}); run.result.Status != "completed" {
+		t.Fatalf("result = %+v, want completed", run.result)
+	}
+	output := strings.Join(cp.outputs, "\n")
+	if !strings.Contains(output, "printed") || !strings.Contains(output, "***") {
+		t.Fatalf("the key file was not printed: %q", output)
+	}
+	// Two encodings of a key differ, so look for any line of one.
+	if line := regexp.MustCompile(`[A-Za-z0-9+/=]{60,}`).FindString(output); line != "" {
+		t.Errorf("the output holds the unlocked key: %q", output)
+	}
+}
+
+func TestExecute_PassesTheCredentialsBecomeSettings(t *testing.T) {
+	for _, become := range []bool{true, false} {
+		t.Run(fmt.Sprintf("become enabled %v", become), func(t *testing.T) {
+			root := t.TempDir()
+			tools := recordingTools(t, root)
+			cp := credentialJob(t, become, map[string]any{
+				"type": "ssh", "become_user": "app", "become_method": "su", "become_password": "become-pass-1",
+			})
+			if run := runJob(t, cp, Options{WorkRoot: root}); run.result.Status != "completed" {
+				t.Fatalf("result = %+v, want completed", run.result)
+			}
+			args := strings.Split(tools.read(t, "ansible-playbook.args"), "\n")
+			if user, method := flagValue(args, "--become-user"), flagValue(args, "--become-method"); user != "app" || method != "su" {
+				t.Errorf("arguments %q hold become user %q and method %q, want app and su", args, user, method)
+			}
+			if got := slices.Contains(args, "--become") || slices.Contains(args, "-b"); got != become {
+				t.Errorf("become is switched on: %v, want %v, as the job says", got, become)
+			}
+			// A variable outranks a play's own keyword, so none may carry the credential's values.
+			for _, seen := range []string{"ansible-playbook.args", "ansible-playbook.files", "ansible-playbook.env"} {
+				if strings.Contains(strings.ToLower(tools.read(t, seen)), "ansible_become") {
+					t.Errorf("%s names an ansible_become variable that neither the inventory nor the job has", seen)
+				}
+			}
+		})
+	}
+
+	t.Run("none", func(t *testing.T) {
+		root := t.TempDir()
+		tools := recordingTools(t, root)
+		if run := runJob(t, credentialJob(t, true, map[string]any{"type": "ssh", "username": "deploy"}), Options{WorkRoot: root}); run.result.Status != "completed" {
+			t.Fatalf("result = %+v, want completed", run.result)
+		}
+		if args := tools.read(t, "ansible-playbook.args"); strings.Contains(args, "--become-") {
+			t.Errorf("a credential without become settings yields %q", args)
+		}
+	})
+}
+
+func TestExecute_BecomePasswordIsADefault(t *testing.T) {
+	for _, become := range []bool{true, false} {
+		t.Run(fmt.Sprintf("become enabled %v", become), func(t *testing.T) {
+			root := t.TempDir()
+			tools := recordingTools(t, root)
+			cp := credentialJob(t, become, map[string]any{"type": "ssh", "become_password": "become-pass-1"})
+			if run := runJob(t, cp, Options{WorkRoot: root}); run.result.Status != "completed" {
+				t.Fatalf("result = %+v, want completed", run.result)
+			}
+			args := strings.Split(tools.read(t, "ansible-playbook.args"), "\n")
+			file := flagValue(args, "--become-password-file")
+			if !inSecretDir(root, file) {
+				t.Fatalf("--become-password-file = %q in %q, want a file of the secret directory", file, args)
+			}
+			if modes := tools.read(t, "ansible-playbook.modes"); !strings.Contains(modes, "600 "+file) {
+				t.Errorf("the password file is not 0600: %s", modes)
+			}
+			if !strings.Contains(tools.read(t, "ansible-playbook.files"), "become-pass-1") {
+				t.Error("no file holds the become password")
+			}
+			for _, seen := range []string{"ansible-playbook.args", "ansible-playbook.files", "ansible-playbook.env"} {
+				if strings.Contains(tools.read(t, seen), "ansible_become_pass") {
+					t.Errorf("%s passes the become password as a variable", seen)
+				}
+			}
+			if strings.Contains(strings.Join(args, " "), "become-pass-1") {
+				t.Errorf("the arguments hold the become password: %q", args)
+			}
+			if _, err := os.Stat(file); !os.IsNotExist(err) {
+				t.Errorf("the password file is still there after the job (%v)", err)
+			}
+		})
+	}
+}
+
+func TestExecute_PassesTheCredentialsPort(t *testing.T) {
+	for name, tc := range map[string]struct {
+		credential map[string]any
+		want       string
+	}{
+		"a port":  {map[string]any{"type": "ssh", "port": 2222}, "2222"},
+		"port 22": {map[string]any{"type": "ssh", "port": 22}, "22"},
+		"no port": {map[string]any{"type": "ssh"}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			unsetEnv(t, "ANSIBLE_REMOTE_PORT")
+			root := t.TempDir()
+			tools := recordingTools(t, root)
+			if run := runJob(t, credentialJob(t, false, tc.credential), Options{WorkRoot: root}); run.result.Status != "completed" {
+				t.Fatalf("result = %+v, want completed", run.result)
+			}
+			got, count := envValue(strings.Split(tools.read(t, "ansible-playbook.env"), "\n"), "ANSIBLE_REMOTE_PORT")
+			if got != tc.want || (tc.want == "") != (count == 0) {
+				t.Errorf("ANSIBLE_REMOTE_PORT = %q (set %d times), want %q", got, count, tc.want)
+			}
+			if strings.Contains(tools.read(t, "ansible-playbook.files"), "ansible_port") {
+				t.Error("the port is passed as a variable")
+			}
+		})
+	}
+}
+
+func TestExecute_PassphraseNeverLeavesTheExecutor(t *testing.T) {
+	for _, passphrase := range []string{"correct horse battery", "abc"} {
+		t.Run(passphrase, func(t *testing.T) {
+			root := t.TempDir()
+			tools := recordingTools(t, root)
+			cp := credentialJob(t, true, map[string]any{
+				"type": "ssh", "ssh_key": sshKey(t, newEd25519(t), passphrase), "ssh_key_passphrase": passphrase, "become_password": "become-pass-1",
+			})
+
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stdout := os.Stdout
+			os.Stdout = w
+			logger.Init("")
+			logged := make(chan string)
+			go func() {
+				text, _ := io.ReadAll(r)
+				logged <- string(text)
+			}()
+			run := runJob(t, cp, Options{WorkRoot: root})
+			os.Stdout = stdout
+			logger.Init("")
+			_ = w.Close()
+			seen := map[string]string{"the executor's log": <-logged}
+
+			if run.result.Status != "completed" {
+				t.Fatalf("result = %+v, want completed", run.result)
+			}
+			for _, tool := range []string{"ansible-galaxy", "ansible-playbook"} {
+				for _, record := range []string{"args", "env", "files"} {
+					text := tools.read(t, tool+"."+record)
+					if text == "" {
+						t.Fatalf("%s recorded no %s: this test proves nothing without it", tool, record)
+					}
+					seen["the "+record+" of "+tool] = text
+				}
+			}
+			if !strings.Contains(seen["the files of ansible-playbook"], "become-pass-1") || !strings.Contains(seen["the executor's log"], "ansible-playbook") {
+				t.Fatal("the recorded files or log are not the job's: this test proves nothing without them")
+			}
+			seen["the output"] = strings.Join(cp.outputs, "\n")
+			seen["the events"] = fmt.Sprintf("%+v", cp.recorded())
+			seen["the completion"] = fmt.Sprint(cp.completion)
+			// As a word of its own: three letters occur by chance inside a key, a digest or an id.
+			word := regexp.MustCompile(`(^|[^A-Za-z0-9+/_-])` + regexp.QuoteMeta(passphrase) + `($|[^A-Za-z0-9+/_-])`)
+			for where, text := range seen {
+				if word.MatchString(text) {
+					t.Errorf("%s hold the passphrase", where)
+				}
+			}
+		})
+	}
+}
+
+func TestExecute_CredentialLineOrder(t *testing.T) {
+	const tail = " A play, a host or an inventory that sets its own keeps it.\n"
+	for name, tc := range map[string]struct {
+		credential map[string]any
+		line       string
+	}{
+		"all three":      {map[string]any{"type": "ssh", "become_user": "app", "become_method": "su", "port": 2222}, "become user app, become method su, port 2222."},
+		"only the user":  {map[string]any{"type": "ssh", "become_user": "app"}, "become user app."},
+		"only the port":  {map[string]any{"type": "ssh", "port": 2222}, "port 2222."},
+		"no default":     {map[string]any{"type": "ssh", "username": "deploy", "become_password": "become-pass-1"}, ""},
+		"no credentials": {nil, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			recordingTools(t, root)
+			cp := credentialJob(t, false, tc.credential)
+			if tc.credential == nil {
+				delete(cp.artifacts, "credential")
+			}
+			if run := runJob(t, cp, Options{WorkRoot: root}); run.result.Status != "completed" {
+				t.Fatalf("result = %+v, want completed", run.result)
+			}
+			events := cp.recorded()
+			if len(events) == 0 || !strings.Contains(events[0].Stdout, "0123456") {
+				t.Fatalf("the first event is not the commit line: %+v", events)
+			}
+			events = events[1:]
+			if tc.line != "" {
+				if len(events) == 0 || events[0].Stdout != "Defaults from the machine credential: "+tc.line+tail {
+					t.Fatalf("after the commit line come %+v, want the line naming %q", events, tc.line)
+				}
+				events = events[1:]
+			}
+			if len(events) == 0 || !strings.HasPrefix(events[0].Event, "galaxy_") {
+				t.Fatalf("then come %+v, want the Galaxy install's first event", events)
+			}
+			for _, ev := range events {
+				if strings.Contains(ev.Stdout, "machine credential") {
+					t.Errorf("another event names the credential's defaults: %+v", ev)
+				}
+			}
+		})
 	}
 }
 

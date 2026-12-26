@@ -19,14 +19,17 @@ import (
 // was given in confidence, however Ansible printed them. Other values stay readable.
 func TestExecute_ReportsNoSecretValues(t *testing.T) {
 	stubs := newJobStubs(t)
-	const script = `#!/bin/sh
+	// The body's first line, as a task that prints the key file shows it.
+	key := sshKey(t, newEd25519(t), "")
+	keyLine := strings.Split(key, "\n")[1]
+	script := `#!/bin/sh
 cat <<'OUT'
 {"_event":"v2_runner_on_failed","hosts":{"web-1":{"cmd":["/bin/login","p\"w/42-\u00e9"],"msg":"region eu-west, p\"w/42-\u00e9","rc":1}}}
 plain ssh-pass-1 and become-pass-1
 OUT
 cat >&2 <<'ERR'
 [ERROR]: invalid literal for int(): 'p"w/42-é'
-vault-pass-1 cloud-secret-1 keyline-of-the-private-key region eu-west
+vault-pass-1 cloud-secret-1 ` + keyLine + ` region eu-west
 ERR
 exit 2
 `
@@ -44,7 +47,7 @@ exit 2
 		"environment_vars":  map[string]string{"AWS_SECRET_ACCESS_KEY": "cloud-secret-1", "AWS_REGION": "eu-west"},
 		"credential": map[string]any{
 			"type": "ssh", "username": "deploy", "password": "ssh-pass-1", "become_password": "become-pass-1",
-			"ssh_key": "-----BEGIN KEY-----\nkeyline-of-the-private-key\n-----END KEY-----\n",
+			"ssh_key": key,
 		},
 		"vaults": []map[string]any{{"password": "vault-pass-1"}},
 	}}
@@ -59,7 +62,7 @@ exit 2
 		"completion": fmt.Sprint(cp.completion["error_message"]),
 	}
 	for where, text := range reported {
-		for _, secret := range []string{`p"w/42`, `p\"w/42`, "ssh-pass-1", "become-pass-1", "vault-pass-1", "cloud-secret-1", "keyline-of-the-private-key"} {
+		for _, secret := range []string{`p"w/42`, `p\"w/42`, "ssh-pass-1", "become-pass-1", "vault-pass-1", "cloud-secret-1", keyLine} {
 			if strings.Contains(text, secret) {
 				t.Errorf("the %s holds %q:\n%s", where, secret, text)
 			}
