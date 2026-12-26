@@ -37,7 +37,8 @@ func TestAStopDuringAClaimLetsThePlacementFinish(t *testing.T) {
 	}
 	d.end("run-1", 0)
 	select {
-	case <-done:
+	case err := <-done:
+		_ = err
 	case <-time.After(5 * time.Second):
 		t.Fatal("the launcher did not finish draining")
 	}

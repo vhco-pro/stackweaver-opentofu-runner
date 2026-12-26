@@ -18,7 +18,7 @@
 ARG JOB_IMAGE_FLAVOR=opentofu
 
 # Build stage
-FROM golang:1.27.5-alpine@sha256:373193bcdbf03ded14f4fce730caddd5fd877bebf719d7829c50a75589e45c8d AS builder
+FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS builder
 ENV GOPRIVATE=github.com/michielvha/stackweaver
 
 WORKDIR /app
@@ -40,8 +40,8 @@ RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -ldflags "-X main.ve
 
 # Checkov's Python environment, built from the hashed lock on the same Wolfi base and Python the
 # Checkov variant runs, so the virtual environment's interpreter path matches at run time.
-FROM cgr.dev/chainguard/wolfi-base@sha256:c2a4815b6ca49b9bbafd451b4bde690d567a86b2b6b54877faac8082a7bc4296 AS checkov-deps
-COPY --from=ghcr.io/astral-sh/uv:0.13.1@sha256:4a1f3666816dafadd20ceb71eac9a7d56d7ef30279f7d64048519ab901ada336 /uv /usr/local/bin/
+FROM cgr.dev/chainguard/wolfi-base@sha256:08fde33c72c0d405d41a7176291e445d12572ce9adc8fe494aa0be6e92f826a5 AS checkov-deps
+COPY --from=ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f /uv /usr/local/bin/
 RUN apk add --no-cache python-3.12
 WORKDIR /opt/checkov
 COPY runner-images/opentofu/checkov/pyproject.toml runner-images/opentofu/checkov/uv.lock ./
@@ -50,16 +50,16 @@ RUN UV_PYTHON=/usr/bin/python3.12 UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy \
     /opt/checkov/.venv/bin/checkov --version
 
 # Runtime stage - Chainguard wolfi-base: zero-CVE target, has shell + apk, glibc-based
-FROM cgr.dev/chainguard/wolfi-base@sha256:c2a4815b6ca49b9bbafd451b4bde690d567a86b2b6b54877faac8082a7bc4296 AS opentofu
+FROM cgr.dev/chainguard/wolfi-base@sha256:08fde33c72c0d405d41a7176291e445d12572ce9adc8fe494aa0be6e92f826a5 AS opentofu
 
 # Build arguments for the baked-in OpenTofu version and architecture.
 # Other catalogued versions are downloaded (and checksum-verified) on first use at run time
 # by core/tofu; this one ships in the image so the common path needs no network.
 ARG TARGETARCH
-ARG TOFU_VERSION=1.13.1
+ARG TOFU_VERSION=1.13.12
 # Trivy scans each plan's JSON for workspaces with plan security scanning (Trivy is the default
 # scanner). The launcher copies it beside the executor for custom run images.
-ARG TRIVY_VERSION=0.70.0
+ARG TRIVY_VERSION=0.77.0
 
 # Install runtime dependencies, then remove build-only tools
 # Install OpenTofu, verifying the archive against the release's published SHA256SUMS before

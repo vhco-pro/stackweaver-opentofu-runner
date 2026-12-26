@@ -66,7 +66,8 @@ func TestSweepKillsOrphansAndSparesHelpers(t *testing.T) {
 	}
 	_ = exec.CommandContext(t.Context(), "pkill", "-f", helper).Run() //nolint:gosec // the test's own marker
 	select {
-	case <-helperDone:
+	case err := <-helperDone:
+		_ = err
 	case <-time.After(10 * time.Second):
 		t.Fatal("the helper did not finish")
 	}

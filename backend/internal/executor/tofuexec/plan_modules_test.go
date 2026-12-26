@@ -113,6 +113,24 @@ func TestExtractModulesRefusesUnsafeArchives(t *testing.T) {
 	if err := extractModules(bytes.NewReader(tarOf(t, many...)), t.TempDir()); err == nil {
 		t.Fatal("an archive with too many entries was extracted")
 	}
+
+	t.Run("pre-existing symlink escape", func(t *testing.T) {
+		outside := t.TempDir()
+		dest := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dest, "modules"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(dest, "modules", "escape")); err != nil {
+			t.Fatal(err)
+		}
+		archive := tarOf(t, tar.Header{Name: "modules/escape/pwn.tf", Typeflag: tar.TypeReg, Size: 1, Mode: 0o644})
+		if err := extractModules(bytes.NewReader(archive), dest); err == nil {
+			t.Fatal("extractModules wrote through a pre-existing symlink outside dataDir")
+		}
+		if _, err := os.Stat(filepath.Join(outside, "pwn.tf")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected file created outside dataDir: err=%v", err)
+		}
+	})
 }
 
 type fakeFetch struct {
