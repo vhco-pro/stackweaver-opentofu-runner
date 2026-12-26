@@ -22,6 +22,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/michielvha/stackweaver/core/services/ansible"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -411,5 +413,95 @@ func TestBecomeMethods_ResolveInTheEngine(t *testing.T) {
 	}
 	if resolves("sodu") {
 		t.Error("a name without a plugin resolves too: this test proves nothing")
+	}
+}
+
+// retained is what the API keeps of a run's output, for the job's Events and Output tabs.
+func (r engineRun) retained(t *testing.T) string {
+	t.Helper()
+	var kept strings.Builder
+	for _, line := range strings.Split(r.output, "\n") {
+		var data map[string]any
+		if json.Unmarshal([]byte(line), &data) != nil {
+			continue
+		}
+		event, _, ok := ansible.ParseJSONLEvent(uuid.Nil, data, line, time.Now())
+		if !ok {
+			continue
+		}
+		structured, err := json.Marshal(event.EventData)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kept.WriteString(event.Stdout)
+		kept.Write(structured)
+	}
+	return kept.String()
+}
+
+// The differences of a Run Command job in diff mode reach what the API keeps, and are not there without
+// it (#1400, AC-03).
+func TestEngine_RunCommandDiffIsRetained(t *testing.T) {
+	const args = " dest=/tmp/run-command-diff"
+	hosts := map[string]map[string]any{"h": on(suTarget)}
+	command := func(content, jobType string, diff bool) string {
+		t.Helper()
+		play, err := ansible.BuildAdHocPlaybook("copy", "content="+content+args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		job := newEngineJob(t, nil, hosts, "", nil)
+		delete(job.cp.artifacts, "playbook_source")
+		job.cp.artifacts["playbook_path"], job.cp.artifacts["playbook_content"] = "adhoc.yml", string(play)
+		job.cp.artifacts["job_config"] = map[string]any{"job_type": jobType, "diff_mode": diff}
+		run := job.run(t)
+		if run.result.Status != "completed" {
+			t.Fatalf("result = %+v, output:\n%s", run.result, run.output)
+		}
+		return run.retained(t)
+	}
+	command("text-before", "adhoc", false)
+	for _, c := range []struct {
+		jobType string
+		diff    bool
+	}{{"adhoc_check", false}, {"adhoc_check", true}, {"adhoc", true}} {
+		kept := command("text-after", c.jobType, c.diff)
+		if !strings.Contains(kept, `"changed":true`) {
+			t.Errorf("%s with diff mode %t reports no change:\n%s", c.jobType, c.diff, kept)
+		}
+		for _, content := range []string{"text-before", "text-after"} {
+			if got := strings.Contains(kept, content); got != c.diff {
+				t.Errorf("%s with diff mode %t keeps %q: %t, want %t:\n%s", c.jobType, c.diff, content, got, c.diff, kept)
+			}
+		}
+	}
+}
+
+// A task's no_log and diff: false keep its differences out of a job in diff mode. They are keywords of a
+// playbook's task: the play of a Run Command has neither.
+func TestEngine_DiffHonoursTheTask(t *testing.T) {
+	const playbook = `- hosts: all
+  gather_facts: false
+  tasks:
+    - name: shown
+      ansible.builtin.copy: {content: text-shown, dest: /tmp/diff-shown}
+    - name: hidden
+      no_log: true
+      ansible.builtin.copy: {content: text-hidden, dest: /tmp/diff-hidden}
+    - name: off
+      diff: false
+      ansible.builtin.copy: {content: text-off, dest: /tmp/diff-off}
+`
+	job := newEngineJob(t, nil, map[string]map[string]any{"h": on(suTarget)}, playbook, nil)
+	job.cp.artifacts["job_config"] = map[string]any{"job_type": "check", "diff_mode": true}
+	run := job.run(t)
+	if run.result.Status != "completed" || len(run.tasks) != 3 {
+		t.Fatalf("result = %+v with tasks %v, output:\n%s", run.result, run.tasks, run.output)
+	}
+	kept := run.retained(t)
+	for content, want := range map[string]bool{"text-shown": true, "text-hidden": false, "text-off": false} {
+		if got := strings.Contains(kept, content); got != want {
+			t.Errorf("the kept output holds %q: %t, want %t:\n%s", content, got, want, kept)
+		}
 	}
 }

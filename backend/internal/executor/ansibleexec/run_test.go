@@ -174,7 +174,8 @@ type fakeControlPlane struct {
 	snapshot           []byte
 	snapshotStatus     int // 0 means 200
 	unverifiedSnapshot bool
-	jobStatus          string // what the status poll reports; "" means running
+	jobStatus          string        // what the status poll reports; "" means running
+	outputDelay        time.Duration // how long each output line takes to be accepted
 
 	// onSnapshot runs when the snapshot is requested, after the executor made its work directory.
 	onSnapshot func()
@@ -189,6 +190,9 @@ type fakeControlPlane struct {
 }
 
 func (cp *fakeControlPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasSuffix(r.URL.Path, "/output") {
+		time.Sleep(cp.outputDelay)
+	}
 	cp.mu.Lock()
 	defer cp.mu.Unlock()
 	switch {
@@ -278,6 +282,17 @@ echo "stub play ok"
 if [ -f "$rec/fail" ]; then exit 2; fi
 `
 
+// ansibleConfigStub stands in for ansible-config dump: it records its environment and answers what
+// the test put in probe.base or probe.connection, and otherwise that nothing is configured.
+const ansibleConfigStub = `#!/bin/sh
+rec="$(dirname "$0")"
+kind=base
+case "$*" in *"--type connection"*) kind=connection ;; esac
+env | sort > "$rec/probe_env.$kind"
+if [ -f "$rec/probe.fail" ]; then cat "$rec/probe.fail" >&2; exit 5; fi
+if [ -f "$rec/probe.$kind" ]; then cat "$rec/probe.$kind"; else echo "[]"; fi
+`
+
 const gitStub = `#!/bin/sh
 rec="$(dirname "$0")"
 echo "$@" >> "$rec/git.log"
@@ -289,13 +304,21 @@ echo "from clone" > "$target/site.yml"
 func newJobStubs(t *testing.T) *jobStubs {
 	t.Helper()
 	dir := t.TempDir()
-	for name, script := range map[string]string{"ansible-playbook": ansiblePlaybookStub, "git": gitStub} {
+	for name, script := range map[string]string{"ansible-playbook": ansiblePlaybookStub, "ansible-config": ansibleConfigStub, "git": gitStub} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o700); err != nil { //nolint:gosec // G306: the stub must be executable
 			t.Fatalf("writing %s stub: %v", name, err)
 		}
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return &jobStubs{dir: dir}
+}
+
+// appendToPlay adds commands to the ansible-playbook stub.
+func (s *jobStubs) appendToPlay(t *testing.T, script string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(s.dir, "ansible-playbook"), []byte(ansiblePlaybookStub+script+"\nexit 0\n"), 0o700); err != nil { //nolint:gosec // G306: the stub must be executable
+		t.Fatalf("writing the ansible-playbook stub: %v", err)
+	}
 }
 
 // read returns a file the stubs recorded, or "" when the stub never ran.
@@ -413,6 +436,9 @@ echo "$(basename "$0") ok"
 		if err := os.WriteFile(filepath.Join(dir, tool), []byte(script), 0o700); err != nil { //nolint:gosec // G306: the stub must be executable
 			t.Fatal(err)
 		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ansible-config"), []byte(ansibleConfigStub), 0o700); err != nil { //nolint:gosec // G306: the stub must be executable
+		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return &jobStubs{dir: dir}
@@ -693,10 +719,13 @@ func TestExecute_CredentialLineOrder(t *testing.T) {
 			if len(events) == 0 || !strings.Contains(events[0].Stdout, "0123456") {
 				t.Fatalf("the first event is not the commit line: %+v", events)
 			}
-			events = events[1:]
+			if len(events) < 2 || events[1].Event != "ansible_cfg" {
+				t.Fatalf("after the commit line come %+v, want the configuration's line", events[1:])
+			}
+			events = events[2:]
 			if tc.line != "" {
 				if len(events) == 0 || events[0].Stdout != "Defaults from the machine credential: "+tc.line+tail {
-					t.Fatalf("after the commit line come %+v, want the line naming %q", events, tc.line)
+					t.Fatalf("after the configuration's line come %+v, want the line naming %q", events, tc.line)
 				}
 				events = events[1:]
 			}
@@ -768,8 +797,8 @@ func TestRunAnsiblePlaybook_CachedSnapshot(t *testing.T) {
 
 	events := cp.recorded()
 	want := PlaybookSourceEvent(PlaybookSourceMessage(commit, &capturedAt))
-	if len(events) != 1 || events[0] != want {
-		t.Errorf("events = %+v, want exactly %+v", events, want)
+	if len(events) != 2 || events[0] != want || events[1] != ansibleCfgEvent("ansible.cfg: none\n") {
+		t.Errorf("events = %+v, want %+v and the configuration's line", events, want)
 	}
 	if _, err := os.Stat(run.workDir); !os.IsNotExist(err) {
 		t.Errorf("the work directory outlived the job (stat error: %v)", err)
@@ -810,8 +839,8 @@ func TestRunAnsiblePlaybook_FreshModeRunsTheSnapshotTakenAtLaunch(t *testing.T) 
 	}
 	events := cp.recorded()
 	want := PlaybookSourceEvent(FreshSourceMessage(commit))
-	if len(events) != 1 || events[0] != want {
-		t.Errorf("events = %+v, want exactly %+v", events, want)
+	if len(events) != 2 || events[0] != want || events[1] != ansibleCfgEvent("ansible.cfg: none\n") {
+		t.Errorf("events = %+v, want %+v and the configuration's line", events, want)
 	}
 	if strings.Contains(events[0].Stdout, "cached snapshot") {
 		t.Errorf("a fresh-mode run announced a cached snapshot: %q", events[0].Stdout)
@@ -893,10 +922,12 @@ func TestRunAnsiblePlaybook_InstallsGalaxyRequirements(t *testing.T) {
 	capturedAt := time.Date(2026, 10, 11, 8, 15, 0, 0, time.UTC)
 	cp := &fakeControlPlane{
 		artifacts: map[string]any{
-			"playbook_path":   "site.yml",
-			"project_id":      projectID,
-			"ansible_cfg":     "[galaxy]\nserver_list = private_hub\n",
-			"playbook_source": map[string]any{"mode": "cached", "commit": "abc1234", "captured_at": capturedAt},
+			"playbook_path":     "site.yml",
+			"project_id":        projectID,
+			"ansible_cfg":       "[galaxy]\n",
+			"ansible_cfg_level": "organization",
+			"stored_galaxy":     storedHub(),
+			"playbook_source":   map[string]any{"mode": "cached", "commit": "abc1234", "captured_at": capturedAt},
 		},
 		snapshot: testSnapshot(t, map[string]string{
 			"site.yml":         "- hosts: all\n",
@@ -912,7 +943,7 @@ func TestRunAnsiblePlaybook_InstallsGalaxyRequirements(t *testing.T) {
 	for _, ev := range cp.recorded() {
 		names = append(names, ev.Event)
 	}
-	if got, want := strings.Join(names, ","), "playbook_source,galaxy_install,galaxy_install_complete"; got != want {
+	if got, want := strings.Join(names, ","), "playbook_source,ansible_cfg,galaxy_servers,galaxy_install,galaxy_install_complete"; got != want {
 		t.Errorf("events = %s, want %s", got, want)
 	}
 
@@ -942,11 +973,11 @@ func TestRunAnsiblePlaybook_InstallsGalaxyRequirements(t *testing.T) {
 		t.Errorf("ansible-playbook saw ANSIBLE_ROLES_PATH = %q, want %q", got, wantRoles)
 	}
 
-	// The install must read the stored ansible.cfg whole: that is where a private Galaxy server is
-	// configured for a host with no route to galaxy.ansible.com. It has its own copy, which the
-	// play does not get (TestRunAnsiblePlaybook_StoredGalaxyServersReachTheInstallAlone).
-	if got := galaxy.lines(t, "config.collection"); len(got) != 1 || filepath.Base(got[0]) != "galaxy-install.cfg" || !inSecretDir(run.root, got[0]) {
-		t.Errorf("ansible-galaxy saw ANSIBLE_CONFIG = %q, want the install's copy of the stored ansible.cfg in the job's secret directory", got)
+	// The install reads the configuration the play reads. The stored servers reach it in its
+	// environment (TestExecute_StoredGalaxyServersReachTheInstall).
+	playCfg, _ := envValue(env, "ANSIBLE_CONFIG")
+	if got := galaxy.lines(t, "config.collection"); !slices.Equal(got, []string{playCfg}) || !inSecretDir(run.root, playCfg) {
+		t.Errorf("ansible-galaxy saw ANSIBLE_CONFIG = %q, want the play's %q in the job's secret directory", got, playCfg)
 	}
 
 	// The job published nothing: this asserted a per-project warm cache entry before, a cache every
@@ -1216,6 +1247,81 @@ func TestStreamWriterBoundsALine(t *testing.T) {
 	}
 }
 
+// limitStub is an ansible-playbook that ends as the test asks: with a failure, or not until it is
+// stopped.
+const limitStub = `#!/bin/sh
+rec="$(dirname "$0")"
+if [ -f "$rec/hang" ]; then echo started; exec sleep 60; fi
+if [ -f "$rec/succeed" ]; then echo one; echo two; exit 0; fi
+printf 'fatal: the task failed'
+exit 2
+`
+
+// The executor's own timer runs from the start of the play. When it ends the play, the completion says
+// so with the flag and phase the API classifies by (#1618, D2, AC-03); a play that fails and a job that
+// was canceled carry neither. What counts is what ended the play, not how long its output then takes
+// to reach the API.
+func TestExecute_ReportsAPlayTimeout(t *testing.T) {
+	for _, c := range []struct {
+		name, jobStatus string
+		hang            bool
+		seconds         int
+		outputDelay     time.Duration
+		status          string
+		timedOut        bool
+	}{
+		{"the play runs past the limit", "", true, 2, 0, "failed", true},
+		{"the play runs past the limit and its output is slow", "", true, 1, 1500 * time.Millisecond, "failed", true},
+		{"the play fails within it", "", false, 30, 0, "failed", false},
+		{"the play fails within it and its output is slow", "", false, 1, 1500 * time.Millisecond, "failed", false},
+		{"the job is canceled", "canceled", true, 30, 0, "canceled", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			stubs := newJobStubs(t)
+			if err := os.WriteFile(filepath.Join(stubs.dir, "ansible-playbook"), []byte(limitStub), 0o700); err != nil { //nolint:gosec // G306: the stub must be executable
+				t.Fatal(err)
+			}
+			if c.hang {
+				if err := os.WriteFile(filepath.Join(stubs.dir, "hang"), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cp := &fakeControlPlane{jobStatus: c.jobStatus, outputDelay: c.outputDelay, artifacts: map[string]any{
+				"playbook_path": "site.yml", "playbook_content": "- hosts: all\n", "job_config": map[string]any{"timeout_seconds": c.seconds},
+			}}
+			runJob(t, cp, Options{})
+			wantPhase := any(nil)
+			if c.timedOut {
+				wantPhase = "play"
+			}
+			if got := cp.completion; got["status"] != c.status || (got["timed_out"] == true) != c.timedOut || got["timeout_phase"] != wantPhase {
+				t.Errorf("completion = %v, want %s with timed_out %t and phase %v", got, c.status, c.timedOut, wantPhase)
+			}
+		})
+	}
+}
+
+// A play that succeeded within the limit is a successful job, also when the end of its output did not
+// reach the API before the wait for it was cut off.
+func TestExecute_ASlowOutputDoesNotFailAPlay(t *testing.T) {
+	stubs := newJobStubs(t)
+	if err := os.WriteFile(filepath.Join(stubs.dir, "ansible-playbook"), []byte(limitStub), 0o700); err != nil { //nolint:gosec // G306: the stub must be executable
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stubs.dir, "succeed"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The stub's line is held past the 1 second limit and the 10 seconds the executor then waits, but
+	// the client gives a line up after 10 seconds, so two lines are needed to outlast both.
+	cp := &fakeControlPlane{outputDelay: 6 * time.Second, artifacts: map[string]any{
+		"playbook_path": "site.yml", "playbook_content": "- hosts: all\n", "job_config": map[string]any{"timeout_seconds": 1},
+	}}
+	runJob(t, cp, Options{})
+	if got := cp.completion; got["status"] != "completed" || got["timed_out"] == true {
+		t.Errorf("completion = %v, want completed", got)
+	}
+}
+
 // vaultPlaybookStub stands in for ansible-playbook. It records its arguments, one per NUL-ended record,
 // and for each vault the mode of the password file it is handed and whether that file holds the password
 // expected for the label. It compares digests, so no password is written outside the file under test.
@@ -1297,5 +1403,42 @@ func TestExecute_PassesOneVaultIDPerLabel(t *testing.T) {
 	}
 	if want := []string{"prod 600 match", "-dev 600 match", " 600 match"}; !slices.Equal(seen, want) {
 		t.Errorf("the play was handed the vaults %q, want %q", seen, want)
+	}
+}
+
+// An ad hoc command arrives with its generated playbook inline and no snapshot. Its dry run is the wire
+// type adhoc_check, which adds --check to that playbook's run; diff mode adds -D to either (#1400,
+// AC-01, AC-03).
+func TestExecute_AdHocCheckModeAddsTheFlag(t *testing.T) {
+	const play = "- hosts: all\n  tasks:\n    - name: ad hoc\n      action: !unsafe \"ping\"\n"
+	for _, c := range []struct {
+		jobType     string
+		diff, check bool
+	}{
+		{"adhoc", false, false},
+		{"adhoc", true, false},
+		{"adhoc_check", false, true},
+		{"adhoc_check", true, true},
+	} {
+		t.Run(fmt.Sprintf("%s with diff mode %t", c.jobType, c.diff), func(t *testing.T) {
+			stubs := newJobStubs(t)
+			cp := &fakeControlPlane{artifacts: map[string]any{
+				"playbook_path": "adhoc.yml", "playbook_content": play,
+				"job_config": map[string]any{"job_type": c.jobType, "forks": 5, "diff_mode": c.diff},
+			}}
+			if run := runJob(t, cp, Options{}); run.result.Status != "completed" {
+				t.Fatalf("result = %+v, want completed", run.result)
+			}
+			if got := stubs.read(t, "playbook_content"); got != strings.TrimRight(play, "\n") {
+				t.Errorf("the play run is %q, want the generated one", got)
+			}
+			args := strings.Fields(stubs.read(t, "args"))
+			if got := slices.Contains(args, "--check"); got != c.check {
+				t.Errorf("args %q carry --check: %t, want %t", args, got, c.check)
+			}
+			if got := slices.Contains(args, "-D"); got != c.diff {
+				t.Errorf("args %q carry -D: %t, want %t", args, got, c.diff)
+			}
+		})
 	}
 }

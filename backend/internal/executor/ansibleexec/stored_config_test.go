@@ -3,147 +3,206 @@
 package ansibleexec
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
-	"time"
+
+	"github.com/michielvha/stackweaver/core/services/ansible"
 )
 
-// storedConfigProbe is appended to the ansible-playbook stub: it records the configuration file the
-// play was given and every file under the job's directories that holds the marker.
-const storedConfigProbe = `
-cat "$ANSIBLE_CONFIG" > "$rec/play_config"
-roots="$(cat "$rec/roots")"
-find $roots -type f | wc -l > "$rec/scanned"
-find $roots -name 'galaxy-install*' > "$rec/install_files"
-grep -rlF -- "$(cat "$rec/marker")" $roots > "$rec/marker_files"
-echo "$?" > "$rec/scan_status"
-exit 0
-`
+// storedCredentials are the credentials of the stored servers in these tests.
+var storedCredentials = map[string]string{
+	"token":         "placeholder-hub-token-7f3a",
+	"password":      "placeholder-hub-password-91bc",
+	"client_secret": "placeholder-hub-secret-c04d",
+}
 
-// A stored organization or project ansible.cfg configures two things: the Galaxy servers the
-// install step downloads from, and the play. The servers, with their credentials, go to the
-// ansible-galaxy commands alone. The play gets the rest of the file, and by the time it starts no
-// file under the job's directories holds a server's credential.
-func TestRunAnsiblePlaybook_StoredGalaxyServersReachTheInstallAlone(t *testing.T) {
-	const marker = "placeholder-hub-token-7f3a"
-	stored := strings.Join([]string{
-		"[defaults]",
-		"forks = 3",
-		"",
-		"[galaxy]",
-		"server_list = private_hub",
-		"",
-		"[galaxy_server.private_hub]",
-		"url = https://hub.example.test/api/",
-		"token = " + marker,
-		"",
-		"[ssh_connection]",
-		"pipelining = True",
-		"",
-	}, "\n")
-
-	stubs := newJobStubs(t)
-	galaxy := newGalaxyStub(t)
-	t.Setenv("ANSIBLE_CONFIG", "")
-	root := t.TempDir()
-	for name, content := range map[string]string{"marker": marker, "roots": root} {
-		if err := os.WriteFile(filepath.Join(stubs.dir, name), []byte(content), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	script := strings.Replace(ansiblePlaybookStub, `echo "stub play ok"`, `echo "stub play ok"`+storedConfigProbe, 1)
-	if err := os.WriteFile(filepath.Join(stubs.dir, "ansible-playbook"), []byte(script), 0o700); err != nil { //nolint:gosec // G306: the stub must be executable
-		t.Fatal(err)
-	}
-
-	cp := &fakeControlPlane{
-		artifacts: map[string]any{
-			"playbook_path":   "site.yml",
-			"ansible_cfg":     stored,
-			"playbook_source": map[string]any{"mode": "cached", "commit": "abc1234", "captured_at": time.Date(2026, 10, 11, 8, 15, 0, 0, time.UTC)},
+// storedHub is the Galaxy part of a stored ansible.cfg, as the API serves it.
+func storedHub() map[string]any {
+	return map[string]any{
+		"server_list": []string{"private_hub", "sso_hub"},
+		"servers": []map[string]any{
+			{"name": "private_hub", "url": "https://hub.example.test/api/", "token": storedCredentials["token"]},
+			{"name": "sso_hub", "url": "https://sso.example.test/api/", "username": "robot", "password": storedCredentials["password"], "client_secret": storedCredentials["client_secret"]},
 		},
-		snapshot: testSnapshot(t, map[string]string{
-			"site.yml":         "- hosts: all\n",
-			"requirements.yml": "---\ncollections: []\n",
-		}),
-	}
-	run := runJob(t, cp, Options{WorkRoot: root})
-	if run.result.Status != "completed" {
-		t.Fatalf("result = %+v, want completed", run.result)
-	}
-
-	// The install reads the stored servers.
-	installConfig := strings.Join(galaxy.lines(t, "config_content.collection"), "\n")
-	for _, want := range []string{"[galaxy_server.private_hub]", "token = " + marker, "server_list = private_hub"} {
-		if !strings.Contains(installConfig, want) {
-			t.Errorf("ansible-galaxy's configuration lacks %q:\n%s", want, installConfig)
-		}
-	}
-
-	// The play reads the rest of the stored file and nothing of a server.
-	playConfig := stubs.read(t, "play_config")
-	for _, want := range []string{"[defaults]", "forks = 3", "[ssh_connection]", "pipelining = True"} {
-		if !strings.Contains(playConfig, want) {
-			t.Errorf("the play's configuration lacks %q:\n%s", want, playConfig)
-		}
-	}
-	for _, unwanted := range []string{marker, "galaxy_server", "hub.example.test"} {
-		if strings.Contains(playConfig, unwanted) {
-			t.Errorf("the play's configuration holds %q:\n%s", unwanted, playConfig)
-		}
-	}
-	// grep exits 1 when it read every file and matched none; 2 is a file it could not read.
-	if status := stubs.read(t, "scan_status"); status != "1" {
-		t.Errorf("the scan of the job's directories ended with status %q, want 1 (read everything, found nothing)", status)
-	}
-	if scanned, err := strconv.Atoi(strings.TrimSpace(stubs.read(t, "scanned"))); err != nil || scanned < 3 {
-		t.Errorf("the scan covered %q files (%v), want the job's work and secret directories", stubs.read(t, "scanned"), err)
-	}
-	if files := stubs.read(t, "install_files"); files != "" {
-		t.Errorf("the install's configuration file is still there while the play runs:\n%s", files)
-	}
-	if files := stubs.read(t, "marker_files"); files != "" {
-		t.Errorf("files under the job's directories hold a stored server's credential while the play runs:\n%s", files)
-	}
-	if env := stubs.read(t, "full_env"); strings.Contains(env, marker) {
-		t.Errorf("the play's environment holds a stored server's credential")
 	}
 }
 
-// TestPlayConfigOmitsGalaxySections: the play's copy of a stored ansible.cfg keeps every section
-// except [galaxy] and [galaxy_server.*], whatever their spelling, and a section header ends the
-// section before it.
-func TestPlayConfigOmitsGalaxySections(t *testing.T) {
+// A repository's own ansible.cfg configures its plays, where it is and as it is, also when a stored
+// file applies. The stored file's general part serves a job without one.
+func TestExecute_RepositoryCfgIsThePlaysConfig(t *testing.T) {
+	const repositoryCfg, storedCfg = "[defaults]\ngathering = smart\n", "[defaults]\nforks = 50\n"
 	for _, tc := range []struct {
-		name, stored, want string
+		name  string
+		files map[string]string
+		// want is the repository file the job is configured with, "" for the stored one.
+		want string
 	}{
-		{name: "no galaxy sections", stored: "[defaults]\nforks = 3\n", want: "[defaults]\nforks = 3\n"},
-		{name: "empty", stored: "", want: ""},
-		{name: "server section last", stored: "[defaults]\nforks = 3\n[galaxy_server.hub]\ntoken = t\n", want: "[defaults]\nforks = 3\n"},
-		{name: "server section first", stored: "[galaxy_server.hub]\ntoken = t\nurl = u\n[defaults]\nforks = 3\n", want: "[defaults]\nforks = 3\n"},
-		{name: "galaxy section", stored: "[galaxy]\nserver_list = hub\n[defaults]\nforks = 3\n", want: "[defaults]\nforks = 3\n"},
-		{name: "two servers around a kept section", stored: "[galaxy_server.a]\ntoken = t\n[defaults]\nforks = 3\n[galaxy_server.b]\npassword = p\n", want: "[defaults]\nforks = 3\n"},
-		{name: "spaces and case in the header", stored: "  [ Galaxy_Server.Hub ]  \ntoken = t\n[defaults]\nforks = 3\n", want: "[defaults]\nforks = 3\n"},
-		{name: "header with a trailing comment", stored: "[galaxy_server.hub] ; the hub\ntoken = t\n[defaults]\nforks = 3\n", want: "[defaults]\nforks = 3\n"},
-		{name: "continuation lines go with their section", stored: "[galaxy_server.hub]\ntoken = t\n  more\n\n[defaults]\nforks = 3\n", want: "[defaults]\nforks = 3\n"},
-		{name: "lines before the first section stay", stored: "# stored by the platform team\n[galaxy]\nserver_list = hub\n", want: "# stored by the platform team\n"},
-		{name: "windows line endings", stored: "[galaxy_server.hub]\r\ntoken = t\r\n[defaults]\r\nforks = 3\r\n", want: "[defaults]\r\nforks = 3\r\n"},
-		{name: "a galaxy option name elsewhere stays", stored: "[defaults]\ntoken = not-a-server\n", want: "[defaults]\ntoken = not-a-server\n"},
-		{name: "an indented header does not end a server section", stored: "[galaxy_server.hub]\ntoken = t\n  [defaults]\n  rest-of-token\n[ssh_connection]\npipelining = True\n", want: "[ssh_connection]\npipelining = True\n"},
-		{name: "an indented server header starts one", stored: "[defaults]\n  [galaxy_server.hub]\ntoken = t\n[ssh_connection]\npipelining = True\n", want: "[defaults]\n[ssh_connection]\npipelining = True\n"},
-		{name: "a bracket in a comment after a server header", stored: "[galaxy_server.hub] ; [defaults]\ntoken = t\n[defaults]\nforks = 3\n", want: "[defaults]\nforks = 3\n"},
-		{name: "a galaxy name in a comment after another header", stored: "[defaults] ; [galaxy]\nforks = 3\n", want: "[defaults] ; [galaxy]\nforks = 3\n"},
-		{name: "the shared section twice", stored: "[DEFAULT]\ntoken = t\n[defaults]\nx = 1\n[DEFAULT]\npassword = p\nkeep = 2\n", want: "[DEFAULT]\n[defaults]\nx = 1\n[DEFAULT]\nkeep = 2\n"},
-		{name: "a shared server option continued across comment and blank lines", stored: "[DEFAULT]\ntoken = abc\n# c\n  rest\n\n  more\nkeep = 1\n", want: "[DEFAULT]\nkeep = 1\n"},
-		{name: "server options in the shared section", stored: "[DEFAULT]\ntoken = t\nforks = 3\npassword: p\nclient_secret=s\n[defaults]\nforks = 4\n", want: "[DEFAULT]\nforks = 3\n[defaults]\nforks = 4\n"},
-		{name: "a server option's continuation in the shared section", stored: "[default]\nurl = https://hub\n  .example.test/\nauth_url = a\nkeep = 1\n", want: "[default]\nkeep = 1\n"},
+		{"a root file", map[string]string{"ansible.cfg": repositoryCfg}, "ansible.cfg"},
+		{"a root file and one beside the playbook", map[string]string{"ansible.cfg": repositoryCfg, "playbooks/x/ansible.cfg": "[defaults]\n"}, "ansible.cfg"},
+		{"a file beside the playbook", map[string]string{"playbooks/x/ansible.cfg": repositoryCfg}, "playbooks/x/ansible.cfg"},
+		{"no file", nil, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := withoutGalaxySections(tc.stored); got != tc.want {
-				t.Errorf("withoutGalaxySections(%q) = %q, want %q", tc.stored, got, tc.want)
+			stubs, galaxy := newJobStubs(t), newGalaxyStub(t)
+			stubs.appendToPlay(t, `cat "$ANSIBLE_CONFIG" > "$rec/play_config"`)
+			files := map[string]string{"requirements.yml": "---\ncollections: []\n"}
+			for name, content := range tc.files {
+				files[name] = content
+			}
+			run := runJob(t, nestedPlaybookJob(t, map[string]any{
+				"ansible_cfg": storedCfg, "ansible_cfg_level": "organization", "stored_galaxy": storedHub(),
+			}, files), Options{})
+			if run.result.Status != "completed" {
+				t.Fatalf("result = %+v, want completed", run.result)
+			}
+			play, _ := envValue(strings.Split(stubs.read(t, "env"), "\n"), "ANSIBLE_CONFIG")
+			content := repositoryCfg
+			if tc.want == "" {
+				content = storedCfg
+				if !inSecretDir(run.root, play) {
+					t.Errorf("the play's ANSIBLE_CONFIG = %q, want the job's secret directory", play)
+				}
+			} else if want := filepath.Join(run.workDir, "repo", filepath.FromSlash(tc.want)); play != want {
+				t.Errorf("the play's ANSIBLE_CONFIG = %q, want %q", play, want)
+			}
+			if got := stubs.read(t, "play_config"); got != strings.TrimSpace(content) {
+				t.Errorf("the play's configuration = %q, want %q", got, content)
+			}
+			for _, kind := range []string{"base", "connection"} {
+				if got, _ := envValue(strings.Split(stubs.read(t, "probe_env."+kind), "\n"), "ANSIBLE_CONFIG"); got != play {
+					t.Errorf("the %s probe's ANSIBLE_CONFIG = %q, want the play's %q", kind, got, play)
+				}
+			}
+			for _, kind := range []string{"collection", "role"} {
+				if got := galaxy.lines(t, "config."+kind); !slices.Equal(got, []string{play}) {
+					t.Errorf("the %s install's ANSIBLE_CONFIG = %q, want the play's %q", kind, got, play)
+				}
+			}
+		})
+	}
+}
+
+// markerScan is appended to the ansible-playbook stub: it lists every file under the job's
+// directories that holds one of the stored credentials.
+const markerScan = `
+roots="$(cat "$rec/roots")"
+find $roots -type f | wc -l > "$rec/scanned"
+grep -rlF -f "$rec/markers" $roots > "$rec/marker_files"
+echo "$?" > "$rec/scan_status"
+`
+
+// A stored server's credential is in the environment of the ansible-galaxy commands alone: not in the
+// Git lookups of the requirements, not in the probes, not in the play's environment and in no file
+// the play can read.
+func TestExecute_StoredCredentialStaysWithTheInstaller(t *testing.T) {
+	requirements := "collections:\n  - name: acme.tools\n  - name: https://git.example.test/acme/net.git\n    type: git\n    version: main\n"
+	stored := map[string]any{"ansible_cfg": "[defaults]\nforks = 3\n", "ansible_cfg_level": "project", "stored_galaxy": storedHub()}
+	adhoc := map[string]any{"playbook_path": "adhoc.yml", "playbook_content": "- hosts: all\n"}
+	for name, value := range stored {
+		adhoc[name] = value
+	}
+	for _, tc := range []struct {
+		name     string
+		cp       *fakeControlPlane
+		installs bool
+	}{
+		{"a repository file", nestedPlaybookJob(t, stored, map[string]string{"requirements.yml": requirements, "ansible.cfg": "[defaults]\nforks = 5\n"}), true},
+		{"the stored file", nestedPlaybookJob(t, stored, map[string]string{"requirements.yml": requirements}), true},
+		{"no repository", &fakeControlPlane{artifacts: adhoc}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubs, galaxy := newJobStubs(t), newGalaxyStub(t)
+			git := "#!/bin/sh\nrec=\"$(dirname \"$0\")\"\nenv > \"$rec/git_env\"\nprintf '0123456789abcdef0123456789abcdef01234567\\trefs/heads/main\\n'\n"
+			root := t.TempDir()
+			markers := make([]string, 0, len(storedCredentials))
+			for _, value := range storedCredentials {
+				markers = append(markers, value)
+			}
+			for name, content := range map[string]string{"git": git, "roots": root, "markers": strings.Join(markers, "\n")} {
+				if err := os.WriteFile(filepath.Join(stubs.dir, name), []byte(content), 0o700); err != nil { //nolint:gosec // G306: the stub must be executable
+					t.Fatal(err)
+				}
+			}
+			stubs.appendToPlay(t, markerScan)
+			run := runJob(t, tc.cp, Options{WorkRoot: root})
+			if run.result.Status != "completed" {
+				t.Fatalf("result = %+v, want completed", run.result)
+			}
+
+			install := strings.Join(galaxy.lines(t, "env.collection"), "\n")
+			for _, value := range storedCredentials {
+				if strings.Contains(install, value) != tc.installs {
+					t.Errorf("ansible-galaxy was given %q = %t, want %t", value, !tc.installs, tc.installs)
+				}
+			}
+			if git := stubs.read(t, "git_env"); (git != "") != tc.installs {
+				t.Errorf("the Git lookup ran = %t, want %t", git != "", tc.installs)
+			}
+			records := []string{"full_env", "probe_env.base", "probe_env.connection"}
+			if tc.installs {
+				records = append(records, "git_env")
+			}
+			for _, record := range records {
+				if !strings.Contains(stubs.read(t, record), "PATH=") {
+					t.Fatalf("%s is no record of an environment, so this proves nothing", record)
+				}
+				for name, value := range storedCredentials {
+					if strings.Contains(stubs.read(t, record), value) {
+						t.Errorf("%s holds the stored %s", record, name)
+					}
+				}
+			}
+			// grep exits 1 when it read every file and matched none; 2 is a file it could not read.
+			if status := stubs.read(t, "scan_status"); status != "1" {
+				t.Errorf("the scan of the job's directories ended with status %q, want 1; files with a credential:\n%s", status, stubs.read(t, "marker_files"))
+			}
+			if scanned, err := strconv.Atoi(strings.TrimSpace(stubs.read(t, "scanned"))); err != nil || scanned < 2 {
+				t.Errorf("the scan covered %q files (%v), want the job's work and secret directories", stubs.read(t, "scanned"), err)
+			}
+		})
+	}
+}
+
+// A stored credential that an installer's error or a task prints is masked in everything the job
+// reports.
+func TestExecute_StoredCredentialsAreMasked(t *testing.T) {
+	const short, long = "abcd1234", "q8Zt3LmX0vRk5YwB7nHc2JdF9sPg4TaE6uQi1oKe"
+	hub := map[string]any{"server_list": []string{"hub"}, "servers": []map[string]any{{"name": "hub", "url": "https://hub.example.test/", "token": long, "password": short}}}
+	leak := fmt.Sprintf("echo 'refused %[1]s and %[2]s at https://robot:%[2]s@hub.example.test/'; echo 'again %[1]s https://%[2]s@hub.example.test/' >&2", short, long)
+	for _, failing := range []string{"ansible-galaxy", "ansible-playbook"} {
+		t.Run(failing, func(t *testing.T) {
+			stubs := newJobStubs(t)
+			newGalaxyStub(t)
+			// First on PATH, so it stands in for the program under test alone.
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, failing), []byte("#!/bin/sh\n"+leak+"\nexit 1\n"), 0o700); err != nil { //nolint:gosec // G306: the stub must be executable
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			cp := nestedPlaybookJob(t, map[string]any{"ansible_cfg": "", "ansible_cfg_level": "organization", "stored_galaxy": hub},
+				map[string]string{"requirements.yml": "---\ncollections: []\n"})
+			run := runJob(t, cp, Options{})
+			if run.result.Status != "failed" || stubs.read(t, "args") != "" {
+				t.Fatalf("result = %+v, want the failure of %s", run.result, failing)
+			}
+			output, completion := fmt.Sprint(cp.recorded(), cp.outputs), fmt.Sprint(cp.completion, run.result.ErrorMessage)
+			reported := output + completion
+			if !strings.Contains(output, "refused *** and ***") || !strings.Contains(output, "again ***") {
+				t.Errorf("the output is %s, want both messages masked", output)
+			}
+			// A failed play's completion quotes its stderr; a failed install's names the step alone.
+			if quoted := strings.Contains(completion, "again ***"); quoted != (failing == "ansible-playbook") || !strings.Contains(completion, "failed") {
+				t.Errorf("the completion is %s, with the message: %t", completion, quoted)
+			}
+			for _, credential := range []string{short, long} {
+				if strings.Contains(reported, credential) {
+					t.Errorf("the job reports the stored credential %q: %s", credential, reported)
+				}
 			}
 		})
 	}
@@ -160,7 +219,7 @@ func TestLsRemoteRunsWithoutTheInstallConfiguration(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("ANSIBLE_CONFIG", "")
 
-	in := GalaxyInstall{Env: []string{"ANSIBLE_CONFIG=/job/secrets/galaxy-install.cfg", "HTTPS_PROXY=http://proxy.example.test:3128"}}
+	in := GalaxyInstall{Env: append(ansible.InheritedEnv(), "ANSIBLE_CONFIG=/job/secrets/galaxy-install.cfg", "HTTPS_PROXY=http://proxy.example.test:3128")}
 	if _, err := in.lsRemote(t.Context(), "https://git.example.test/roles/r.git", ""); err != nil {
 		t.Fatalf("lsRemote: %v", err)
 	}
@@ -173,5 +232,52 @@ func TestLsRemoteRunsWithoutTheInstallConfiguration(t *testing.T) {
 	}
 	if !strings.Contains(string(env), "HTTPS_PROXY=http://proxy.example.test:3128") {
 		t.Errorf("git ran without the install's proxy setting:\n%s", env)
+	}
+}
+
+// The version control programs ansible-galaxy starts inherit its environment without a server's
+// credential, and run with their own arguments.
+func TestExecute_InstallerGivesGitNoCredential(t *testing.T) {
+	stubs := newJobStubs(t)
+	child := "#!/bin/sh\nrec=\"$(dirname \"$0\")\"\nname=\"$(basename \"$0\")\"\nenv > \"$rec/$name.env\"\nfor a in \"$@\"; do echo \"<$a>\"; done > \"$rec/$name.args\"\n"
+	installer := "#!/bin/sh\nenv > \"$(dirname \"$0\")/galaxy.env\"\ngit clone 'an address' \"it's here\"\nhg clone 'an address' \"it's here\"\n"
+	// The programs are in a directory whose name a shell would take apart.
+	dir := filepath.Join(t.TempDir(), "it's $HOME")
+	for name, content := range map[string]string{"git": child, "hg": child, "ansible-galaxy": installer} {
+		writeFile(t, dir, name, content)
+		if err := os.Chmod(filepath.Join(dir, name), 0o700); err != nil { //nolint:gosec // G302: the stub must be executable
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	run := runJob(t, nestedPlaybookJob(t, map[string]any{
+		"ansible_cfg": "", "ansible_cfg_level": "organization", "stored_galaxy": storedHub(),
+	}, map[string]string{"requirements.yml": "---\ncollections: []\n"}), Options{})
+	if run.result.Status != "completed" || stubs.read(t, "args") == "" {
+		t.Fatalf("result = %+v, want completed", run.result)
+	}
+	read := func(name string) string {
+		data, err := os.ReadFile(filepath.Join(dir, name)) //nolint:gosec // G304: a file the stub wrote
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	for _, program := range []string{"git", "hg"} {
+		if got, want := read(program+".args"), "<clone>\n<an address>\n<it's here>\n"; got != want {
+			t.Errorf("%s ran with %q, want %q", program, got, want)
+		}
+		env := read(program + ".env")
+		if !strings.Contains(env, "ANSIBLE_CONFIG=") {
+			t.Errorf("%s lost the rest of the installer's environment:\n%s", program, env)
+		}
+		for name, value := range storedCredentials {
+			if !strings.Contains(read("galaxy.env"), value) {
+				t.Fatalf("the installer has no %s, so this proves nothing", name)
+			}
+			if strings.Contains(env, value) {
+				t.Errorf("%s holds the stored %s", program, name)
+			}
+		}
 	}
 }

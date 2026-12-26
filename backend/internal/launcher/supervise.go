@@ -38,6 +38,8 @@ type supervised struct {
 	unreportable bool
 	// unplaced marks the failure to report as the launcher's own: the job never ran.
 	unplaced bool
+	// timedOut marks the failure to report as the end of the job's time limit.
+	timedOut bool
 	// stopSent is when the placement was last sent a stop, and stopOwed says that it did not succeed:
 	// the engine may never carry it out, or may still be giving the job its grace.
 	stopSent time.Time
@@ -68,7 +70,7 @@ func (l *Launcher) watch(ctx context.Context, s *supervised, timeout time.Durati
 	}
 	ticker := time.NewTicker(l.cfg.statusInterval())
 	defer ticker.Stop()
-	timedOut, deleted := false, false
+	deleted := false
 	// A driver whose kubelet pulls the image learns its digest once the placement runs: it is
 	// reported once, then left alone. It is read on its own, shorter interval, so a job of a few
 	// seconds, which ends before the first status read, still reports the image it ran in.
@@ -82,7 +84,7 @@ func (l *Launcher) watch(ctx context.Context, s *supervised, timeout time.Durati
 	for {
 		select {
 		case r := <-exited:
-			if timedOut || deleted {
+			if s.timedOut || deleted {
 				// Reported already, at the deadline; or a job that no longer exists to report on.
 				r.exit.Code = exitStopped
 			} else if r.err == nil && r.exit.Code == exitStopped {
@@ -97,8 +99,8 @@ func (l *Launcher) watch(ctx context.Context, s *supervised, timeout time.Durati
 			// canceled, and the API keeps the first completion it is given (AC12).
 			reason := fmt.Sprintf("the job exceeded its timeout of %s and is being stopped", timeout)
 			l.client.logf("Job %s: %s", s.jobID, reason)
+			s.timedOut = true
 			l.deliverFailure(ctx, s, reason)
-			timedOut = true
 			l.stopRunning(ctx, s)
 		case <-digestTick:
 			if digestPending = !l.reportImageDigest(ctx, s, digester); !digestPending {
@@ -113,7 +115,7 @@ func (l *Launcher) watch(ctx context.Context, s *supervised, timeout time.Durati
 				// Removed as canceled once it has stopped: never kept as a failure (AC12).
 				s.placement.Canceled = true
 				l.stopRunning(ctx, s)
-			} else if timedOut {
+			} else if s.timedOut {
 				l.stopRunning(ctx, s)
 			}
 		case <-ctx.Done():
@@ -298,9 +300,13 @@ func (l *Launcher) deliverFailure(ctx context.Context, s *supervised, reason str
 		if s.unplaced {
 			token = ""
 		}
-		err := l.client.fail(ctx, s.jobID, token, runnercontract.JobCompleteRequest{
-			Attempt: s.expected.Attempt, Phase: s.expected.Phase, ErrorMessage: reason, Unplaced: s.unplaced,
-		})
+		report := runnercontract.JobCompleteRequest{
+			Attempt: s.expected.Attempt, Phase: s.expected.Phase, ErrorMessage: reason, Unplaced: s.unplaced, TimedOut: s.timedOut,
+		}
+		if s.timedOut {
+			report.TimeoutPhase = runnercontract.TimeoutPhaseJob
+		}
+		err := l.client.fail(ctx, s.jobID, token, report)
 		if err == nil {
 			return
 		}

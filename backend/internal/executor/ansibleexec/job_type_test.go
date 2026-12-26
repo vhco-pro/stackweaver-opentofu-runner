@@ -3,6 +3,7 @@
 package ansibleexec
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -28,7 +29,8 @@ func jobTypeControlPlane(t *testing.T, jobType string) *fakeControlPlane {
 // A job's type decides how ansible-playbook runs it (#1376): a check job is a dry run (--check),
 // a syntax job only parses the playbook (--syntax-check), and a run job, an ad hoc job or a job
 // whose API sends no type runs the play as written. The runner rework dropped these flags, so a
-// check job changed its hosts.
+// check job changed its hosts. An ad hoc command's dry run has a type of its own (#1400), which an
+// executor from before it refuses instead of reading it as a plain command.
 func TestRunAnsiblePlaybook_JobTypeSelectsTheMode(t *testing.T) {
 	cases := []struct {
 		jobType string
@@ -39,6 +41,7 @@ func TestRunAnsiblePlaybook_JobTypeSelectsTheMode(t *testing.T) {
 		{jobType: "syntax", want: []string{"--syntax-check"}, absent: []string{"--check"}},
 		{jobType: "run", absent: []string{"--check", "--syntax-check"}},
 		{jobType: "adhoc", absent: []string{"--check", "--syntax-check"}},
+		{jobType: "adhoc_check", want: []string{"--check"}, absent: []string{"--syntax-check"}},
 		{jobType: "", absent: []string{"--check", "--syntax-check"}},
 	}
 	for _, tc := range cases {
@@ -75,10 +78,30 @@ func TestRunAnsiblePlaybook_UnknownJobTypeFailsWithoutRunning(t *testing.T) {
 	if run.result.Status == "completed" {
 		t.Fatalf("result = %+v, want the job failed", run.result)
 	}
-	if !strings.Contains(run.result.ErrorMessage, `"dry-run"`) {
-		t.Errorf("error message = %q, want it to name the job type", run.result.ErrorMessage)
+	const want = `The job type "dry-run" is not one this executor can run; update the launcher and its Ansible job image, then launch the job again`
+	if run.result.ErrorMessage != want {
+		t.Errorf("error message = %q, want %q", run.result.ErrorMessage, want)
 	}
 	if args := stubs.read(t, "args"); args != "" {
 		t.Errorf("ansible-playbook ran with %q, want it never started", args)
+	}
+}
+
+// Diff mode is a flag beside the job type (-D), so every type that runs a play carries it.
+func TestRunAnsiblePlaybook_DiffModeAddsTheFlag(t *testing.T) {
+	for _, jobType := range []string{"run", "check", "adhoc", "adhoc_check"} {
+		for _, diff := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s with diff mode %t", jobType, diff), func(t *testing.T) {
+				stubs := newJobStubs(t)
+				cp := jobTypeControlPlane(t, jobType)
+				cp.artifacts["job_config"] = map[string]any{"job_type": jobType, "diff_mode": diff}
+				if run := runJob(t, cp, Options{}); run.result.Status != "completed" {
+					t.Fatalf("result = %+v, want completed", run.result)
+				}
+				if args := strings.Fields(stubs.read(t, "args")); slices.Contains(args, "-D") != diff {
+					t.Errorf("ansible-playbook args %q, want -D present: %t", args, diff)
+				}
+			})
+		}
 	}
 }

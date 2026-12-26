@@ -29,8 +29,8 @@ func nestedPlaybookJob(t *testing.T, artifacts map[string]any, files map[string]
 	return &fakeControlPlane{artifacts: arts, snapshot: testSnapshot(t, snapshot)}
 }
 
-// The play runs from the repository root, as AWX runs it, and reads the ansible.cfg there. The
-// organization's or project's ansible.cfg comes before the repository's, and a file next to the
+// The play runs from the repository root, as AWX runs it, and reads the ansible.cfg there. An
+// organization's or project's stored ansible.cfg does not replace it, and a file next to the
 // playbook counts only when the root has none: Ansible reads one file and never merges two.
 func TestExecute_RunsFromTheRepositoryRootWithItsAnsibleCfg(t *testing.T) {
 	const cfg = "[defaults]\ngathering = smart\n"
@@ -44,7 +44,7 @@ func TestExecute_RunsFromTheRepositoryRootWithItsAnsibleCfg(t *testing.T) {
 		{"root file", nil, map[string]string{"ansible.cfg": cfg}, "ansible.cfg"},
 		{"root file before the playbook's", nil, map[string]string{"ansible.cfg": cfg, "playbooks/x/ansible.cfg": cfg}, "ansible.cfg"},
 		{"playbook's file without a root file", nil, map[string]string{"playbooks/x/ansible.cfg": cfg}, "playbooks/x/ansible.cfg"},
-		{"organization or project config first", map[string]any{"ansible_cfg": "[defaults]\nforks = 3\n"}, map[string]string{"ansible.cfg": cfg}, ""},
+		{"root file before a stored one", map[string]any{"ansible_cfg": "[defaults]\nforks = 3\n", "ansible_cfg_level": "organization"}, map[string]string{"ansible.cfg": cfg}, "ansible.cfg"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

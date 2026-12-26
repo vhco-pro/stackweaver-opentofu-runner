@@ -8,6 +8,16 @@ import (
 	"testing"
 )
 
+// testStage is the environment of a job without a deployment's settings, whose secret directory is dir.
+func testStage(t *testing.T, dir string) stageEnv {
+	t.Helper()
+	stages, err := newStageEnv(nil, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stages
+}
+
 // writeFile creates parent dirs and writes a file under root.
 func writeFile(t *testing.T, root, rel, content string) {
 	t.Helper()

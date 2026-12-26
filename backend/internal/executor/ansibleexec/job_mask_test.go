@@ -17,6 +17,10 @@ func TestJobMask_Line(t *testing.T) {
 		},
 		SecretExtraVars: []string{"quoted", "pin", "short", "word", "nested", "accent", "count", "phrase"},
 		AnsibleCfg:      "[galaxy_server.hub]\nurl = https://hub.example\ntoken = hub-token-1\npassword: hub-password-1\nproxy_url = http://me:cfg-proxy-pw@proxy.example\n",
+		StoredGalaxy: &runnercontract.StoredGalaxy{Servers: []runnercontract.GalaxyServer{{ //nolint:gosec // G101: placeholder credentials the test expects to be masked
+			Name: "hub", URL: "https://hub.example", Token: "stored-t", Password: "stored password 1", ClientSecret: "stored-secret-1",
+			Username: "stored-robot", AuthURL: "https://me:auth-url-pw@sso.example",
+		}}},
 		EnvironmentVars: map[string]string{ //nolint:gosec // G101: made-up values
 			"HTTPS_PROXY": "http://me:p%40ss-word@proxy.example:3128", "PIP_INDEX_URL": "https://index-token@pip.example/simple",
 			"GIT_URL": "https://user-token-1:x-oauth-basic@git.example", "ROLE_URL": "https://user-token-2:@git.example",
@@ -34,6 +38,11 @@ func TestJobMask_Line(t *testing.T) {
 		"a number":                     {`{"pin":482913,"n":4829}` + "\n", `{"n":4829,"pin":"***"}` + "\n"},
 		"nested in the variable":       {"deep-value", "***"},
 		"a token of the ansible.cfg":   {"hub-token-1 https://hub.example", "*** https://hub.example"},
+		"a stored server's token":      {"stored-t at https://hub.example", "*** at https://hub.example"},
+		"a stored server's password":   {"stored password 1", "***"},
+		"a stored server's secret":     {"stored-secret-1", "***"},
+		"a stored server's user":       {"stored-robot", "stored-robot"},
+		"a stored server's SSO URL":    {"auth-url-pw", "***"},
 		"too short to hide":            {"yes", "yes"},
 		"not secret":                   {"not-secret", "not-secret"},
 		"the event's type stays":       {`{"_event":"v2_playbook_on_stats","stats":{"h":{"ok":1}}}`, `{"_event":"v2_playbook_on_stats","stats":{"h":{"ok":1}}}`},

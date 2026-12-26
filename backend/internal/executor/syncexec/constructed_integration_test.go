@@ -350,3 +350,166 @@ func TestConstructedBuild_RulesCannotReadRunnerSecrets(t *testing.T) {
 		}
 	}
 }
+
+const emptyInventory = `{"_meta": {"hostvars": {}}, "all": {"children": ["ungrouped"]}}`
+
+// limitAwareEngine is a stand-in that prints output for the limit it must be given ("" for none), and
+// says that the patterns of unmatched matched nothing, the way ansible-core 2.21 does
+// (TestEngine_ConstructedLimit): a warning, or a failure when the host-pattern setting is "error".
+func limitAwareEngine(limit, output string, unmatched ...string) string {
+	script := `#!/bin/sh
+limit=""
+while [ $# -gt 0 ]; do
+	if [ "$1" = "--limit" ]; then limit="$2"; fi
+	shift
+done
+if [ "$limit" != "` + limit + `" ]; then
+	echo "[ERROR]: the limit is $limit" >&2
+	exit 1
+fi
+if [ -z "$limit" ] && [ -n "$ANSIBLE_HOST_PATTERN_MISMATCH" ]; then
+	echo "[ERROR]: the host-pattern setting is set on a build without a limit" >&2
+	exit 1
+fi
+`
+	for _, pattern := range unmatched {
+		script += `if [ "$ANSIBLE_HOST_PATTERN_MISMATCH" = "error" ]; then
+	echo "[ERROR]: Could not match supplied host pattern, ignoring: ` + pattern + `" >&2
+	exit 1
+fi
+if [ "$ANSIBLE_HOST_PATTERN_MISMATCH" = "warning" ]; then
+	echo "[WARNING]: Could not match supplied host pattern, ignoring: ` + pattern + `" >&2
+fi
+`
+	}
+	return script + "cat <<'INVENTORY'\n" + output + "\nINVENTORY\n"
+}
+
+func (f *constructedFixture) setLimit(t *testing.T, limit string) {
+	t.Helper()
+	if err := f.db.Model(f.constructed).Update("constructed_limit", limit).Error; err != nil {
+		t.Fatalf("setting the limit: %v", err)
+	}
+	f.constructed.ConstructedLimit = limit
+}
+
+// A limit that names no host or group of the inputs fails the build, which prunes nothing (#1606).
+// The engine's default is a warning and an empty inventory, which removed every derived row.
+func TestConstructedBuild_LimitWithoutMatchKeepsDerivedRows(t *testing.T) {
+	f := setupConstructedFixture(t)
+	f.setLimit(t, "nomatch")
+	fakeAnsibleInventory(t, limitAwareEngine("nomatch", emptyInventory, "nomatch"))
+
+	f.rebuild(t)
+
+	if n := f.count(t, "ansible_inventory_groups", f.derivedGroup.ID); n != 1 {
+		t.Errorf("the derived group: %d rows, want 1 (a limit without a match prunes nothing)", n)
+	}
+	if n := f.count(t, "ansible_inventory_hosts", f.derivedHost.ID); n != 1 {
+		t.Errorf("the derived host: %d rows, want 1 (a limit without a match prunes nothing)", n)
+	}
+	if n := f.memberships(t); n != 1 {
+		t.Errorf("the host's membership of the derived group: %d rows, want 1", n)
+	}
+	const reason = "the limit selects no host, and no host or group matches nomatch"
+	inventory := f.storedInventory(t)
+	if inventory.LastSyncStatus != "failed" {
+		t.Errorf("inventory last_sync_status = %q, want %q", inventory.LastSyncStatus, "failed")
+	}
+	if !strings.Contains(inventory.LastSyncError, reason) {
+		t.Errorf("inventory last_sync_error = %q, want it to carry %q", inventory.LastSyncError, reason)
+	}
+	build := f.onlyBuild(t)
+	if build.Status != models.InventorySyncStatusFailed {
+		t.Errorf("build status = %q, want %q", build.Status, models.InventorySyncStatusFailed)
+	}
+	if warning := "[WARNING]: Could not match supplied host pattern, ignoring: nomatch"; !strings.Contains(build.Output, warning) {
+		t.Errorf("the build's output lacks the engine's warning: %q", build.Output)
+	}
+}
+
+// A pattern that matches nothing beside one that selects hosts, or an exclusion of a group that does
+// not exist, rebuilds as the engine does by default. The history shows the engine's warning and names
+// the pattern once in its summary, so a mistyped part can be seen.
+func TestConstructedBuild_LimitWithAnUnmatchedPartSucceeds(t *testing.T) {
+	for _, tc := range []struct{ limit, unmatched string }{{"%s,retired-*", "retired-*"}, {"all:!retired", "retired"}} {
+		t.Run(tc.limit, func(t *testing.T) {
+			f := setupConstructedFixture(t)
+			limit := strings.ReplaceAll(tc.limit, "%s", f.hostName)
+			f.setLimit(t, limit)
+			fakeAnsibleInventory(t, limitAwareEngine(limit, f.inputsOnlyOutput(), tc.unmatched))
+
+			f.rebuild(t)
+
+			if n := f.count(t, "ansible_inventory_hosts", f.derivedHost.ID); n != 1 {
+				t.Errorf("the host the limit selects: %d rows, want 1", n)
+			}
+			if n := f.count(t, "ansible_inventory_groups", f.derivedGroup.ID); n != 0 {
+				t.Errorf("the group no longer derived: %d rows, want 0 (the rebuild applies)", n)
+			}
+			if inventory := f.storedInventory(t); inventory.LastSyncStatus != "successful" || inventory.LastSyncError != "" {
+				t.Errorf("inventory last_sync_status = %q (%s), want %q", inventory.LastSyncStatus, inventory.LastSyncError, "successful")
+			}
+			output := f.onlyBuild(t).Output
+			for _, line := range []string{
+				"[WARNING]: Could not match supplied host pattern, ignoring: " + tc.unmatched + "\n",
+				"No host or group matches this part of the limit: " + tc.unmatched + "\n",
+			} {
+				if strings.Count(output, line) != 1 {
+					t.Errorf("the build's output does not hold %q once: %q", line, output)
+				}
+			}
+		})
+	}
+}
+
+// A limit whose groups exist and share no host selects nothing on purpose: the build succeeds empty.
+func TestConstructedBuild_LimitWithoutCommonHostIsEmpty(t *testing.T) {
+	f := setupConstructedFixture(t)
+	f.setLimit(t, "web:&db")
+	fakeAnsibleInventory(t, limitAwareEngine("web:&db", emptyInventory))
+
+	f.rebuild(t)
+
+	if n := f.count(t, "ansible_inventory_hosts", f.derivedHost.ID); n != 0 {
+		t.Errorf("the host the limit does not select: %d rows, want 0", n)
+	}
+	if inventory := f.storedInventory(t); inventory.LastSyncStatus != "successful" {
+		t.Errorf("inventory last_sync_status = %q (%s), want %q", inventory.LastSyncStatus, inventory.LastSyncError, "successful")
+	}
+}
+
+// A limit that matches keeps building as before.
+func TestConstructedBuild_LimitWithMatchSucceeds(t *testing.T) {
+	f := setupConstructedFixture(t)
+	f.setLimit(t, f.hostName)
+	fakeAnsibleInventory(t, limitAwareEngine(f.hostName, f.inputsOnlyOutput()))
+
+	f.rebuild(t)
+
+	if n := f.count(t, "ansible_inventory_hosts", f.derivedHost.ID); n != 1 {
+		t.Errorf("the host the limit matches: %d rows, want 1", n)
+	}
+	if inventory := f.storedInventory(t); inventory.LastSyncStatus != "successful" {
+		t.Errorf("inventory last_sync_status = %q (%s), want %q", inventory.LastSyncStatus, inventory.LastSyncError, "successful")
+	}
+}
+
+// Without a limit the host-pattern setting is not passed, and inputs that really hold no host
+// still build an empty inventory: the build succeeds and removes what it no longer derives.
+func TestConstructedBuild_EmptyInputsWithoutLimitStillEmpty(t *testing.T) {
+	f := setupConstructedFixture(t)
+	fakeAnsibleInventory(t, limitAwareEngine("", emptyInventory))
+
+	f.rebuild(t)
+
+	if n := f.count(t, "ansible_inventory_hosts", f.derivedHost.ID); n != 0 {
+		t.Errorf("the host no input has any more: %d rows, want 0", n)
+	}
+	if n := f.count(t, "ansible_inventory_groups", f.derivedGroup.ID); n != 0 {
+		t.Errorf("the group no longer derived: %d rows, want 0", n)
+	}
+	if inventory := f.storedInventory(t); inventory.LastSyncStatus != "successful" {
+		t.Errorf("inventory last_sync_status = %q (%s), want %q", inventory.LastSyncStatus, inventory.LastSyncError, "successful")
+	}
+}

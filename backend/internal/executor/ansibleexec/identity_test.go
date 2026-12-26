@@ -5,6 +5,7 @@ package ansibleexec
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -94,23 +95,23 @@ func TestRunAnsiblePlaybook_AppliesTheMirrorBlock(t *testing.T) {
 	}
 }
 
-// A job whose own ansible.cfg names a Galaxy server_list keeps it: the deployment's servers are
-// the default, not an override.
+// A job with stored Galaxy servers installs from those: the deployment's servers are the default, not
+// an override. The play is given neither list.
 func TestRunAnsiblePlaybook_JobGalaxyServerListWins(t *testing.T) {
-	stubs := newJobStubs(t)
-	cp := &fakeControlPlane{artifacts: map[string]any{
-		"playbook_path":    "site.yml",
-		"playbook_content": "- hosts: all\n",
-		"ansible_cfg":      "[galaxy]\nserver_list = private_hub\n",
-		"mirror":           map[string]any{"galaxy_servers": []map[string]any{{"name": "hub", "url": "https://hub.internal/"}}},
-	}}
-
-	if run := runJob(t, cp, Options{}); run.result.Status != "completed" {
+	stubs, galaxy := newJobStubs(t), newGalaxyStub(t)
+	run := runJob(t, nestedPlaybookJob(t, map[string]any{
+		"ansible_cfg": "[galaxy]\n", "ansible_cfg_level": "organization", "stored_galaxy": storedHub(),
+		"mirror": map[string]any{"galaxy_servers": []map[string]any{{"name": "hub", "url": "https://hub.internal/"}}},
+	}, map[string]string{"requirements.yml": "---\ncollections: []\n"}), Options{})
+	if run.result.Status != "completed" {
 		t.Fatalf("result = %+v, want completed", run.result)
+	}
+	if got := galaxy.lines(t, "server_list.collection"); !slices.Equal(got, []string{"private_hub,sso_hub"}) {
+		t.Errorf("ansible-galaxy saw ANSIBLE_GALAXY_SERVER_LIST = %q, want the stored servers", got)
 	}
 	full := strings.Split(stubs.read(t, "full_env"), "\n")
 	if value, count := envValue(full, "ANSIBLE_GALAXY_SERVER_LIST"); count != 0 {
-		t.Errorf("ANSIBLE_GALAXY_SERVER_LIST = %q, want it unset so the job's ansible.cfg stays in charge", value)
+		t.Errorf("the play saw ANSIBLE_GALAXY_SERVER_LIST = %q, want it unset", value)
 	}
 	if got, _ := envValue(full, "ANSIBLE_GALAXY_SERVER_HUB_URL"); got != "https://hub.internal/" {
 		t.Errorf("ANSIBLE_GALAXY_SERVER_HUB_URL = %q, want the server defined for a job that lists it", got)

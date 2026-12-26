@@ -49,9 +49,10 @@ type fakeAPI struct {
 	inventory        []runnercontract.InventoryEntry
 	tokens           []string
 	failed           map[string]string
-	failedBy         map[string]string // the credential each failure was reported with
-	tokenRefusals    map[string]string // POST /token answers 409 with this reason for the job
-	unplaced         []string          // jobs reported failed as never placed
+	failedBy         map[string]string                              // the credential each failure was reported with
+	completions      map[string][]runnercontract.JobCompleteRequest // every completion reported for a job, in order
+	tokenRefusals    map[string]string                              // POST /token answers 409 with this reason for the job
+	unplaced         []string                                       // jobs reported failed as never placed
 	deregistered     bool
 	drain            bool     // the heartbeat answers Drain, as after POST /runners/:id/actions/drain
 	reapRunners      []string // the heartbeat names these lost runners of the pool for reaping
@@ -286,6 +287,10 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.unplaced = append(f.unplaced, jobOf(path))
 		}
 		f.failed[jobOf(path)] = req.ErrorMessage
+		if f.completions == nil {
+			f.completions = map[string][]runnercontract.JobCompleteRequest{}
+		}
+		f.completions[jobOf(path)] = append(f.completions[jobOf(path)], req)
 		f.failedBy[jobOf(path)] = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		writeJSON(map[string]string{"status": "ok"})
 	default:
@@ -312,6 +317,13 @@ func (f *fakeAPI) snapshot() (started, tokens []string, failed map[string]string
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.started...), append([]string(nil), f.tokens...), maps.Clone(f.failed), f.deregistered
+}
+
+// reports are the completions reported for job, in order.
+func (f *fakeAPI) reports(job string) []runnercontract.JobCompleteRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.completions[job])
 }
 
 // fakeDriver places nothing real: each placement ends when the test (or Kill) ends it.

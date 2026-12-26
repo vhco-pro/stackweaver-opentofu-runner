@@ -16,7 +16,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -50,6 +49,8 @@ type Result struct {
 	// Status is what was reported: completed, failed or canceled.
 	Status       string
 	ErrorMessage string
+	// TimedOut is true for a job whose play was stopped by the executor's own timer.
+	TimedOut bool
 	// Manifest is what a completed job installed beyond its cache descriptor.
 	Manifest *runnercontract.CacheManifest
 }
@@ -74,7 +75,10 @@ func Execute(ctx context.Context, c *executor.Client, job Job, opts Options) Res
 		res = run(ctx, c, job, &arts, mask, opts)
 	}
 	res.ErrorMessage = mask.Lines(res.ErrorMessage)
-	req := runnercontract.JobCompleteRequest{Status: res.Status, ErrorMessage: res.ErrorMessage}
+	req := runnercontract.JobCompleteRequest{Status: res.Status, ErrorMessage: res.ErrorMessage, TimedOut: res.TimedOut}
+	if res.TimedOut {
+		req.TimeoutPhase = runnercontract.TimeoutPhasePlay
+	}
 	if res.Status == "completed" {
 		req.CacheManifest = res.Manifest
 	}
@@ -128,7 +132,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	events := apiSink{client: c, jobID: job.ID, mask: mask}
 
 	// The deployment's mirrors, proxy and CA, for the clone, the Galaxy install and the play alike.
-	// Its Galaxy tokens are added to the Galaxy install alone.
+	// Its Galaxy tokens are given to the ansible-galaxy commands alone.
 	mirrorEnv, err := executor.MirrorEnv(arts.Mirror, secrets.Dir())
 	if err != nil {
 		return failed("Failed to apply the deployment's mirror settings: " + err.Error())
@@ -207,9 +211,6 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		}
 		mask.Add(unlocked)
 	}
-	if ev, ok := credentialDefaultsEvent(arts.Credential); ok {
-		EmitEvent(jobCtx, events, ev)
-	}
 
 	// Ad hoc jobs ship the generated transient playbook as content instead of a repository; it is
 	// written into the work directory, which is repoDir when no repository was prepared.
@@ -241,37 +242,38 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		return failed(err.Error())
 	}
 
-	// The organization's or project's ansible.cfg comes first, then the repository's. A stored file
-	// is written twice: whole for the Galaxy install, which reads its servers and their
-	// credentials, and without its Galaxy sections for the play. The whole file is removed before
-	// the play starts.
-	cfgPath := repositoryAnsibleCfg(repoDir, playbookDir)
-	installCfgPath := ""
-	if arts.AnsibleCfg != "" {
-		cfgPath = secrets.Path("ansible.cfg")
-		if err := os.WriteFile(cfgPath, []byte(withoutGalaxySections(arts.AnsibleCfg)), 0o600); err != nil {
-			return failed("Failed to write ansible.cfg: " + err.Error())
-		}
-		installCfgPath = secrets.Path("galaxy-install.cfg")
-		if err := os.WriteFile(installCfgPath, []byte(arts.AnsibleCfg), 0o600); err != nil {
-			return failed("Failed to write the Galaxy install's ansible.cfg: " + err.Error())
-		}
+	// The Galaxy install reads the same ansible.cfg as the play.
+	cfg, err := selectPlayCfg(arts, repoDir, playbookDir, secrets.Path("ansible.cfg"))
+	if err != nil {
+		logger.Errorf("Preparing the ansible.cfg of job %s: %v", job.ID, err)
+		return failed("Failed to prepare the job's ansible.cfg.")
 	}
-	if cfgPath == "" {
-		// A file that does not exist, so that no ANSIBLE_CONFIG of the launcher's applies instead.
-		cfgPath = secrets.Path("ansible.cfg")
+	EmitEvent(jobCtx, events, ansibleCfgEvent(cfg.message(repoDir == checkoutDir)))
+	stages, err := newStageEnv(append(toolEnv, "ANSIBLE_CONFIG="+cfg.path), secrets.Dir())
+	if err != nil {
+		logger.Errorf("Preparing the output callback of job %s: %v", job.ID, err)
+		return failed("Failed to prepare the job's output callback.")
 	}
-	toolEnv = append(toolEnv, "ANSIBLE_CONFIG="+cfgPath)
-	// ansible-galaxy reads its server list from ansible.cfg, so the Galaxy install below reads the
-	// job's config too: that is how a private hub is reached.
-	galaxyCfgPath := cfgPath
-	if installCfgPath != "" {
-		galaxyCfgPath = installCfgPath
+	fileSettings, err := probeCfg(jobCtx, repoDir, secrets.Path("probe"), stages.with())
+	if stopped() {
+		return endStopped()
 	}
-	// The deployment's Galaxy servers are the default list: a job whose ansible.cfg names its own
-	// server_list keeps it.
-	if list := executor.GalaxyServerList(arts.Mirror); list != "" && !galaxyServerListConfigured(ansibleCfgCandidates(galaxyCfgPath, repoDir, "")) {
-		toolEnv = append(toolEnv, "ANSIBLE_GALAXY_SERVER_LIST="+list)
+	if errors.Is(err, errCfgUnreadable) {
+		return failed(cfg.unreadable())
+	}
+	if err != nil {
+		return failed("Failed to read the job's ansible.cfg: " + err.Error())
+	}
+	callback := arts.JobConfig != nil && arts.JobConfig.ProvisioningCallback
+	if msg := overrideMessage(fileSettings, hostKeyCheckingForced(), callback); msg != "" {
+		EmitEvent(jobCtx, events, ansibleCfgEvent(msg))
+	}
+	if ev, ok := credentialDefaultsEvent(arts.Credential); ok {
+		EmitEvent(jobCtx, events, ev)
+	}
+	servers := selectGalaxyServers(arts, galaxyServerList(ansibleCfgCandidates(cfg.path, repoDir, "")))
+	if servers.defaultList != "" {
+		stages.tool = append(stages.tool, galaxyServerListVar+"="+servers.defaultList)
 	}
 
 	// The repository's Galaxy requirements, if it has any. A failed install fails the job, as AWX's
@@ -280,24 +282,24 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	if arts.Cache != nil {
 		galaxyCache.Entries = arts.Cache.Entries
 	}
-	galaxyTokenEnv := executor.GalaxyTokenEnv(arts.Mirror)
-	mask.AddEnv(toolEnv)
-	mask.AddEnv(galaxyTokenEnv)
+	mask.AddEnv(stages.tool)
+	mask.AddEnv(servers.authEnv)
+	var serversNote string
+	if len(servers.stored) > 0 {
+		serversNote = "Galaxy servers from the " + cfg.level + "'s stored file: " + strings.Join(servers.stored, ", ") + "\n"
+	}
 	galaxyCollections, galaxyRoles, galaxyErr := InstallGalaxyRequirements(jobCtx, events, GalaxyInstall{
 		JobDir:      workDir,
 		RepoDir:     repoDir,
 		PlaybookDir: playbookDir,
-		// The later ANSIBLE_CONFIG wins: the install reads the whole stored file.
-		Env:   slices.Concat(toolEnv, galaxyTokenEnv, []string{"ANSIBLE_CONFIG=" + galaxyCfgPath}),
-		Cache: galaxyCache,
-		Image: imageContent,
-		Mask:  mask,
+		Env:         stages.with(),
+		AuthEnv:     servers.authEnv,
+		Refused:     servers.conflict,
+		ServersNote: serversNote,
+		Cache:       galaxyCache,
+		Image:       imageContent,
+		Mask:        mask,
 	})
-	if installCfgPath != "" {
-		if err := os.Remove(installCfgPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return failed("Failed to remove the Galaxy install's ansible.cfg: " + err.Error())
-		}
-	}
 	if stopped() {
 		return endStopped()
 	}
@@ -379,7 +381,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	}
 	args = append(args, playbookPath)
 
-	env, vault, msg := playEnv(jobCtx, arts, secrets.Dir(), unlabeledVaultFile, toolEnv)
+	env, vault, msg := playEnv(jobCtx, arts, stages, unlabeledVaultFile, fileSettings)
 	defer vault.Close() //nolint:contextcheck // the revocation outlives a canceled job
 	// The environment now holds what the job's identity was exchanged for, a Vault token for one. It
 	// is masked before anything is said about it, a failure or a warning included.
@@ -400,7 +402,8 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	logger.Infof("Running: ansible-playbook %v (workdir: %s)", args, repoDir)
 	localTempNote := localTempNotice(env, ansibleCfgCandidates(envLookup(env, "ANSIBLE_CONFIG"), repoDir, envLookup(env, "HOME")))
 
-	// The template's job timeout, when set, is the play's deadline; it covers the play only.
+	// The launcher's timer is the job's clock. This one, of the same length from the start of the play,
+	// guards the play under a launcher that restarted and began its timer again.
 	runCtx, cancelRun := jobCtx, context.CancelFunc(func() {})
 	if arts.JobConfig != nil && arts.JobConfig.TimeoutSeconds > 0 {
 		runCtx, cancelRun = context.WithTimeout(jobCtx, time.Duration(arts.JobConfig.TimeoutSeconds)*time.Second)
@@ -421,14 +424,22 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		_, _ = io.WriteString(stdoutW, localTempNote+"\n")
 	}
 
-	err = executor.Run(runCtx, cmd)
+	// Whether the limit stopped the play is settled when the play ends: delivering its last output can
+	// outlast the limit.
+	playStopped, err := executor.RunStopped(runCtx, cmd)
 	stdoutW.flush()
 	stderrW.flush()
 	if stopped() {
 		return endStopped()
 	}
-	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-		return failed(fmt.Sprintf("job timeout exceeded (%ds): ansible-playbook was killed", arts.JobConfig.TimeoutSeconds))
+	if playStopped && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		res := failed(fmt.Sprintf("job timeout exceeded (%ds): ansible-playbook was killed", arts.JobConfig.TimeoutSeconds))
+		res.TimedOut = true
+		return res
+	}
+	if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState.Success() {
+		logger.Warnf("Job %s: the play succeeded, but the end of its output did not reach the API within the time limit", job.ID)
+		err = nil
 	}
 	if err != nil {
 		var exitErr *exec.ExitError
@@ -444,16 +455,15 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	return res
 }
 
-// playEnv is the environment ansible-playbook runs with. It starts from what ansible.InheritedEnv
-// admits of the executor's environment, never the whole of it, because the play runs code its
-// author controls; then the job's own variables: the mirror block, its credential's user, its
-// cloud identity materialised into files, its vault and the structured-output callback. A cloud
+// playEnv is the environment ansible-playbook runs with: that of every stage, with the job's own
+// variables, which are its credential's user, its cloud identity materialised into files and its
+// vault, and the SSH settings its ansible.cfg leaves to the platform. A cloud
 // identity that cannot be materialised fails the job, because a play without it would run its
 // cloud tasks as whatever identity the machine has. The caller closes the Vault session once the play
 // has ended, also after a failure, whose message is the last result.
-func playEnv(ctx context.Context, arts *runnercontract.AnsibleArtifacts, secretDir, unlabeledVaultFile string, toolEnv []string) ([]string, *identity.VaultSession, string) {
-	env := ansible.InheritedEnv()
-	env = append(env, toolEnv...)
+func playEnv(ctx context.Context, arts *runnercontract.AnsibleArtifacts, stages stageEnv, unlabeledVaultFile string, file cfgSettings) ([]string, *identity.VaultSession, string) {
+	secretDir := stages.secretDir
+	var env []string
 	// The credential's user, so Ansible does not fall back to the process's user.
 	if arts.Credential != nil && arts.Credential.Username != "" {
 		env = append(env, "ANSIBLE_REMOTE_USER="+arts.Credential.Username)
@@ -483,12 +493,6 @@ func playEnv(ctx context.Context, arts *runnercontract.AnsibleArtifacts, secretD
 	for k, v := range cloud {
 		env = append(env, k+"="+v)
 	}
-	// The job's own home, when it has one, wins over a variable of the job.
-	for _, name := range []string{"HOME", "ANSIBLE_HOME"} {
-		if v := envLookup(toolEnv, name); v != "" {
-			env = append(env, name+"="+v)
-		}
-	}
 	if unlabeledVaultFile != "" {
 		env = append(env, "ANSIBLE_VAULT_PASSWORD_FILE="+unlabeledVaultFile)
 	}
@@ -503,20 +507,9 @@ func playEnv(ctx context.Context, arts *runnercontract.AnsibleArtifacts, secretD
 			env = append(env, k+"="+v)
 		}
 	}
-	// The JSONL callback gives structured events as they happen, which the API parses into host
-	// facts, task details and stats. The executor brings it, so every image reports alike (#933, D6).
-	callbackPlugins, err := writeCallback(secretDir)
-	if err != nil {
-		return nil, vault, err.Error()
-	}
-	env = append(env,
-		"ANSIBLE_CALLBACK_PLUGINS="+callbackPlugins,
-		"ANSIBLE_STDOUT_CALLBACK="+CallbackName,
-		"ANSIBLE_LOAD_CALLBACK_PLUGINS=true",
-		"ANSIBLE_HOST_KEY_CHECKING="+HostKeyCheckingValue(),
-		"ANSIBLE_SSH_ARGS="+SSHArgs(),
-		"ANSIBLE_RETRY_FILES_ENABLED=false",
-	)
+	env = stages.with(env...)
+	callback := arts.JobConfig != nil && arts.JobConfig.ProvisioningCallback
+	env = append(env, sshEnv(file, hostKeyCheckingForced(), callback, filepath.Join(secretDir, "cp"))...)
 	// A job's Kerberos tickets stay in its own secret directory, never in the shared /tmp and never in
 	// a cache of the launcher or the image. PSRP reads this cache, and so does a play that runs kinit;
 	// the ticket the winrm connection gets for itself goes into a temporary cache of its own.
@@ -525,16 +518,6 @@ func playEnv(ctx context.Context, arts *runnercontract.AnsibleArtifacts, secretD
 		return nil, vault, "Failed to create the Kerberos ticket cache: " + err.Error()
 	}
 	env = append(env, "KRB5CCNAME=DIR:"+kerberosCache)
-	// Ansible writes under its home and its temporary directory on the machine it runs on. The
-	// platform image points its home under the writable /tmp; an execution environment may leave
-	// both at its user's home on the read-only root filesystem, so the job gets its own unless the
-	// image or operator set them. The temporary directory on managed hosts (remote_tmp) is not set
-	// here: a variable would apply to every host and beat the job's ansible.cfg.
-	for name, sub := range map[string]string{"ANSIBLE_HOME": ".ansible", "ANSIBLE_LOCAL_TEMP": ".ansible/local"} {
-		if envLookup(env, name) == "" {
-			env = append(env, name+"="+filepath.Join(secretDir, sub))
-		}
-	}
 	return env, vault, ""
 }
 
@@ -569,12 +552,12 @@ func jobConfigArgs(cfg *runnercontract.AnsibleJobConfig) ([]string, string) {
 	var args []string
 	switch cfg.JobType {
 	case "", runnercontract.AnsibleJobTypeRun, runnercontract.AnsibleJobTypeAdHoc:
-	case runnercontract.AnsibleJobTypeCheck:
+	case runnercontract.AnsibleJobTypeCheck, runnercontract.AnsibleJobTypeAdHocCheck:
 		args = append(args, "--check")
 	case runnercontract.AnsibleJobTypeSyntax:
 		args = append(args, "--syntax-check")
 	default:
-		return nil, fmt.Sprintf("The job type %q is not one this launcher can run; update the launcher, then launch the job again", cfg.JobType)
+		return nil, fmt.Sprintf("The job type %q is not one this executor can run; update the launcher and its Ansible job image, then launch the job again", cfg.JobType)
 	}
 	if cfg.Limit != "" {
 		args = append(args, "-l", cfg.Limit)
@@ -621,9 +604,9 @@ func logCredentialShape(arts *runnercontract.AnsibleArtifacts) {
 	}
 }
 
-// galaxyServerListConfigured reports whether the ansible.cfg Ansible will read for the job, the
-// first of candidates that exists, names a Galaxy server_list.
-func galaxyServerListConfigured(candidates []string) bool {
+// galaxyServerList is the Galaxy server_list of the ansible.cfg Ansible will read for the job, the
+// first of candidates that exists, or nil when it names none.
+func galaxyServerList(candidates []string) []string {
 	for _, candidate := range candidates {
 		f, err := os.Open(candidate) //nolint:gosec // G304: candidates are ansible.cfg locations of the job
 		if err != nil {
@@ -631,9 +614,15 @@ func galaxyServerListConfigured(candidates []string) bool {
 		}
 		value := readIniValue(f, "galaxy", []string{"server_list"})
 		_ = f.Close()
-		return value != ""
+		var names []string
+		for name := range strings.SplitSeq(value, ",") {
+			if name = strings.Trim(strings.TrimSpace(name), `"'`); name != "" {
+				names = append(names, name)
+			}
+		}
+		return names
 	}
-	return false
+	return nil
 }
 
 // extractFile unpacks a downloaded playbook snapshot into targetDir.
