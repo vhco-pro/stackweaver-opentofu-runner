@@ -359,12 +359,17 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	}
 	args = append(args, playbookPath)
 
-	env, msg := playEnv(jobCtx, arts, secrets.Dir(), unlabeledVaultFile, toolEnv)
+	env, vault, msg := playEnv(jobCtx, arts, secrets.Dir(), unlabeledVaultFile, toolEnv)
+	defer vault.Close() //nolint:contextcheck // the revocation outlives a canceled job
+	// The environment now holds what the job's identity was exchanged for, a Vault token for one. It
+	// is masked before anything is said about it, a failure or a warning included.
+	mask.AddEnv(env)
 	if msg != "" {
 		return failed(msg)
 	}
-	// The environment now holds what the job's identity was exchanged for, a Vault token for one.
-	mask.AddEnv(env)
+	if warning := vault.Warning(); warning != "" {
+		EmitEvent(jobCtx, events, Event{Event: "workload_identity", Task: "Workload identity", Stdout: warning + "\n"})
+	}
 	if galaxyStaged {
 		env = WithJobSearchPaths(env, repoDir, playbookDir, galaxyCollections, galaxyRoles)
 	}
@@ -421,8 +426,9 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 // author controls; then the job's own variables: the mirror block, its credential's user, its
 // cloud identity materialised into files, its vault and the structured-output callback. A cloud
 // identity that cannot be materialised fails the job, because a play without it would run its
-// cloud tasks as whatever identity the machine has. The second result is that failure's message.
-func playEnv(ctx context.Context, arts *runnercontract.AnsibleArtifacts, secretDir, unlabeledVaultFile string, toolEnv []string) ([]string, string) {
+// cloud tasks as whatever identity the machine has. The caller closes the Vault session once the play
+// has ended, also after a failure, whose message is the last result.
+func playEnv(ctx context.Context, arts *runnercontract.AnsibleArtifacts, secretDir, unlabeledVaultFile string, toolEnv []string) ([]string, *identity.VaultSession, string) {
 	env := ansible.InheritedEnv()
 	env = append(env, toolEnv...)
 	// The credential's user, so Ansible does not fall back to the process's user.
@@ -437,20 +443,19 @@ func playEnv(ctx context.Context, arts *runnercontract.AnsibleArtifacts, secretD
 		cloud[k] = v
 	}
 	if err := identity.MaterializeAWSWebIdentityToken(cloud, secretDir); err != nil {
-		return nil, "Failed to write the AWS web identity token: " + err.Error()
+		return nil, nil, "Failed to write the AWS web identity token: " + err.Error()
 	}
 	if err := identity.MaterializeAzureFederatedToken(cloud, secretDir); err != nil {
-		return nil, "Failed to write the Azure federated token: " + err.Error()
+		return nil, nil, "Failed to write the Azure federated token: " + err.Error()
 	}
 	if err := identity.MaterializeGCPWorkloadIdentity(cloud, secretDir); err != nil {
-		return nil, "Failed to write the GCP workload identity configuration: " + err.Error()
+		return nil, nil, "Failed to write the GCP workload identity configuration: " + err.Error()
 	}
-	vaultCtx, cancelVault := context.WithTimeout(ctx, 30*time.Second)
-	err := identity.MaterializeVaultToken(vaultCtx, cloud, secretDir)
-	cancelVault()
+	vault, err := identity.MaterializeVaultToken(ctx, cloud, secretDir)
 	if err != nil {
-		return nil, "Failed to log in to Vault with the job's identity: " + err.Error()
+		return nil, nil, "Failed to log in to Vault with the job's identity: " + err.Error()
 	}
+	defer vault.CloseOnPanic() //nolint:contextcheck // the revocation outlives a canceled job
 	for k, v := range cloud {
 		env = append(env, k+"="+v)
 	}
@@ -468,7 +473,7 @@ func playEnv(ctx context.Context, arts *runnercontract.AnsibleArtifacts, secretD
 	if arts.GCPServiceAccount != "" {
 		gcpEnv, err := ansible.GCPCredentialEnv(secretDir, arts.GCPServiceAccount)
 		if err != nil {
-			return nil, "Failed to write GCP credentials: " + err.Error()
+			return nil, vault, "Failed to write GCP credentials: " + err.Error()
 		}
 		for k, v := range gcpEnv {
 			env = append(env, k+"="+v)
@@ -478,7 +483,7 @@ func playEnv(ctx context.Context, arts *runnercontract.AnsibleArtifacts, secretD
 	// facts, task details and stats. The executor brings it, so every image reports alike (#933, D6).
 	callbackPlugins, err := writeCallback(secretDir)
 	if err != nil {
-		return nil, err.Error()
+		return nil, vault, err.Error()
 	}
 	env = append(env,
 		"ANSIBLE_CALLBACK_PLUGINS="+callbackPlugins,
@@ -498,7 +503,7 @@ func playEnv(ctx context.Context, arts *runnercontract.AnsibleArtifacts, secretD
 			env = append(env, name+"="+filepath.Join(secretDir, sub))
 		}
 	}
-	return env, ""
+	return env, vault, ""
 }
 
 // resolvePlaybook is the absolute path of the job's playbook inside repoDir, or a message saying why

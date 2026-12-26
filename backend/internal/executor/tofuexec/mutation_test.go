@@ -22,6 +22,7 @@ import (
 type admissionSupervisor struct {
 	request runnercontract.MutationAdmissionRequest
 	started bool
+	warning string
 }
 
 func (s *admissionSupervisor) Prepare(context.Context, Job, *runnercontract.TofuArtifacts, FetchMutationArtifact) (PreparedMutation, error) {
@@ -34,7 +35,7 @@ func (s *admissionSupervisor) AdmissionRequest() runnercontract.MutationAdmissio
 
 func (s *admissionSupervisor) Execute(_ context.Context, _ runnercontract.MutationAdmissionReceipt) (Result, *RetainedMutationState) {
 	s.started = true
-	return Result{Status: "failed"}, nil
+	return Result{Status: "failed", warning: s.warning}, nil
 }
 
 func TestGuardedMutationStartsOnlyAfterExactAcknowledgement(t *testing.T) {
@@ -119,4 +120,42 @@ func TestGuardedMutationStartsOnlyAfterExactAcknowledgement(t *testing.T) {
 			}
 		})
 	}
+}
+
+// guardedOutput runs an acknowledged guarded apply whose supervisor returns warning, and returns what
+// reached the run's apply log.
+func guardedOutput(t *testing.T, warning string) string {
+	t.Helper()
+	deadline := time.Now().UTC().Truncate(time.Microsecond).Add(time.Minute)
+	state := runnercontract.PlanStateDescriptor{Generation: 3}
+	profile := runnercontract.PublicationProfile{Name: runnercontract.PublicationStandard, Qualification: "fixture"}
+	proof := runnercontract.MutationPreparation{
+		RunID: "run-test", RunType: "apply", Attempt: 1, State: state, PlanSHA256: strings.Repeat("a", 64), InvocationSHA256: strings.Repeat("b", 64),
+		ExecutionDeadline: deadline, ReportDeadline: deadline, PublicationProfile: profile.Name, PublicationQualification: profile.Qualification,
+	}
+	raw, err := json.Marshal(proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output strings.Builder
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/admit-mutation"):
+			_ = json.NewEncoder(w).Encode(runnercontract.MutationAdmissionResponse{Meta: runnercontract.MutationAdmissionReceipt{
+				HoldID: uuid.NewString(), PreparationSHA256: hex.EncodeToString(func() []byte { d := sha256.Sum256(raw); return d[:] }()), ExecutionDeadline: deadline, ReportDeadline: deadline,
+			}})
+		case strings.HasSuffix(r.URL.Path, "/output"):
+			var req runnercontract.JobOutputRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.Stream == "apply" {
+				output.WriteString(req.Output)
+			}
+		}
+	}))
+	defer server.Close()
+	runPreparedMutation(t.Context(), executor.NewClient(server.URL, "test-reporter", ""), Job{ID: "run-test", RunType: "apply"}, &runnercontract.TofuArtifacts{
+		Plan: &runnercontract.PlanDescriptor{SHA256: proof.PlanSHA256, InvocationSHA256: proof.InvocationSHA256, StateInput: &state}, StateInput: &state,
+		MutationClaim: &runnercontract.MutationClaim{RunID: "run-test", RunType: "apply", Attempt: 1, ExecutionDeadline: deadline, ReportDeadline: deadline, PublicationProfile: profile},
+	}, &admissionSupervisor{request: runnercontract.MutationAdmissionRequest{Preparation: raw}, warning: warning})
+	return output.String()
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 
 	"github.com/michielvha/stackweaver/backend/internal/executor"
 	"github.com/michielvha/stackweaver/core/runnercontract"
@@ -76,6 +77,12 @@ func runPreparedMutation(ctx context.Context, client *executor.Client, job Job, 
 		return fail(err)
 	}
 	result, retained := prepared.Execute(runCtx, receipt)
+	// Sent last: a slow log request must not use up the time to publish the state.
+	defer func() {
+		if result.warning != "" {
+			writeLogLine(ctx, client, job.ID, "apply", vaultWarningLine(result.warning), io.Discard)
+		}
+	}()
 	if len(result.privateDiagnostics) != 0 || result.mutationProgress != nil {
 		reportCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), receipt.ReportDeadline)
 		if len(result.privateDiagnostics) != 0 {

@@ -26,6 +26,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/michielvha/stackweaver/backend/internal/executor"
+	"github.com/michielvha/stackweaver/backend/internal/executor/identity"
 	"github.com/michielvha/stackweaver/backend/internal/executor/retention"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 	"github.com/michielvha/stackweaver/core/tofu"
@@ -411,11 +412,12 @@ func (p *linuxMutation) prepareFiles(ctx context.Context, job Job, fetch FetchMu
 	}
 	// Init uses the original registry settings under the same kernel boundary.
 	// Provider mutation variables only arrive in the first-start receipt.
-	environment, secrets, err := p.engineEnvironment(ctx, nil, uid, gid)
+	environment, secrets, vault, err := p.engineEnvironment(ctx, nil, uid, gid)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = secrets.Shred() }()
+	defer vault.Close() //nolint:contextcheck // the revocation outlives a canceled run
 	if err := p.scope.Init(ctx, p.dir, environment, io.Discard, io.Discard); err != nil {
 		return fmt.Errorf("initialize confined OpenTofu configuration: %w", err)
 	}
@@ -449,24 +451,28 @@ func giveEngineScope(path string, uid, gid uint32) error {
 	})
 }
 
-func (p *linuxMutation) engineEnvironment(ctx context.Context, variables map[string]string, uid, gid uint32) ([]string, *executor.SecretDir, error) {
+func (p *linuxMutation) engineEnvironment(ctx context.Context, variables map[string]string, uid, gid uint32) ([]string, *executor.SecretDir, *identity.VaultSession, error) {
 	if err := validateWorkspaceEngineEnvironment(variables); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	secrets, err := executor.NewSecretDir(p.dir)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	artifacts := p.artifacts
 	artifacts.EnvironmentVars = maps.Clone(variables)
-	env, err := runVars(ctx, &artifacts, secrets, &cacheUse{})
+	env, vault, err := runVars(ctx, &artifacts, secrets, &cacheUse{})
 	if err != nil {
 		_ = secrets.Shred()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if err := giveEngineScope(secrets.Dir(), uid, gid); err != nil {
+		if warning := vault.Warning(); warning != "" {
+			err = errors.Join(err, errors.New(warning))
+		}
+		vault.Close() //nolint:contextcheck // the revocation outlives a canceled run
 		_ = secrets.Shred()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	env["PATH"] = "/usr/local/bin:/usr/bin:/bin"
 	env["HOME"] = p.dir
@@ -475,7 +481,7 @@ func (p *linuxMutation) engineEnvironment(ctx context.Context, variables map[str
 	for _, name := range slices.Sorted(maps.Keys(env)) {
 		built = append(built, name+"="+env[name])
 	}
-	return built, secrets, nil
+	return built, secrets, vault, nil
 }
 
 func (p *linuxMutation) AdmissionRequest() runnercontract.MutationAdmissionRequest {
@@ -507,11 +513,15 @@ func (p *linuxMutation) Execute(ctx context.Context, receipt runnercontract.Muta
 	if err != nil || actual != p.proof.PlanSHA256 {
 		return fail(errors.New("saved plan changed before the confined apply"))
 	}
-	environment, secrets, err := p.engineEnvironment(ctx, receipt.EnvironmentVars, p.uid, p.gid)
+	environment, secrets, vault, err := p.engineEnvironment(ctx, receipt.EnvironmentVars, p.uid, p.gid)
 	if err != nil {
 		return fail(err)
 	}
 	defer func() { _ = secrets.Shred() }()
+	defer vault.Close() //nolint:contextcheck // the revocation outlives a canceled run
+	fail = func(err error) (Result, *RetainedMutationState) {
+		return Result{Status: "failed", ExitCode: 1, Err: err, warning: vault.Warning()}, nil
+	}
 	args, _, _ := phaseArgs(p.proof.RunType, p.plan, "")
 	args = append([]string{args[0], "-json"}, args[1:]...)
 	var diagnosticStdout, diagnosticStderr privateDiagnosticBuffer
@@ -547,6 +557,7 @@ func (p *linuxMutation) Execute(ctx context.Context, receipt runnercontract.Muta
 	finishResult := func(result Result) (Result, *RetainedMutationState) {
 		result.privateDiagnostics = private
 		result.mutationProgress = verifiedProgress
+		result.warning = vault.Warning()
 		return result, nil
 	}
 	if err := p.scope.Isolate(captureCtx); err != nil {
@@ -572,7 +583,7 @@ func (p *linuxMutation) Execute(ctx context.Context, receipt runnercontract.Muta
 	if err != nil {
 		return fail(err)
 	}
-	return Result{Status: "completed", privateDiagnostics: private, mutationProgress: verifiedProgress}, &RetainedMutationState{Bytes: raw.bytes, Checkpoint: runnercontract.SignedStateCheckpoint{
+	return Result{Status: "completed", privateDiagnostics: private, mutationProgress: verifiedProgress, warning: vault.Warning()}, &RetainedMutationState{Bytes: raw.bytes, Checkpoint: runnercontract.SignedStateCheckpoint{
 		Evidence: wire, Signature: ed25519.Sign(p.supervisor.config.Signer, append([]byte(runnercontract.StateCheckpointDomain), wire...)),
 	}}
 }

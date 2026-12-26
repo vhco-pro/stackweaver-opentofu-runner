@@ -67,6 +67,7 @@ type Result struct {
 	Manifest           *runnercontract.CacheManifest
 	privateDiagnostics []byte
 	mutationProgress   *runnercontract.SignedMutationProgress
+	warning            string // a line for the job's log, from a supervisor that has no client
 }
 
 // Execute runs one phase of an OpenTofu run end to end: it fetches the artifacts, runs the engine
@@ -182,10 +183,12 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 
 	// The run's own variables, then what the executor adds: the per-run identities materialised into
 	// files, the deployment's mirror block and the job's registry tokens.
-	vars, err := runVars(ctx, arts, secrets, cache)
+	vars, vault, err := runVars(ctx, arts, secrets, cache)
 	if err != nil {
 		return failed("", err)
 	}
+	defer vault.Close() //nolint:contextcheck // the revocation outlives a canceled run
+
 	home, removeHome, err := executor.JobHome("")
 	if err != nil {
 		return failed("", err)
@@ -229,6 +232,9 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	tfBinary, source, err := cache.tofuBinary(ctx, arts.TofuVersion, releases)
 	engine := engineReport(arts.TofuVersion, source, err)
 	writeLogLine(ctx, c, job.ID, logPhase, engine, stdout)
+	if warning := vault.Warning(); warning != "" {
+		writeLogLine(ctx, c, job.ID, logPhase, vaultWarningLine(warning), stdout)
+	}
 	if err != nil {
 		return failed("", errors.New(strings.TrimSuffix(engine, "\n")))
 	}
@@ -915,12 +921,13 @@ func plannedResources(ctx context.Context, tfBinary, dir string, env []string, p
 // the deployment's mirror block and the job's registry tokens. A run variable wins over the mirror
 // block; the job's token for the platform's own registry wins over a run variable, which could only
 // be a stale long-lived token. An identity that cannot be materialised fails the run, because a run
-// without it would act as whatever identity the machine has.
-func runVars(ctx context.Context, arts *runnercontract.TofuArtifacts, secrets *executor.SecretDir, cache *cacheUse) (map[string]string, error) {
+// without it would act as whatever identity the machine has. The caller closes the Vault session once
+// the run's processes have ended.
+func runVars(ctx context.Context, arts *runnercontract.TofuArtifacts, secrets *executor.SecretDir, cache *cacheUse) (map[string]string, *identity.VaultSession, error) {
 	vars := map[string]string{}
 	mirror, err := executor.MirrorEnv(arts.Mirror, secrets.Dir())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	maps.Copy(vars, mirror)
 	networkMirror := ""
@@ -930,7 +937,7 @@ func runVars(ctx context.Context, arts *runnercontract.TofuArtifacts, secrets *e
 	if cfg := providerInstallation(networkMirror, cache.mirror, cache.include); cfg != "" {
 		path, err := secrets.Write("stackweaver.tofurc", []byte(cfg))
 		if err != nil {
-			return nil, fmt.Errorf("writing the CLI configuration: %w", err)
+			return nil, nil, fmt.Errorf("writing the CLI configuration: %w", err)
 		}
 		if inherited := os.Getenv("TF_CLI_CONFIG_FILE"); inherited != "" {
 			logger.Warnf("The run's provider installation replaces the runner's TF_CLI_CONFIG_FILE %s for this run", inherited)
@@ -939,19 +946,19 @@ func runVars(ctx context.Context, arts *runnercontract.TofuArtifacts, secrets *e
 	}
 	maps.Copy(vars, arts.EnvironmentVars)
 	if err := identity.MaterializeAWSWebIdentityToken(vars, secrets.Dir()); err != nil {
-		return nil, fmt.Errorf("writing the AWS web identity token: %w", err)
+		return nil, nil, fmt.Errorf("writing the AWS web identity token: %w", err)
 	}
 	if err := identity.MaterializeAzureFederatedToken(vars, secrets.Dir()); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := identity.MaterializeGCPWorkloadIdentity(vars, secrets.Dir()); err != nil {
-		return nil, fmt.Errorf("writing the GCP workload identity configuration: %w", err)
+		return nil, nil, fmt.Errorf("writing the GCP workload identity configuration: %w", err)
 	}
-	vaultCtx, cancelVault := context.WithTimeout(ctx, 30*time.Second)
-	defer cancelVault()
-	if err := identity.MaterializeVaultToken(vaultCtx, vars, secrets.Dir()); err != nil {
-		return nil, fmt.Errorf("logging in to Vault with the run's identity: %w", err)
+	vault, err := identity.MaterializeVaultToken(ctx, vars, secrets.Dir())
+	if err != nil {
+		return nil, nil, fmt.Errorf("logging in to Vault with the run's identity: %w", err)
 	}
+	defer vault.CloseOnPanic() //nolint:contextcheck // the revocation outlives a canceled run
 	if arts.Registry != nil {
 		for _, h := range arts.Registry.Hosts {
 			if h.Host != "" && h.Token != "" {
@@ -959,7 +966,12 @@ func runVars(ctx context.Context, arts *runnercontract.TofuArtifacts, secrets *e
 			}
 		}
 	}
-	return vars, nil
+	return vars, vault, nil
+}
+
+// vaultWarningLine is the log line of a run that goes on without a Vault token.
+func vaultWarningLine(warning string) string {
+	return warning + " To make this an error, set the environment variable TFC_VAULT_PROVIDER_AUTH=true on the workspace.\n"
 }
 
 // cliConfig is an OpenTofu CLI configuration installing every provider from the network mirror at
