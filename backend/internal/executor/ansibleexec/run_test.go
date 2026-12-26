@@ -805,6 +805,77 @@ func TestExecute_AnInterruptedJobIsNotCanceled(t *testing.T) {
 	}
 }
 
+// kerberosCacheStub is an ansible-playbook that records its ticket cache and leaves a file in it,
+// then ends as the test asks: by itself, with a failure, or not until it is stopped.
+const kerberosCacheStub = `#!/bin/sh
+rec="$(dirname "$0")"
+echo "$KRB5CCNAME" > "$rec/krb5ccname"
+stat -c %a "${KRB5CCNAME#DIR:}" > "$rec/mode"
+echo ticket > "${KRB5CCNAME#DIR:}/tkt" && touch "$rec/wrote"
+if [ -f "$rec/fail" ]; then exit 2; fi
+if [ -f "$rec/hang" ]; then exec sleep 60; fi
+`
+
+// Every job's play keeps its Kerberos tickets in a cache of its own in the job's secret directory,
+// whatever cache the launcher or the image names, and the tickets are gone when the job has ended.
+func TestPlayEnv_KerberosCache(t *testing.T) {
+	t.Setenv("KRB5CCNAME", "FILE:/tmp/krb5cc_of_the_launcher")
+	root := t.TempDir()
+	seen := map[string]string{}
+	for _, tc := range []struct{ marker, status string }{{"", "completed"}, {"fail", "failed"}, {"hang", "canceled"}} {
+		t.Run(tc.status, func(t *testing.T) {
+			stubs := newJobStubs(t)
+			if err := os.WriteFile(filepath.Join(stubs.dir, "ansible-playbook"), []byte(kerberosCacheStub), 0o700); err != nil { //nolint:gosec // G306: the stub must be executable
+				t.Fatalf("writing the stub: %v", err)
+			}
+			if tc.marker != "" {
+				if err := os.WriteFile(filepath.Join(stubs.dir, tc.marker), nil, 0o600); err != nil {
+					t.Fatalf("writing the stub's marker: %v", err)
+				}
+			}
+			cp := &fakeControlPlane{artifacts: map[string]any{"playbook_path": "adhoc.yml", "playbook_content": "- hosts: all\n"}}
+			if tc.status == "canceled" {
+				// The job is canceled once its play has a ticket.
+				go func() {
+					for t.Context().Err() == nil {
+						if _, err := os.Stat(filepath.Join(stubs.dir, "wrote")); err == nil {
+							cp.mu.Lock()
+							cp.jobStatus = "canceled"
+							cp.mu.Unlock()
+							return
+						}
+						time.Sleep(20 * time.Millisecond)
+					}
+				}()
+			}
+
+			run := runJob(t, cp, Options{WorkRoot: root})
+
+			if run.result.Status != tc.status {
+				t.Fatalf("result = %+v, want %s", run.result, tc.status)
+			}
+			name := stubs.read(t, "krb5ccname")
+			dir, isDir := strings.CutPrefix(name, "DIR:")
+			if !isDir || !inSecretDir(root, dir) {
+				t.Fatalf("the play's KRB5CCNAME = %q, want a directory cache in the job's secret directory", name)
+			}
+			if mode := stubs.read(t, "mode"); mode != "700" {
+				t.Errorf("the ticket cache has mode %s, want 700", mode)
+			}
+			if _, err := os.Stat(filepath.Join(stubs.dir, "wrote")); err != nil {
+				t.Fatalf("the play could not write a ticket into its cache: %v", err)
+			}
+			if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the ticket cache %s is there after the job ended (%v)", dir, err)
+			}
+			if other, used := seen[dir]; used {
+				t.Errorf("the %s and the %s job had the same ticket cache %s", other, tc.status, dir)
+			}
+			seen[dir] = tc.status
+		})
+	}
+}
+
 // A line too long for the API is replaced by a note, and the lines after it still arrive.
 func TestStreamWriterBoundsALine(t *testing.T) {
 	var got []string
