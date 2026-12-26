@@ -234,8 +234,8 @@ func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runner
 		if sub := azureSubscription(file, arts.AzureSubscriptionID); sub != "" {
 			credentials = append(credentials, "AZURE_SUBSCRIPTION_ID="+sub)
 		}
-		_, _ = fmt.Fprintf(out, "Parsing %s @ %s\n$ ansible-inventory -i %s --list\n\n", arts.InventoryPath, result.Commit, arts.InventoryPath)
-		return inventory(ctx, []string{"-i", file, "--list"}, InventoryCommandEnv(env, credentials), out, result)
+		_, _ = fmt.Fprintf(out, "Parsing %s @ %s\n$ ansible-inventory -i %s --list --export\n\n", arts.InventoryPath, result.Commit, arts.InventoryPath)
+		return inventory(ctx, []string{"-i", file, "--list", "--export"}, InventoryCommandEnv(env, credentials), out, result)
 	case models.WorkItemConstructedRebuild, models.WorkItemDynamicSourceSync:
 		if arts.Inventory == nil {
 			return errors.New("the work item carries no inventory command")

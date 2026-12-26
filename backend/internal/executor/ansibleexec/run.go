@@ -102,8 +102,9 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	}
 	defer func() { _ = os.RemoveAll(workDir) }()
 	// Every credential the job materialises (the inventory with injected credentials, vault and SSH
-	// key files, extra and become vars, ansible.cfg, cloud identity files, the CA bundle) goes into
-	// one secret directory outside the working tree, shredded on every exit path (AC25).
+	// key files, extra vars, the become password, ansible.cfg, cloud identity files, the CA bundle) goes into
+	// one secret directory outside the working tree, which is shredded when this function returns
+	// (AC25). That is best effort: see SecretDir.
 	secrets, err := executor.NewSecretDir(root)
 	if err != nil {
 		return failed("Failed to create the secret directory: " + err.Error())
@@ -189,6 +190,23 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		// The executor never clones (#933, decision 18): a VCS-backed playbook runs from its
 		// snapshot, and only an ad hoc job carries its playbook inline.
 		logger.Warnf("Job %s carries no playbook snapshot - its playbook files are not available", job.ID)
+	}
+
+	// The key is unlocked before any tool runs, so a passphrase that does not open it ends the job here.
+	var sshKeyPath string
+	if cred := arts.Credential; cred != nil && cred.SSHKey == "" && cred.SSHKeyPassphrase != "" {
+		return failed("The credential holds a key passphrase but no SSH key. Add the key to the credential, or remove the passphrase from it")
+	}
+	if arts.Credential != nil && arts.Credential.SSHKey != "" {
+		sshKeyPath = secrets.Path("ssh_key")
+		unlocked, err := writeSSHKey(sshKeyPath, arts.Credential.SSHKey, arts.Credential.SSHKeyPassphrase)
+		if err != nil {
+			return failed(err.Error())
+		}
+		mask.Add(unlocked)
+	}
+	if ev, ok := credentialDefaultsEvent(arts.Credential); ok {
+		EmitEvent(jobCtx, events, ev)
 	}
 
 	// Ad hoc jobs ship the generated transient playbook as content instead of a repository; it is
@@ -306,14 +324,6 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		}
 	}
 
-	var sshKeyPath string
-	if arts.Credential != nil && arts.Credential.SSHKey != "" {
-		sshKeyPath = secrets.Path("ssh_key")
-		if err := os.WriteFile(sshKeyPath, []byte(arts.Credential.SSHKey), 0o600); err != nil {
-			return failed("Failed to write SSH key: " + err.Error())
-		}
-	}
-
 	args := []string{"-i", inventoryPath}
 	configArgs, msg := jobConfigArgs(arts.JobConfig)
 	if msg != "" {
@@ -339,18 +349,11 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		}
 	}
 
-	// The become password travels in a 0600 extra-vars file when the job escalates.
-	if arts.JobConfig != nil && arts.JobConfig.BecomeEnabled && arts.Credential != nil && arts.Credential.BecomePassword != "" {
-		becomeVars, merr := json.Marshal(map[string]string{"ansible_become_pass": arts.Credential.BecomePassword})
-		if merr == nil {
-			becomeFile := secrets.Path("become_vars.json")
-			if werr := os.WriteFile(becomeFile, becomeVars, 0o600); werr == nil {
-				args = append(args, "-e", "@"+becomeFile)
-			} else {
-				logger.Warnf("Failed to write become password file: %v", werr)
-			}
-		}
+	becomeArgs, err := becomeDefaultArgs(arts.Credential, secrets)
+	if err != nil {
+		return failed("Failed to prepare the credential's become settings: " + err.Error())
 	}
+	args = append(args, becomeArgs...)
 	if sshKeyPath != "" {
 		args = append(args, "--private-key", sshKeyPath)
 	}
@@ -435,9 +438,10 @@ func playEnv(ctx context.Context, arts *runnercontract.AnsibleArtifacts, secretD
 	if arts.Credential != nil && arts.Credential.Username != "" {
 		env = append(env, "ANSIBLE_REMOTE_USER="+arts.Credential.Username)
 	}
+	env = append(env, portDefaultEnv(arts.Credential)...)
 
 	// The per-run identities arrive as tokens; the files the cloud SDKs read are written into the
-	// secret directory, which is shredded when the job ends.
+	// secret directory, which is shredded when the job returns.
 	cloud := make(map[string]string, len(arts.EnvironmentVars))
 	for k, v := range arts.EnvironmentVars {
 		cloud[k] = v
