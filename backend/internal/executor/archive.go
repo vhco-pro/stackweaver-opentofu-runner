@@ -17,18 +17,19 @@ import (
 	"github.com/michielvha/stackweaver/core/security/archive"
 )
 
-// extractLimits bound what one archive may unpack to, against decompression bombs and
-// runaway snapshots. A snapshot download is capped at 1 GiB compressed
+// ExtractLimits bound what one archive may unpack to, against decompression bombs and
+// runaway snapshots. The capture of a playbook snapshot refuses a repository over them, so that no
+// snapshot is stored that a job cannot unpack. A snapshot download is capped at 1 GiB compressed
 // (the snapshot download cap), so the total allows a few times that once unpacked; the
 // per-file limit is the long-standing one. Variables so tests can shrink them.
-var extractLimits = struct {
-	perFile int64 // bytes one entry may unpack to
-	total   int64 // bytes the whole archive may unpack to
-	entries int   // entries (files, directories, anything) the archive may hold
+var ExtractLimits = struct {
+	PerFile int64 // bytes one entry may unpack to
+	Total   int64 // bytes the whole archive may unpack to
+	Entries int   // entries (files, directories, anything) the archive may hold
 }{
-	perFile: 100 << 20,
-	total:   4 << 30,
-	entries: 200_000,
+	PerFile: 100 << 20,
+	Total:   4 << 30,
+	Entries: 200_000,
 }
 
 // maxLinkTarget is the longest target of a symbolic link, as Linux bounds it.
@@ -112,8 +113,8 @@ func extractTarGz(r io.Reader, targetDir string, links map[string]string) error 
 			return fmt.Errorf("reading tar entry: %w", err)
 		}
 		entries++
-		if entries > extractLimits.entries {
-			return fmt.Errorf("archive has more than %d entries", extractLimits.entries)
+		if entries > ExtractLimits.Entries {
+			return fmt.Errorf("archive has more than %d entries", ExtractLimits.Entries)
 		}
 
 		// Validate the entry name BEFORE constructing any filesystem path.
@@ -164,19 +165,19 @@ func extractTarGz(r io.Reader, targetDir string, links map[string]string) error 
 			// Security: bound what one entry may decompress to. One byte past the limit is
 			// read so a file at the limit is told apart from one over it: an oversized file
 			// fails the extraction, because cutting it off would run a truncated playbook.
-			written, err := io.Copy(f, io.LimitReader(tr, extractLimits.perFile+1))
+			written, err := io.Copy(f, io.LimitReader(tr, ExtractLimits.PerFile+1))
 			if closeErr := f.Close(); closeErr != nil {
 				logger.Warnf("Failed to close file %s: %v", target, closeErr)
 			}
 			if err != nil {
 				return fmt.Errorf("writing file: %w", err)
 			}
-			if written > extractLimits.perFile {
-				return fmt.Errorf("archive entry %s is larger than the %d byte per-file limit", header.Name, extractLimits.perFile)
+			if written > ExtractLimits.PerFile {
+				return fmt.Errorf("archive entry %s is larger than the %d byte per-file limit", header.Name, ExtractLimits.PerFile)
 			}
 			extracted += written
-			if extracted > extractLimits.total {
-				return fmt.Errorf("archive unpacks to more than the %d byte limit", extractLimits.total)
+			if extracted > ExtractLimits.Total {
+				return fmt.Errorf("archive unpacks to more than the %d byte limit", ExtractLimits.Total)
 			}
 		}
 	}

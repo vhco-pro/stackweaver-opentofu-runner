@@ -4,6 +4,7 @@ package syncexec
 
 import (
 	"archive/tar"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"errors"
@@ -16,6 +17,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/michielvha/stackweaver/backend/internal/executor"
 )
 
 // capturePaths builds a gzipped tar of the repository in root: the listed paths, files or whole
@@ -23,7 +26,8 @@ import (
 // anything outside root, also when a path reaches either through a symbolic link.
 //
 // The archive also holds the symbolic links that stay inside the repository, before its files, and
-// what they lead to. Each one leads straight to its final target, so the archive needs no other link
+// what they lead to. A tree over executor.ExtractLimits, which no job could unpack, is refused before
+// anything is archived. Each link leads straight to its final target, so the archive needs no other link
 // to follow it.
 func capturePaths(ctx context.Context, root string, paths []string) ([]byte, error) {
 	repo, err := os.OpenRoot(root)
@@ -37,6 +41,9 @@ func capturePaths(ctx context.Context, root string, paths []string) ([]byte, err
 	}
 	buf := boundedBuffer{limit: archiveLimits.playbook}
 	if err := c.write(ctx, &buf); err != nil {
+		if tooLarge, ok := errors.AsType[archiveTooLargeError](err); ok {
+			return nil, fmt.Errorf("%s; its largest files are: %s", tooLarge.size(), c.largestFiles(5))
+		}
 		return nil, fmt.Errorf("writing the archive: %w", err)
 	}
 	return buf.Bytes(), nil
@@ -47,6 +54,7 @@ type capture struct {
 	repo    *repoPaths
 	entries map[string]fs.FileInfo // files and directories by their real path
 	links   map[string]string      // symbolic links by their real path, to their target's
+	bytes   int64                  // what the files take
 }
 
 // add takes the files and directories at names, whole, and the links that lead to them. One that does
@@ -66,6 +74,9 @@ func (c *capture) add(ctx context.Context, names []string) error {
 		for _, link := range through {
 			c.links[link], _ = c.repo.follow(link)
 		}
+		if err := c.checkEntries(); err != nil {
+			return err
+		}
 		if _, seen := c.entries[real]; seen {
 			continue
 		}
@@ -77,6 +88,9 @@ func (c *capture) add(ctx context.Context, names []string) error {
 			continue
 		}
 		c.entries[real] = info
+		if err := c.checkLimits(real, info); err != nil {
+			return err
+		}
 		if !info.IsDir() {
 			continue
 		}
@@ -89,6 +103,51 @@ func (c *capture) add(ctx context.Context, names []string) error {
 		}
 	}
 	return nil
+}
+
+// checkLimits counts the entry just taken, and fails when a job could not unpack what the capture
+// holds now.
+func (c *capture) checkLimits(name string, info fs.FileInfo) error {
+	limits := executor.ExtractLimits
+	if info.Mode().IsRegular() {
+		if info.Size() > limits.PerFile {
+			return fmt.Errorf("%s is %s, and the largest file a job can unpack is %s", name, formatSize(info.Size()), formatSize(limits.PerFile))
+		}
+		if c.bytes += info.Size(); c.bytes > limits.Total {
+			return fmt.Errorf("the repository's files are larger than %s in total, which is the most a job can unpack", formatSize(limits.Total))
+		}
+	}
+	return c.checkEntries()
+}
+
+// checkEntries fails when the archive would hold more entries than a job can unpack.
+func (c *capture) checkEntries() error {
+	entries := len(c.entries) + len(c.links)
+	if _, ok := c.entries["."]; ok {
+		entries-- // the root itself is not in the archive
+	}
+	if limit := executor.ExtractLimits.Entries; entries > limit {
+		return fmt.Errorf("the repository holds more than %d files, directories and links, which is the most a job can unpack", limit)
+	}
+	return nil
+}
+
+// largestFiles lists the n largest files of the capture with their sizes, largest first.
+func (c *capture) largestFiles(n int) string {
+	var files []string
+	for name, info := range c.entries {
+		if info.Mode().IsRegular() {
+			files = append(files, name)
+		}
+	}
+	slices.SortFunc(files, func(a, b string) int {
+		return cmp.Or(cmp.Compare(c.entries[b].Size(), c.entries[a].Size()), strings.Compare(a, b))
+	})
+	files = files[:min(n, len(files))]
+	for i, name := range files {
+		files[i] = fmt.Sprintf("%s (%s)", name, formatSize(c.entries[name].Size()))
+	}
+	return strings.Join(files, ", ")
 }
 
 // write writes the archive: the links, then the files and directories.
