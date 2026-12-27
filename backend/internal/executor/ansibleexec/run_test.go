@@ -238,6 +238,10 @@ func (cp *fakeControlPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Failed                      bool
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		if !slices.Contains(runnercontract.JobEvents, body.Event) { // as the API answers
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		cp.events = append(cp.events, Event{Event: body.Event, Task: body.Task, Stdout: body.Stdout, Stderr: body.Stderr, Failed: body.Failed})
 	case strings.HasSuffix(r.URL.Path, "/status"):
 		status := cp.jobStatus
@@ -338,6 +342,24 @@ func (s *jobStubs) read(t *testing.T, name string) string {
 	return strings.TrimRight(string(data), "\n")
 }
 
+// raw is read without the end of the file cut off.
+func (s *jobStubs) raw(t *testing.T, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(s.dir, name)) //nolint:gosec // G304: reads a file the stub wrote into the test's own temp dir
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("reading stub record %s: %v", name, err)
+	}
+	return string(data)
+}
+
+// writeTool puts an executable script into dir.
+func writeTool(t *testing.T, dir, name, script string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o700); err != nil { //nolint:gosec // G306: the stub must be executable
+		t.Fatal(err)
+	}
+}
+
 // testSnapshot packs files into a gzip-compressed tarball, the shape of a playbook snapshot.
 func testSnapshot(t *testing.T, files map[string]string) []byte {
 	t.Helper()
@@ -366,14 +388,15 @@ func testSnapshot(t *testing.T, files map[string]string) []byte {
 type jobRun struct {
 	jobID   string
 	workDir string
-	// root is the WorkRoot: the work directory and the secret directory are made in it.
+	// root is the WorkRoot: the job's directory, with its work tree and its secrets, is made in it.
 	root   string
 	result Result
 }
 
 // inSecretDir reports whether path is a file of a job's secret directory under root.
 func inSecretDir(root, path string) bool {
-	return strings.HasPrefix(filepath.Dir(path), filepath.Join(root, "stackweaver-secrets-"))
+	in, err := filepath.Match(filepath.Join(root, "ansible-job-*", "secrets"), filepath.Dir(path))
+	return err == nil && in
 }
 
 // runJob runs a job through Execute, the way the executor subcommand and the agent do: artifacts,
@@ -389,7 +412,7 @@ func runJob(t *testing.T, cp *fakeControlPlane, opts Options) jobRun {
 	}
 	jobID := uuid.NewString()
 	res := Execute(t.Context(), client, Job{ID: jobID}, opts)
-	return jobRun{jobID: jobID, workDir: filepath.Join(opts.WorkRoot, "ansible-job-"+jobID), root: opts.WorkRoot, result: res}
+	return jobRun{jobID: jobID, workDir: filepath.Join(opts.WorkRoot, "ansible-job-"+jobID, "work"), root: opts.WorkRoot, result: res}
 }
 
 // The API hands the playbook-source contract only to a runner that announces it can download
@@ -432,6 +455,7 @@ func recordingTools(t *testing.T, root string) *jobStubs {
 rec="$(dirname "$0")/$(basename "$0")"
 printf '%s\n' "$@" >> "$rec.args"
 env >> "$rec.env"
+cat >> "$rec.stdin"
 find '` + root + `' -type f -exec cat {} + >> "$rec.files"
 find '` + root + `' -type f -exec stat -c '%a %n' {} + >> "$rec.modes"
 echo "$(basename "$0") ok"
@@ -558,9 +582,10 @@ func TestExecute_PassesTheCredentialsBecomeSettings(t *testing.T) {
 			if got := slices.Contains(args, "--become") || slices.Contains(args, "-b"); got != become {
 				t.Errorf("become is switched on: %v, want %v, as the job says", got, become)
 			}
-			// A variable outranks a play's own keyword, so none may carry the credential's values.
+			// A variable outranks a play's own keyword, so none may carry the credential's values. The switch
+			// that turns the password prompt off (noPrompts) carries none.
 			for _, seen := range []string{"ansible-playbook.args", "ansible-playbook.files", "ansible-playbook.env"} {
-				if strings.Contains(strings.ToLower(tools.read(t, seen)), "ansible_become") {
+				if strings.Contains(strings.ToLower(strings.ReplaceAll(tools.read(t, seen), "ANSIBLE_BECOME_ASK_PASS=false", "")), "ansible_become") {
 					t.Errorf("%s names an ansible_become variable that neither the inventory nor the job has", seen)
 				}
 			}

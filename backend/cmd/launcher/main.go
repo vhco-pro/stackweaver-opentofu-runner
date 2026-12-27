@@ -10,8 +10,11 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -53,16 +56,18 @@ var (
 )
 
 func main() {
-	// `stackweaver-launcher user-entry <file>` writes the image's passwd file with this user in it,
-	// which a driver mounts over /etc/passwd of a job in a run image (#1598). It runs inside a run
-	// image, so it comes before everything that reads the environment, and takes its one argument
-	// or nothing: a call without it must never go on to start a launcher.
+	// `stackweaver-launcher user-entry FILE [HOME]` writes the image's passwd file with this user in
+	// it, for a mount over /etc/passwd: of a job in a run image (#1598), and of a launcher that runs
+	// its jobs in its own process as a user its platform assigned. It runs inside a run image, so it
+	// comes before everything that reads the environment, and takes its arguments or nothing: a call
+	// without them must never go on to start a launcher.
 	if len(os.Args) > 1 && os.Args[1] == "user-entry" {
-		if len(os.Args) != 3 {
-			logger.Error("usage: user-entry FILE")
+		file, home, err := userEntryArgs(os.Args[2:])
+		if err != nil {
+			logger.Errorf("user-entry: %v", err)
 			os.Exit(2)
 		}
-		if err := executor.WriteUserEntry("/etc/passwd", os.Args[2], executor.PlacedHome); err != nil {
+		if err := executor.WriteUserEntry("/etc/passwd", file, home); err != nil {
 			logger.Errorf("user-entry: %v", err)
 			os.Exit(1)
 		}
@@ -233,6 +238,7 @@ func runConfiguredLauncher() int {
 	return launcher.Main(launcher.Binary{
 		Executors:       map[string]driver.ExecutorFunc{launcher.EngineTofu: execute, launcher.EngineAnsible: execute},
 		Version:         launcherVersion(),
+		HasUserEntry:    executor.HasOwnUserEntry,
 		RecoveryRuntime: runtime,
 	})
 }
@@ -351,4 +357,22 @@ func execute(ctx context.Context, inv driver.Invocation) int {
 		return code
 	}
 	return client.ExitCode(executors[executor.KindOf(inv.JobID, inv.RunType)](ctx, client, inv))
+}
+
+// userEntryArgs reads the arguments of user-entry: the file to write, and the home of the record,
+// which is a placed job's unless it is named. A launcher that runs its jobs in its own process names
+// one they cannot write: OpenSSH takes its configuration from there and not from HOME, so in a home
+// they can write one job would leave its configuration to the next.
+func userEntryArgs(args []string) (file, home string, err error) {
+	if len(args) < 1 || len(args) > 2 || args[0] == "" {
+		return "", "", errors.New("usage: user-entry FILE [HOME]")
+	}
+	home = executor.PlacedHome
+	if len(args) == 2 {
+		home = args[1]
+	}
+	if !filepath.IsAbs(home) || strings.ContainsAny(home, ":\r\n") {
+		return "", "", fmt.Errorf("the home %q is not an absolute path a passwd record can hold", home)
+	}
+	return args[0], home, nil
 }

@@ -1,0 +1,108 @@
+{
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {
+    "name": "sw-job-job-1-1-026ab6",
+    "namespace": "jobs",
+    "labels": {
+      "stackweaver.io/attempt": "1",
+      "stackweaver.io/job": "job-1",
+      "stackweaver.io/kind": "ansible",
+      "stackweaver.io/managed-by": "launcher",
+      "stackweaver.io/role": "job"
+    },
+    "annotations": {
+      "stackweaver.io/job-id": "job-1"
+    }
+  },
+  "spec": {
+    "restartPolicy": "Never",
+    "automountServiceAccountToken": false,
+    "enableServiceLinks": false,
+    "securityContext": {
+      "runAsNonRoot": true,
+      "runAsUser": 1001,
+      "runAsGroup": 1001,
+      "fsGroup": 1001,
+      "seccompProfile": {
+        "type": "RuntimeDefault"
+      }
+    },
+    "containers": [
+      {
+        "name": "executor",
+        "image": "ansible:1",
+        "imagePullPolicy": "Always",
+        "command": [
+          "/usr/local/bin/stackweaver-launcher",
+          "executor"
+        ],
+        "env": [
+          {
+            "name": "TZ",
+            "value": "UTC"
+          },
+          {
+            "name": "STACKWEAVER_JOB_TOKEN",
+            "valueFrom": {
+              "secretKeyRef": {
+                "name": "sw-job-job-1-1-026ab6",
+                "key": "token"
+              }
+            }
+          },
+          {
+            "name": "HOME",
+            "value": "/tmp"
+          },
+          {
+            "name": "TMPDIR",
+            "value": "/tmp"
+          },
+          {
+            "name": "STACKWEAVER_PLACED",
+            "value": "1"
+          }
+        ],
+        "workingDir": "/work",
+        "resources": {},
+        "volumeMounts": [
+          {
+            "name": "tmp",
+            "mountPath": "/tmp"
+          },
+          {
+            "name": "work",
+            "mountPath": "/work"
+          }
+        ],
+        "securityContext": {
+          "runAsNonRoot": true,
+          "allowPrivilegeEscalation": false,
+          "privileged": false,
+          "readOnlyRootFilesystem": true,
+          "capabilities": {
+            "drop": [
+              "ALL"
+            ]
+          },
+          "seccompProfile": {
+            "type": "RuntimeDefault"
+          }
+        }
+      }
+    ],
+    "volumes": [
+      {
+        "name": "tmp",
+        "emptyDir": {}
+      },
+      {
+        "name": "work",
+        "emptyDir": {}
+      }
+    ],
+    "terminationGracePeriodSeconds": 60
+  },
+  "status": {}
+}

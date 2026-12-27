@@ -9,7 +9,8 @@ a result line carries the task and ``hosts[<name>]`` with the module result.
 
 What the play published for the run with ``set_stats`` is no event. It goes into the file that
 STACKWEAVER_ARTIFACTS_FILE names, for the executor to report with the job's completion. A line of its
-own, ``stackweaver_artifacts``, tells the executor whether that worked; the executor keeps it.
+own, ``stackweaver_artifacts``, tells the executor whether that worked; the executor keeps it. So it
+does with ``stackweaver_sshpass_missing``, which says that a task failed because sshpass is missing.
 """
 
 from __future__ import absolute_import, division, print_function
@@ -28,8 +29,10 @@ DOCUMENTATION = """
 
 import copy
 import datetime
+import errno
 import itertools
 import json
+import multiprocessing
 import os
 import pwd
 import sys
@@ -210,6 +213,98 @@ def _require_host_keys(display):
     connection_loader.get_with_context = get_with_context
 
 
+# What Ansible's ssh connection raises when it needs sshpass and does not find it: from ansible-core
+# 2.19 on, before that, and before 2.13.
+_NEEDS_SSHPASS = frozenset((
+    "to use the password_mechanism=sshpass, you must install the sshpass program",
+    "to use the 'ssh' connection type with passwords or pkcs11_provider, you must install the sshpass program",
+    "to use the 'ssh' connection type with passwords, you must install the sshpass program",
+))
+
+
+class _MissingSSHPass(object):
+    """The tasks whose ssh connection reported that sshpass is missing.
+
+    A result cannot tell that error from a module's or a playbook author's own words, so it is taken
+    where the connection raises it, in the task's worker process. A pipe carries the task and its host to
+    the callback; no program that a task starts inherits it."""
+
+    def __init__(self):
+        self._read, self._write = os.pipe()
+        os.set_blocking(self._read, False)
+        os.set_blocking(self._write, False)
+        self._unread = b""
+        self._tasks = set()
+        load = connection_loader.get_with_context
+
+        def get_with_context(name, *args, **kwargs):
+            result = load(name, *args, **kwargs)
+            if type(result.object).__module__ == "ansible.plugins.connection.ssh":
+                for method in ("exec_command", "put_file", "fetch_file"):
+                    setattr(result.object, method, self._watched(getattr(result.object, method), kwargs.get("task_uuid")))
+            return result
+
+        connection_loader.get_with_context = get_with_context
+
+    def _watched(self, method, task):
+        def watched(*args, **kwargs):
+            try:
+                return method(*args, **kwargs)
+            except AnsibleError as error:
+                if type(error) is AnsibleError and error.message in _NEEDS_SSHPASS:
+                    self._tell(task)
+                raise
+
+        return watched
+
+    def _tell(self, task):
+        host = getattr(multiprocessing.current_process(), "_host", None)  # the worker's, by its inventory name
+        if task is None or host is None:
+            return
+        try:
+            os.write(self._write, json.dumps([host.get_name(), to_text(task)]).encode("utf-8") + b"\n")
+        except OSError:  # a full pipe costs the job a hint, not the task its own error
+            pass
+
+    def stopped(self, host, task):
+        """Whether it was reported for this task on this host."""
+        try:
+            while True:
+                self._unread += os.read(self._read, 65536)
+        except BlockingIOError:
+            pass
+        *lines, self._unread = self._unread.split(b"\n")
+        self._tasks.update(tuple(json.loads(line)) for line in lines)
+        return (host.get_name(), to_text(task._uuid)) in self._tasks
+
+
+def _synchronize_needs_sshpass(task, result):
+    """Whether ansible.posix.synchronize failed because the job's machine has no sshpass.
+
+    The module starts sshpass alone to find out. Ansible's run_command then ends the module with that
+    command and the number of the error, before the module can give its own message. rsync's own failure
+    has the whole command. A task delegated to another host starts sshpass there."""
+    if getattr(task, "resolved_action", None) != "ansible.posix.synchronize":
+        return False
+    if task.delegate_to not in (None, "localhost", "127.0.0.1", "::1"):
+        return False
+    items = result.get("results")
+    return any(
+        isinstance(each, dict) and each.get("cmd") == "sshpass" and each.get("rc") == errno.ENOENT
+        for each in [result] + (items if isinstance(items, list) else [])
+    )
+
+
+def _may_be_rescued(task):
+    """Whether the task is in a block with a rescue section, whose failure need not fail the job."""
+    parent = getattr(task, "_parent", None)
+    while parent is not None:
+        if getattr(parent, "rescue", None):
+            return True
+        parent = getattr(parent, "_parent", None)
+    return False
+
+
 class CallbackModule(CallbackBase):
     CALLBACK_VERSION = 2.0
     CALLBACK_TYPE = "stdout"
@@ -223,6 +318,8 @@ class CallbackModule(CallbackBase):
         self._lockstep = True
         # Taken out of the environment: what a play that this one starts publishes is not the job's.
         self._artifacts_file = os.environ.pop("STACKWEAVER_ARTIFACTS_FILE", None)
+        self._sshpass_told = False
+        self._missing_sshpass = _MissingSSHPass()
         if _HOST_KEYS_REQUIRED:
             _require_host_keys(self._display)
 
@@ -285,6 +382,16 @@ class CallbackModule(CallbackBase):
 
     def v2_runner_on_failed(self, result, ignore_errors=False):
         self._result("v2_runner_on_failed", result, {"failed": True})
+        if not ignore_errors:
+            self._tell_missing_sshpass(result)
+
+    def _tell_missing_sshpass(self, result):
+        host, task = result._host, result._task
+        if self._sshpass_told or _may_be_rescued(task):
+            return
+        if self._missing_sshpass.stopped(host, task) or _synchronize_needs_sshpass(task, result._result):
+            self._sshpass_told = True
+            self._display.display(json.dumps({"_event": "stackweaver_sshpass_missing"}))
 
     def v2_runner_on_skipped(self, result):
         self._result("v2_runner_on_skipped", result, {"skipped": True})

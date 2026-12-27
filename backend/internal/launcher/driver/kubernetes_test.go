@@ -512,3 +512,17 @@ func TestKubernetesPodRequestCopiesAllSixResources(t *testing.T) {
 		t.Errorf("pod request resources = %+v, want %+v", got, want)
 	}
 }
+
+// Where the cluster assigns each pod's user, the pod the driver submits asks for none, and the job
+// gets its passwd record in the platform's own image too.
+func TestKubernetesPlaceAsksForNoUserWhereTheClusterAssignsOne(t *testing.T) {
+	_, d := newKubeDriver(t)
+	d.UserAssigned = true
+	pod := k8s.RenderPod(d.podRequest(kubeRequest()), d.Template)
+	if sc := pod.Spec.SecurityContext; sc.RunAsUser != nil || sc.RunAsGroup != nil || sc.FSGroup != nil {
+		t.Errorf("pod security context = %+v, want no user, group or fsGroup", sc)
+	}
+	if inits := pod.Spec.InitContainers; len(inits) != 1 || inits[0].Name != k8s.UserEntryContainer || inits[0].Image != "runner:1" {
+		t.Errorf("init containers = %+v, want the user entry in the job image", inits)
+	}
+}

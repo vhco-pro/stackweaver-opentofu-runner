@@ -87,7 +87,7 @@
   "job_config": {
     "job_type": "run",
     "verbosity": 0,
-    "forks": 5,
+    "forks": 0,
     "become_enabled": false,
     "diff_mode": false,
     "timeout_seconds": 7200,

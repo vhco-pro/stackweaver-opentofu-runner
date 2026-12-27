@@ -31,6 +31,9 @@ type Config struct {
 	HostedGroup string
 	// Strict is hosted.strict: no in-process placement, no host-identity network.
 	Strict bool
+	// JobUserAssigned says the platform assigns each job pod's user, so the Kubernetes driver asks
+	// for none (RUNNER_JOB_IDENTITY=assigned).
+	JobUserAssigned bool
 	// Single runs one job, then deregisters and returns: the ephemeral launcher an operator
 	// starts per job with a just-in-time registration token (--single, RUNNER_SINGLE; D11).
 	Single   bool

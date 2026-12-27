@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 // An older Ansible wraps an error at the width of a terminal, at a space, at a hyphen or inside a
@@ -75,7 +76,7 @@ func TestMask_AddInventory(t *testing.T) {
 	}
 }
 
-// Holds finds what Line would hide, the values too short to be masked, and both in a name, which Line leaves.
+// Holds finds what Line would hide, the values too short to be masked, and both in a name.
 func TestHolds(t *testing.T) {
 	m := &Mask{}
 	m.Add("hunter-2", "90210417", "line one of it\nline two of it", "q7", " 42 ", "TRUE", "")
@@ -124,4 +125,127 @@ func TestHolds(t *testing.T) {
 	if inValue, inName := (*Mask)(nil).Holds("hunter-2"); inValue || inName {
 		t.Error("a nil mask holds a secret")
 	}
+}
+
+// Names of members in what a play printed are masked, and those of the event around it are not, even when a
+// secret reads like one of them.
+func TestMask_LineNames(t *testing.T) {
+	m := &Mask{}
+	m.AddWords("hunter-2", "hunter-3", "failed", "stdout", "name")
+	m.AddDerived("yes", "0", " no\n", "derived-1", "")
+	for name, tc := range map[string]struct{ in, want string }{
+		"a name": {
+			`{"_event":"v2_runner_on_ok","hosts":{"web":{"msg":{"hunter-2":"a","x hunter-2 y":[{"hunter-3":1}]}}}}`,
+			`{"_event":"v2_runner_on_ok","hosts":{"web":{"msg":{"***":"a","x *** y":[{"***":1}]}}}}`,
+		},
+		"two names of one object": {
+			`{"_event":"v2_runner_on_ok","hosts":{"web":{"hunter-3":3,"hunter-2":2,"***":1,"a":0}}}`,
+			`{"_event":"v2_runner_on_ok","hosts":{"web":{"***":1,"*** (2)":2,"*** (3)":3,"a":0}}}`,
+		},
+		"the event's own names": {
+			`{"_event":"v2_runner_on_failed","_timestamp":"t","hosts":{"failed":{"failed":true,"stdout":"hunter-2","results":[{"failed":true}]}},"task":{"name":"hunter-2"},"play":{"name":"p"}}`,
+			`{"_event":"v2_runner_on_failed","_timestamp":"t","hosts":{"failed":{"failed":true,"results":[{"failed":true}],"stdout":"***"}},"play":{"name":"p"},"task":{"name":"***"}}`,
+		},
+		"the same names in data": {
+			`{"_event":"v2_runner_on_ok","hosts":{"web":{"msg":{"failed":true}}}}`,
+			`{"_event":"v2_runner_on_ok","hosts":{"web":{"msg":{"***":true}}}}`,
+		},
+		"the recap":           {`{"_event":"v2_playbook_on_stats","stats":{"hunter-2":{"ok":1}}}`, `{"_event":"v2_playbook_on_stats","stats":{"hunter-2":{"ok":1}}}`},
+		"a line of its own":   {`{"hunter-2":1}`, `{"***":1}`},
+		"a short whole value": {`{"_event":"e","hosts":{"web":{"msg":"yes","list":["no","yes "],"yes":1,"rc":0}}}`, `{"_event":"e","hosts":{"web":{"***":1,"list":["***","*** "],"msg":"***","rc":0}}}`},
+		"a short part":        {`{"_event":"e","hosts":{"web":{"msg":"yes, 10 nodes"}}}`, `{"_event":"e","hosts":{"web":{"msg":"yes, 10 nodes"}}}`},
+		"a longer one":        {`{"_event":"e","hosts":{"web":{"msg":"is derived-1."}}}`, `{"_event":"e","hosts":{"web":{"msg":"is ***."}}}`},
+		"a line of text":      {"yes\n", "***\n"},
+		"other text":          {"yes it is\n", "yes it is\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := m.Line(tc.in); strings.TrimSpace(got) != strings.TrimSpace(tc.want) {
+				t.Errorf("Line(%s) =\n%s, want\n%s", tc.in, got, tc.want)
+			}
+		})
+	}
+	if _, inName := m.Holds(map[string]any{"is-yes": 1}); !inName {
+		t.Error("Holds does not find a short derived value")
+	}
+}
+
+// What the run viewer and the host facts read from a result by name is still there when a secret reads like
+// one of those names, and what it says is masked.
+func TestMask_LineKeepsWhatTheViewerReads(t *testing.T) {
+	m := &Mask{}
+	m.AddWords("hunter-2", "before", "after", "after_header", "dest", "ping", "address", "ipv4", "mount", "real", "ansible_kernel", "ansible_eth0")
+	for name, tc := range map[string]struct{ in, want string }{
+		"a diff": {
+			`{"diff":{"before":"hunter-2\n","after":"new","after_header":"/etc/hunter-2"}}`,
+			`{"diff":{"after":"new","after_header":"/etc/***","before":"***\n"}}`,
+		},
+		"a list of diffs": {
+			`{"results":[{"diff":[{"before":{"before":1},"after":"hunter-2"},{"hunter-2":1}]}]}`,
+			`{"results":[{"diff":[{"after":"***","before":{"***":1}},{"***":1}]}]}`,
+		},
+		"a file and a ping": {`{"dest":"/srv/hunter-2","ping":"pong"}`, `{"dest":"/srv/***","ping":"pong"}`},
+		"the facts": {
+			`{"ansible_facts":{"ansible_default_ipv4":{"address":"hunter-2"},"ansible_kernel":"6.1","ansible_memory_mb":{"real":{"free":1}},"ansible_mounts":[{"mount":"/hunter-2"}]}}`,
+			`{"ansible_facts":{"ansible_default_ipv4":{"address":"***"},"ansible_kernel":"6.1","ansible_memory_mb":{"real":{"free":1}},"ansible_mounts":[{"mount":"/***"}]}}`,
+		},
+		"an interface": {
+			`{"ansible_facts":{"ansible_eth1":{"ipv4":[{"address":"10.0.0.1"}]},"ansible_eth0":{"ipv4":{"address":"10.0.0.2"}}}}`,
+			`{"ansible_facts":{"***":{"ipv4":{"address":"10.0.0.2"}},"ansible_eth1":{"ipv4":[{"address":"10.0.0.1"}]}}}`,
+		},
+		"the same names elsewhere": {`{"before":1,"msg":{"dest":1}}`, `{"***":1,"msg":{"***":1}}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			event := func(result string) string {
+				return `{"_event":"v2_runner_on_ok","hosts":{"web":` + result + `}}`
+			}
+			if got, want := strings.TrimSpace(m.Line(event(tc.in))), event(tc.want); got != want {
+				t.Errorf("Line(%s) =\n%s, want\n%s", tc.in, got, want)
+			}
+		})
+	}
+}
+
+// A result can be some megabytes, and the play waits while its line is masked.
+func TestMask_LineOfALargeResult(t *testing.T) {
+	line := largeResult(t)
+	t.Run("nothing to hide", func(t *testing.T) {
+		m := &Mask{}
+		m.Add("yes", "") // too short to be masked
+		if allocs := testing.AllocsPerRun(1, func() { m.Line(line) }); allocs != 0 {
+			t.Errorf("a mask without a value reads the line: %.0f allocations", allocs)
+		}
+	})
+	t.Run("nothing to change", func(t *testing.T) {
+		m := &Mask{}
+		m.Add("hunter-2")
+		decoding := testing.AllocsPerRun(1, func() {
+			dec := json.NewDecoder(strings.NewReader(line))
+			dec.UseNumber()
+			var event map[string]any
+			if err := dec.Decode(&event); err != nil {
+				t.Error(err)
+			}
+		})
+		if allocs := testing.AllocsPerRun(1, func() { m.Line(line) }); allocs > decoding+100 {
+			t.Errorf("%.0f allocations, and %.0f to read the line: the result is copied", allocs, decoding)
+		}
+	})
+	t.Run("names that read the same", func(t *testing.T) {
+		m := &Mask{}
+		m.Add("hunter-2", "hunter-3")
+		start := time.Now()
+		masked := m.Line(collidingResult(t, 14))
+		if took := time.Since(start); took > 10*time.Second {
+			t.Errorf("masking took %s", took)
+		}
+		var event struct {
+			Hosts map[string]struct{ Msg map[string]int }
+		}
+		if err := json.Unmarshal([]byte(masked), &event); err != nil {
+			t.Fatal(err)
+		}
+		if names := event.Hosts["web"].Msg; len(names) != 1<<14 || strings.Contains(masked, "hunter") {
+			t.Errorf("%d names are left of %d", len(names), 1<<14)
+		}
+	})
 }

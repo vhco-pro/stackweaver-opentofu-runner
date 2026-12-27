@@ -106,7 +106,7 @@ func TestRunAnsiblePlaybook_GCPCredentialThatCannotBeWritten(t *testing.T) {
 	// Once the executor has made its secret directory (before the snapshot is fetched), a directory
 	// takes the key file's path, so the write fails whoever runs the test.
 	cp.onSnapshot = func() {
-		matches, _ := filepath.Glob(filepath.Join(root, "stackweaver-secrets-*"))
+		matches, _ := filepath.Glob(filepath.Join(root, "ansible-job-*", "secrets"))
 		for _, secretDir := range matches {
 			blocker := filepath.Join(secretDir, filepath.Base(wantGCPEnv(t, secretDir)["GOOGLE_APPLICATION_CREDENTIALS"]))
 			if err := os.MkdirAll(blocker, 0o750); err != nil {

@@ -40,6 +40,15 @@ func NewSecretDir(root string) (*SecretDir, error) {
 	return &SecretDir{dir: dir}, nil
 }
 
+// SecretDirAt creates the secret directory of a job at path, inside the directory that holds everything of
+// the job: what removes that one after a killed launcher then removes the secrets too.
+func SecretDirAt(path string) (*SecretDir, error) {
+	if err := os.Mkdir(path, 0o700); err != nil {
+		return nil, fmt.Errorf("creating the job's secret directory: %w", err)
+	}
+	return &SecretDir{dir: path}, nil
+}
+
 // Dir is the directory's path, for helpers that write into a directory they are given.
 func (s *SecretDir) Dir() string { return s.dir }
 
