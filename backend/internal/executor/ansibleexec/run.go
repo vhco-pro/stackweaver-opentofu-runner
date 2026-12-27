@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -95,29 +96,32 @@ func Execute(ctx context.Context, c *executor.Client, job Job, opts Options) Res
 // run executes the job. It watches the job's status and stops whichever step is running, a
 // snapshot download or a Galaxy install as much as the play, when the API says the job is over for
 // this executor.
-func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.AnsibleArtifacts, mask *outputmask.Mask, opts Options) Result {
+func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.AnsibleArtifacts, mask *outputmask.Mask, opts Options) (ended Result) {
 	failed := func(msg string) Result { return Result{Status: "failed", ErrorMessage: msg} }
 
 	root := opts.WorkRoot
 	if root == "" {
 		root = os.TempDir()
 	}
-	workDir := filepath.Join(root, "ansible-job-"+job.ID)
-	// A work directory left by an earlier attempt on this host is discarded, not reused.
-	_ = os.RemoveAll(workDir)
-	if err := os.Mkdir(workDir, 0o700); err != nil {
+	// The job's work tree and its secrets, beside each other. What an earlier attempt left on this host,
+	// because its launcher was killed, is discarded and not reused.
+	jobDir := filepath.Join(root, "ansible-job-"+job.ID)
+	_ = os.RemoveAll(jobDir)
+	workDir := filepath.Join(jobDir, "work")
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		return failed("Failed to create work directory: " + err.Error())
 	}
-	defer func() { _ = os.RemoveAll(workDir) }()
+	defer func() { _ = os.RemoveAll(jobDir) }()
 	// Every credential the job materialises (the inventory with injected credentials, vault and SSH
 	// key files, extra vars, the become password, ansible.cfg, cloud identity files, the CA bundle) goes into
 	// one secret directory outside the working tree, which is shredded when this function returns
-	// (AC25). That is best effort: see SecretDir.
-	secrets, err := executor.NewSecretDir(root)
+	// (AC25). That is best effort: see SecretDir. Its name is short, because SSH puts the sockets of its
+	// connections in it, whose paths have at most 107 characters.
+	secrets, err := executor.SecretDirAt(filepath.Join(jobDir, "secrets"))
 	if err != nil {
 		return failed("Failed to create the secret directory: " + err.Error())
 	}
-	defer func() { _ = secrets.Shred() }()
+	defer func() { shredSecrets(ctx, secrets, apiSink{client: c, jobID: job.ID, mask: mask}, &ended) }()
 
 	interval := opts.StatusInterval
 	if interval == 0 {
@@ -317,8 +321,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		EmitEvent(jobCtx, events, ev)
 	}
 
-	// The inventory is written as .json so Ansible parses it as JSON and picks up host vars such as
-	// ansible_password.
+	// The inventory is written as .json so Ansible parses it as JSON.
 	inventoryPath := secrets.Path("inventory.json")
 	if arts.InventoryContent != "" {
 		if err := os.WriteFile(inventoryPath, []byte(arts.InventoryContent), 0o600); err != nil {
@@ -326,13 +329,6 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		}
 	}
 	logCredentialShape(arts)
-
-	// SSH password authentication needs sshpass; Ansible cannot use ansible_password without it.
-	if arts.Credential != nil && arts.Credential.Password != "" && arts.Credential.SSHKey == "" {
-		if _, err := exec.LookPath("sshpass"); err != nil {
-			return failed("SSH password authentication requires sshpass in the job image. Install it (e.g. apt install sshpass or yum install sshpass) and try again.")
-		}
-	}
 
 	var extraVarsPath string
 	if len(arts.ExtraVars) > 0 {
@@ -380,8 +376,10 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	if sshKeyPath != "" {
 		args = append(args, "--private-key", sshKeyPath)
 	}
-	if arts.Credential != nil && arts.Credential.Username != "" {
-		args = append(args, "-u", arts.Credential.Username)
+	args = append(args, loginUserArgs(arts, fileSettings)...)
+	password := connectionPassword(arts.Credential)
+	if password != "" {
+		args = append(args, "--connection-password-file", "-")
 	}
 	args = append(args, playbookPath)
 
@@ -406,6 +404,17 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	artifactsPath := secrets.Path("artifacts.json")
 	env = append(withoutVars(env, []string{artifactsFileVar}), artifactsFileVar+"="+artifactsPath)
 
+	custom, err := injectCustomCredentials(jobCtx, arts.CustomCredentials, args, env, secrets, homeEnv, mask)
+	if stopped() {
+		return endStopped()
+	}
+	if err != nil {
+		return failed("Failed to prepare the job's credentials: " + err.Error())
+	}
+	env = append(env, custom.env...)
+	// Before the playbook, and after the job's own variables: a credential's value wins over one typed at launch.
+	args = slices.Insert(args, len(args)-1, custom.args...)
+
 	logger.Infof("Running: ansible-playbook %v (workdir: %s)", args, repoDir)
 	localTempNote := localTempNotice(env, ansibleCfgCandidates(envLookup(env, "ANSIBLE_CONFIG"), repoDir, envLookup(env, "HOME")))
 
@@ -422,6 +431,11 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	// the playbook (roles/, group_vars/, files/) from the playbook's own directory.
 	cmd.Dir = repoDir
 	cmd.Env = env
+	if password != "" {
+		// Ansible reads it to the end before it loads anything of the repository. No file holds it, and a
+		// file would lose the spaces around it. The line end is for an ansible.cfg that turns the prompt on.
+		cmd.Stdin = strings.NewReader(password + "\n")
+	}
 	stderr := executor.NewTail(executor.MaxReportedOutput)
 	stdoutW := &streamWriter{client: c, jobID: job.ID, stream: "stdout", mask: mask}
 	stderrW := &streamWriter{client: c, jobID: job.ID, stream: "stderr", mask: mask, tail: stderr}
@@ -438,6 +452,10 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	stderrW.flush()
 	if stopped() {
 		return endStopped()
+	}
+	if stdoutW.reportedMissingSSHPass() && !cmd.ProcessState.Success() {
+		_, _ = io.WriteString(stdoutW, sshpassRemedy+"\n")
+		stdoutW.flush()
 	}
 	if playStopped && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 		res := failed(fmt.Sprintf("job timeout exceeded (%ds): ansible-playbook was killed", arts.JobConfig.TimeoutSeconds))
@@ -465,8 +483,22 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	return res
 }
 
+// shredSecrets removes the secret directory of a job that ended. A failure is logged, and told in the job's
+// output and its final message. It does not change how the job ended.
+func shredSecrets(ctx context.Context, secrets *executor.SecretDir, events EventSink, ended *Result) {
+	err := secrets.Shred()
+	if err == nil {
+		return
+	}
+	logger.Errorf("Removing the job's secret directory: %v", err)
+	message := "The files with the job's secrets could not all be removed from the executor: see the launcher's log for " + secrets.Dir() + "."
+	// The job's context may have ended with the job.
+	EmitEvent(context.WithoutCancel(ctx), events, Event{Event: "secret_cleanup_failed", Task: "Secret files", Stderr: message + "\n"})
+	ended.ErrorMessage = strings.TrimPrefix(ended.ErrorMessage+"\n"+message, "\n")
+}
+
 // playEnv is the environment ansible-playbook runs with: that of every stage, with the job's own
-// variables, which are its credential's user, its cloud identity materialised into files and its
+// variables, which are its credential's port, its cloud identity materialised into files and its
 // vault, and the SSH settings its ansible.cfg leaves to the platform. A cloud
 // identity that cannot be materialised fails the job, because a play without it would run its
 // cloud tasks as whatever identity the machine has. The caller closes the Vault session once the play
@@ -474,10 +506,6 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 func playEnv(ctx context.Context, arts *runnercontract.AnsibleArtifacts, stages stageEnv, unlabeledVaultFile string, file cfgSettings) ([]string, *identity.VaultSession, string) {
 	secretDir := stages.secretDir
 	var env []string
-	// The credential's user, so Ansible does not fall back to the process's user.
-	if arts.Credential != nil && arts.Credential.Username != "" {
-		env = append(env, "ANSIBLE_REMOTE_USER="+arts.Credential.Username)
-	}
 	env = append(env, portDefaultEnv(arts.Credential)...)
 
 	// The per-run identities arrive as tokens; the files the cloud SDKs read are written into the
@@ -528,7 +556,7 @@ func playEnv(ctx context.Context, arts *runnercontract.AnsibleArtifacts, stages 
 		return nil, vault, "Failed to create the Kerberos ticket cache: " + err.Error()
 	}
 	env = append(env, "KRB5CCNAME=DIR:"+kerberosCache)
-	return env, vault, ""
+	return append(env, noPrompts...), vault, ""
 }
 
 // resolvePlaybook is the absolute path of the job's playbook inside repoDir, or a message saying why
@@ -663,12 +691,20 @@ type streamWriter struct {
 	lines executor.LineSplitter
 	// artifacts is what the output callback said last about a publication of the play.
 	artifacts string
+	// sshpassMissing is true once the output callback said that a task failed for want of sshpass.
+	sshpassMissing bool
 }
 
 func (w *streamWriter) artifactsResult() string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.artifacts
+}
+
+func (w *streamWriter) reportedMissingSSHPass() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.sshpassMissing
 }
 
 func (w *streamWriter) Write(p []byte) (int, error) {
@@ -693,6 +729,10 @@ func (w *streamWriter) send(line string) {
 	if w.tail == nil {
 		if result, told := artifactsResult(line); told {
 			w.artifacts = result
+			return
+		}
+		if toldSSHPassMissing(line) {
+			w.sshpassMissing = true
 			return
 		}
 		line = w.mask.Line(line)

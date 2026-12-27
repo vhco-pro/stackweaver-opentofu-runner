@@ -95,6 +95,8 @@ type cfgSettings struct {
 	// hostKeyChecking is whether the ssh plugin checks host keys with the file's settings alone, and
 	// hostKeyCheckingSet whether the file says so, either way.
 	hostKeyChecking, hostKeyCheckingSet bool
+	// remoteUserSet is whether the file, or a variable the launcher passes on, names a login user.
+	remoteUserSet bool
 	// ssh are the ssh connection plugin's settings the file sets, by the plugin's names.
 	ssh []string
 }
@@ -167,6 +169,12 @@ func probeCfg(ctx context.Context, repoDir, scratch string, env []string) (cfgSe
 	var base []json.RawMessage
 	if err := dumpCfg(ctx, repoDir, env, &base); err != nil {
 		return file, err
+	}
+	for _, raw := range base {
+		var setting cfgSetting // an entry of another shape, the Galaxy servers, has no name
+		if json.Unmarshal(raw, &setting) == nil && setting.Name == "DEFAULT_REMOTE_USER" {
+			file.remoteUserSet = !slices.Contains([]string{`""`, "null"}, string(setting.Value))
+		}
 	}
 	// Under its full name, ssh is the plugin of ansible-core whatever the file or a collection offers.
 	var connection []map[string][]cfgSetting

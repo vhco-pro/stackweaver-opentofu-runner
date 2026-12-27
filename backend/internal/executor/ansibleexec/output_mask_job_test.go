@@ -152,7 +152,7 @@ func TestAPISink_MasksEvents(t *testing.T) {
 	mask := &outputmask.Mask{}
 	mask.Add("hub-token-1")
 	sink := apiSink{client: client, jobID: testJobID, mask: mask}
-	if err := sink.Emit(t.Context(), Event{Event: "warning", Task: "with hub-token-1", Stdout: "out hub-token-1", Stderr: "err hub-tok\nen-1 end"}); err != nil {
+	if err := sink.Emit(t.Context(), Event{Event: "workload_identity", Task: "with hub-token-1", Stdout: "out hub-token-1", Stderr: "err hub-tok\nen-1 end"}); err != nil {
 		t.Fatal(err)
 	}
 	events := fmt.Sprintf("%+v", cp.recorded())

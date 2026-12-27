@@ -41,6 +41,8 @@ type Mask struct {
 	forms []string // every form of every value, longest first
 	// short is the values Add leaves visible in the output. Only Holds knows them.
 	short []string
+	// derived is the short values that are masked where they are the whole of a text (AddDerived).
+	derived []string
 }
 
 // secretKeys are the ends of the names of variables and settings that hold a secret.
@@ -182,13 +184,31 @@ func (m *Mask) AddEnv(env []string) {
 
 // Add masks values. One that is a boolean, null or shorter than minMaskedLen stays visible, and Holds
 // finds it all the same.
-func (m *Mask) Add(values ...string) {
+func (m *Mask) Add(values ...string) { m.add(values, []string{"true", "false", "null", "none"}) }
+
+// AddWords is Add for values that are masked from minMaskedLen on whatever they say, a boolean or null too.
+func (m *Mask) AddWords(values ...string) { m.add(values, nil) }
+
+// AddDerived masks values that were made from a secret. A short one says as much about the secret as a long
+// one, so it is masked too, but only where it is the whole of a text: "no" occurs inside every output.
+func (m *Mask) AddDerived(values ...string) {
+	m.AddWords(values...)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, value := range values {
+		if value = strings.TrimSpace(value); value != "" && len(value) < minMaskedLen {
+			m.derived = append(m.derived, value)
+		}
+	}
+}
+
+func (m *Mask) add(values, visible []string) {
 	var masked, short []string
 	for _, value := range values {
 		value = strings.TrimSpace(value)
 		switch {
 		case value == "":
-		case len(value) < minMaskedLen || slices.Contains([]string{"true", "false", "null", "none"}, strings.ToLower(value)):
+		case len(value) < minMaskedLen || slices.Contains(visible, strings.ToLower(value)):
 			short = append(short, value)
 		default:
 			masked = append(masked, value)
@@ -285,7 +305,7 @@ func (m *Mask) StderrLine(s string, rests []string) (string, []string) {
 	if body == "" {
 		return s, nil
 	}
-	masked := m.Text(body)
+	masked := m.whole(body)
 	var next []string
 	if strings.HasPrefix(body, maskedValue) || !strings.HasPrefix(masked, maskedValue) {
 		for _, rest := range rests {
@@ -326,23 +346,39 @@ func (m *Mask) StderrLine(s string, rests []string) (string, []string) {
 	return masked + newline, next
 }
 
-// Line masks one line of output. In a structured event of the callback only the text values are
-// masked, so that the event still parses; a line without a masked value is returned as it is.
+// Line masks one line of output. In a structured event of the callback the text values are masked, and in
+// what a task returned the names too, so that the event still parses and keeps its own names. A line without
+// a masked value is returned as it is.
 func (m *Mask) Line(s string) string {
+	if m.hidesNothing() {
+		return s
+	}
 	if !strings.HasPrefix(strings.TrimSpace(s), "{") {
-		return m.Text(s)
+		return m.whole(s)
 	}
 	dec := json.NewDecoder(strings.NewReader(s))
 	dec.UseNumber()
 	var event map[string]any
 	if dec.Decode(&event) != nil || dec.More() {
-		return m.Text(s)
+		return m.whole(s)
 	}
 	changed := false
-	for key, value := range event {
-		// stats holds the recap's counts, which the API reads as numbers.
-		if key != "_event" && key != "_timestamp" && key != "stats" {
-			event[key] = m.value(value, &changed)
+	if _, ok := event["_event"]; !ok {
+		changed = m.object(event, nil) // no event of the callback
+	} else {
+		for key, value := range event {
+			var names *memberNames
+			switch key {
+			case "_event", "_timestamp", "stats": // stats holds the recap's counts, which the API reads as numbers
+				continue
+			case "play", "task", "tasks":
+				names = namesOfEvent
+			case "hosts":
+				names = namesOfHosts
+			}
+			if masked, differs := m.value(value, names); differs {
+				event[key], changed = masked, true
+			}
 		}
 	}
 	if !changed {
@@ -357,27 +393,156 @@ func (m *Mask) Line(s string) string {
 	return out.String()
 }
 
-func (m *Mask) value(v any, changed *bool) any {
-	switch v := v.(type) {
+// memberNames says which names of an object's members are Ansible's own. The API and the interface read an
+// event by them, and they say nothing of a secret that reads the same. Every other name is the play's, and is
+// masked; nil keeps none, at any depth.
+type memberNames struct {
+	kept map[string]*memberNames // the names that stay, each with those of its value
+	all  bool                    // every name stays
+	rest *memberNames            // for the value of a member that kept does not list
+}
+
+// of returns the names for the value of the member called name, and whether name itself stays.
+func (n *memberNames) of(name string) (value *memberNames, stays bool) {
+	if n == nil {
+		return nil, false
+	}
+	if value, stays = n.kept[name]; stays {
+		return value, true
+	}
+	return n.rest, n.all
+}
+
+// keeping keeps names whose values are the play's.
+func keeping(names ...string) *memberNames {
+	kept := make(map[string]*memberNames, len(names))
+	for _, name := range names {
+		kept[name] = nil
+	}
+	return &memberNames{kept: kept}
+}
+
+var (
+	namesOfEvent  = func() *memberNames { n := &memberNames{all: true}; n.rest = n; return n }()
+	namesOfHosts  = &memberNames{all: true, rest: namesOfResult} // the hosts of the inventory
+	namesOfResult = func() *memberNames {
+		n := keeping(
+			"action", "ansible_facts", "ansible_job_id", "ansible_loop", "ansible_loop_var", "attempts", "censored", "changed", "cmd",
+			"delta", "deprecations", "dest", "diff", "end", "exception", "failed", "failed_when_result", "false_condition", "finished", "invocation",
+			"item", "msg", "ping", "rc", "results", "skip_reason", "skipped", "skipped_reason", "start", "started", "stderr", "stderr_lines",
+			"stdout", "stdout_lines", "unreachable", "warnings",
+		)
+		n.kept["results"] = n // a loop has results in its own
+		n.kept["diff"] = keeping("before", "after", "before_header", "after_header")
+		n.kept["ansible_facts"] = namesOfFacts
+		return n
+	}()
+	// namesOfFacts are the facts that the job's page shows.
+	namesOfFacts = func() *memberNames {
+		n := keeping(
+			"ansible_all_ipv4_addresses", "ansible_architecture", "ansible_default_ipv4", "ansible_distribution", "ansible_distribution_version",
+			"ansible_interfaces", "ansible_kernel", "ansible_machine", "ansible_memfree_mb", "ansible_memory_mb", "ansible_memtotal_mb", "ansible_mounts",
+			"ansible_os_family", "ansible_processor", "ansible_processor_cores", "ansible_processor_vcpus", "ansible_system", "ansible_uptime_seconds",
+			"ansible_virtualization_type",
+		)
+		n.kept["ansible_default_ipv4"] = keeping("address")
+		n.kept["ansible_memory_mb"] = &memberNames{kept: map[string]*memberNames{"real": keeping("free")}}
+		n.kept["ansible_mounts"] = keeping("device", "mount", "fstype", "size_total")
+		// A network interface has a fact of its own, which is named after it.
+		n.rest = &memberNames{kept: map[string]*memberNames{"ipv4": keeping("address"), "ipv4_addresses": nil}}
+		return n
+	}()
+)
+
+// value masks v, a list or an object in place. It returns what stands for v, and whether anything changed.
+func (m *Mask) value(v any, names *memberNames) (masked any, changed bool) {
+	switch item := v.(type) {
 	case string:
-		masked := m.Text(v)
-		*changed = *changed || masked != v
-		return masked
+		if text := m.whole(item); text != item {
+			return text, true
+		}
 	case json.Number:
-		if m.Text(v.String()) == maskedValue {
-			*changed = true
-			return maskedValue
+		if m.Text(item.String()) == maskedValue {
+			return maskedValue, true
 		}
 	case []any:
-		for i := range v {
-			v[i] = m.value(v[i], changed)
+		for i := range item {
+			if masked, differs := m.value(item[i], names); differs {
+				item[i], changed = masked, true
+			}
 		}
 	case map[string]any:
-		for key := range v {
-			v[key] = m.value(v[key], changed)
+		changed = m.object(item, names)
+	}
+	return v, changed
+}
+
+// object masks the members of v in place, and reports whether anything changed.
+func (m *Mask) object(v map[string]any, names *memberNames) (changed bool) {
+	type member struct {
+		name, masked string
+		value        any
+	}
+	var hidden []member // those whose name holds a secret
+	for name, item := range v {
+		of, stays := names.of(name)
+		if masked, differs := m.value(item, of); differs {
+			item, changed = masked, true
+			v[name] = item
+		}
+		if stays {
+			continue
+		}
+		if masked := m.whole(name); masked != name {
+			hidden = append(hidden, member{name, masked, item})
 		}
 	}
-	return v
+	if len(hidden) == 0 {
+		return changed
+	}
+	for _, member := range hidden {
+		delete(v, member.name)
+	}
+	slices.SortFunc(hidden, func(a, b member) int { return cmp.Compare(a.name, b.name) })
+	// Names that read the same once they are masked are numbered.
+	last := map[string]int{}
+	for _, member := range hidden {
+		unique := member.masked
+		for {
+			last[member.masked]++
+			if n := last[member.masked]; n > 1 {
+				unique = fmt.Sprintf("%s (%d)", member.masked, n)
+			}
+			if _, taken := v[unique]; !taken {
+				break
+			}
+		}
+		v[unique] = member.value
+	}
+	return true
+}
+
+// hidesNothing reports whether the mask has no value to look for in the output.
+func (m *Mask) hidesNothing() bool {
+	if m == nil {
+		return true
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.forms) == 0 && len(m.derived) == 0
+}
+
+// whole is Text for all of a text, which can also be a short value made from a secret.
+func (m *Mask) whole(s string) string {
+	if value := strings.TrimSpace(s); value != "" {
+		m.mu.RLock()
+		derived := slices.Contains(m.derived, value)
+		m.mu.RUnlock()
+		if derived {
+			return strings.Replace(s, value, maskedValue, 1)
+		}
+	}
+	return m.Text(s)
 }
 
 // Holds reports whether v, a decoded JSON value with its numbers as they are written, holds one of the

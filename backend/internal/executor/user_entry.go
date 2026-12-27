@@ -184,6 +184,13 @@ func WriteUserEntry(src, dst, home string) (err error) {
 // passwdFile is a variable so that a test can stand in for the image's file.
 var passwdFile = "/etc/passwd"
 
+// HasOwnUserEntry reports whether this process's user has a record in /etc/passwd. A file that cannot
+// be read has none.
+func HasOwnUserEntry() bool {
+	passwd, err := readPasswd(passwdFile)
+	return err == nil && HasPasswdEntry(passwd, os.Getuid())
+}
+
 // missingUserEntry is what a placed job is told when its uid has no passwd record, or when the file
 // could not be checked; "" when it has one, or when the job runs in the launcher's own process, as
 // the launcher's user. The job is not refused: one that connects another way than SSH works without

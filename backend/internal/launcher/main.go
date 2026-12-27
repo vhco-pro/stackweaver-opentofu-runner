@@ -80,10 +80,17 @@ const (
 	EnvDockerConfig = "RUNNER_DOCKER_CONFIG"
 	EnvHealthAddr   = "RUNNER_HEALTH_ADDR"
 	// The Kubernetes driver's settings (#933, D4, D5, D11).
-	EnvJobNamespace      = "RUNNER_JOB_NAMESPACE"
-	EnvPodTemplate       = "RUNNER_POD_TEMPLATE_CONFIGMAP"
-	EnvRuntimeClass      = "RUNNER_RUNTIME_CLASS"
-	EnvJobUID            = "RUNNER_JOB_UID"
+	EnvJobNamespace = "RUNNER_JOB_NAMESPACE"
+	EnvPodTemplate  = "RUNNER_POD_TEMPLATE_CONFIGMAP"
+	EnvRuntimeClass = "RUNNER_RUNTIME_CLASS"
+	// EnvJobUID is the uid and gid every Kubernetes job pod runs as (also its fsGroup).
+	EnvJobUID = "RUNNER_JOB_UID"
+	// EnvJobIdentity says who picks that user: "fixed" (the default) leaves it to EnvJobUID or the
+	// images, "assigned" to the platform, which gives each pod a user of its own choosing, as
+	// OpenShift's restricted-v2 does.
+	EnvJobIdentity = "RUNNER_JOB_IDENTITY"
+	// EnvRecoveryFile configures the retained recovery volume of applies and destroys.
+	EnvRecoveryFile      = "RUNNER_KUBERNETES_RECOVERY_FILE"
 	EnvClusterCIDRs      = "RUNNER_CLUSTER_CIDRS"
 	EnvAPIEndpointForJob = "RUNNER_JOB_API_ENDPOINT"
 	EnvManageNetPolicy   = "RUNNER_MANAGE_NETWORK_POLICY"
@@ -126,6 +133,9 @@ type Binary struct {
 	Executors map[string]driver.ExecutorFunc
 	// Version is reported at registration.
 	Version string
+	// HasUserEntry reports whether this process's user has an entry in /etc/passwd, which the jobs of
+	// the in-process driver need for SSH; nil leaves it unchecked.
+	HasUserEntry func() bool
 	// RecoveryRuntime verifies the original guarded scope for this installation.
 	RecoveryRuntime MutationRecoveryRuntime
 }
@@ -165,6 +175,9 @@ func ConfigFromEnv(b Binary, getenv func(string) string) (Config, error) {
 	if err := jobResourcesFromEnv(&cfg, getenv); err != nil {
 		return cfg, err
 	}
+	if err := jobIdentityFromEnv(&cfg, getenv); err != nil {
+		return cfg, err
+	}
 	if err := cacheFromEnv(&cfg, getenv); err != nil {
 		return cfg, err
 	}
@@ -199,6 +212,28 @@ func ConfigFromEnv(b Binary, getenv func(string) string) (Config, error) {
 		}
 	}
 	return cfg, nil
+}
+
+// jobIdentityFromEnv reads who picks a job pod's user. A launcher whose platform assigns the user
+// can neither ask for one nor keep the retained recovery volume, whose files belong to a user known
+// before the pod starts, so it refuses to start with either. An apply then never runs without the
+// retention it was configured for.
+func jobIdentityFromEnv(cfg *Config, getenv func(string) string) error {
+	switch v := strings.TrimSpace(getenv(EnvJobIdentity)); v {
+	case "", "fixed":
+		return nil
+	case "assigned":
+		cfg.JobUserAssigned = true
+	default:
+		return fmt.Errorf("%s=%q is neither fixed nor assigned", EnvJobIdentity, v)
+	}
+	if v := strings.TrimSpace(getenv(EnvJobUID)); v != "" {
+		return fmt.Errorf("%s=assigned leaves the user of job pods to the platform, and %s=%s asks for one: unset one of the two", EnvJobIdentity, EnvJobUID, v)
+	}
+	if strings.TrimSpace(getenv(EnvRecoveryFile)) != "" {
+		return fmt.Errorf("%s=assigned leaves the user of job pods to the platform, and the retained recovery volume of %s needs a fixed one: unset one of the two", EnvJobIdentity, EnvRecoveryFile)
+	}
+	return nil
 }
 
 // jobImagesFromEnv reads the engines the launcher serves, each engine's job image, the pull policy
@@ -247,6 +282,9 @@ func jobImagesFromEnv(cfg *Config, b Binary, getenv func(string) string) error {
 	cfg.FirewallImage = firstOf(getenv(EnvFirewallImage), cfg.JobImages[EngineTofu])
 	if cfg.JobImageAuth, cfg.Warnings, err = registryCredentialsFromEnv(getenv); err != nil {
 		return err
+	}
+	if driverName == driver.NameInProcess && cfg.JobUserAssigned && b.HasUserEntry != nil && !b.HasUserEntry() {
+		cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("%s=assigned with the in-process driver: uid %d, which this launcher and its jobs run as, has no entry in /etc/passwd, so OpenSSH refuses to start and jobs that reach hosts or fetch sources over SSH fail. Run `%s user-entry FILE HOME` in this image as that user, with a HOME the jobs cannot write, and mount FILE read-only over /etc/passwd", EnvJobIdentity, os.Getuid(), ExecutorPath))
 	}
 	if driverName == driver.NameKubernetes {
 		// A job pod's pull Secret carries a username and password, never an identity token.
@@ -369,7 +407,8 @@ func DriverFromEnv(ctx context.Context, b Binary, cfg Config, getenv func(string
 			Namespace: strings.TrimSpace(getenv(EnvJobNamespace)), JobImages: cfg.JobImages, ExecutorPath: ExecutorPath, JobImagePull: cfg.JobImagePull, Hosted: cfg.Hosted, Auth: cfg.JobImageAuth,
 			PlacementTimeout:  cfg.PlacementTimeout,
 			TemplateConfigMap: strings.TrimSpace(getenv(EnvPodTemplate)), RuntimeClass: strings.TrimSpace(getenv(EnvRuntimeClass)),
-			RecoveryFile:       strings.TrimSpace(getenv("RUNNER_KUBERNETES_RECOVERY_FILE")),
+			UserAssigned:       cfg.JobUserAssigned,
+			RecoveryFile:       strings.TrimSpace(getenv(EnvRecoveryFile)),
 			HostIdentity:       cfg.NetworkMode == NetworkHostIdentity,
 			LeaveNetworkPolicy: strings.EqualFold(strings.TrimSpace(getenv(EnvManageNetPolicy)), "false"),
 			APIEndpoint:        firstOf(getenv(EnvAPIEndpointForJob), apiEndpoint(ctx, cfg.ServerURL)),
@@ -379,6 +418,11 @@ func DriverFromEnv(ctx context.Context, b Binary, cfg Config, getenv func(string
 			return nil, err
 		}
 		o.AllowEndpoints = extra
+		// RUNNER_JOB_UID sets runAsUser, runAsGroup and fsGroup on every job pod. Unset omits
+		// those pod overrides: every container image in the pod (including the job image used by
+		// the executor-copy init container; the bundled job images declare 1001) must
+		// then declare a numeric non-root user for runAsNonRoot, and retained recovery requires
+		// a positive uid.
 		if v := strings.TrimSpace(getenv(EnvJobUID)); v != "" {
 			uid, err := strconv.ParseInt(v, 10, 64)
 			if err != nil || uid <= 0 {

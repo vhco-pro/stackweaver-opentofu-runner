@@ -9,11 +9,13 @@ import (
 	"strings"
 
 	"github.com/michielvha/stackweaver/backend/internal/executor"
+	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 )
 
 // The settings of a job's machine credential are defaults, as in AWX. They reach Ansible as
-// command-line options and, for the port, as the environment form of its remote_port setting, which a
+// command-line options, for the password over standard input as well, and, for the port, as the
+// environment form of its remote_port setting, which a
 // play's keywords and the inventory's variables all outrank. They are never passed as variables, in an
 // extra-vars file or in the inventory: ansible_become_user as a variable would beat the become_user a
 // play or a task names. None of them switches become on.
@@ -76,4 +78,28 @@ func portDefaultEnv(cred *runnercontract.Credential) []string {
 		return nil
 	}
 	return []string{"ANSIBLE_REMOTE_PORT=" + strconv.Itoa(cred.Port)}
+}
+
+// loginUserArgs are the ansible-playbook options for the login user. As in AWX that is root when the
+// credential names nobody: the user this process runs as means nothing to a managed host. Unlike in
+// AWX, a user that ansible.cfg or the job's environment names is kept then. What Ansible orders above
+// -u, a play's remote_user or a host's ansible_user for one, wins in every case.
+func loginUserArgs(arts *runnercontract.AnsibleArtifacts, file cfgSettings) []string {
+	if arts.Credential != nil && arts.Credential.Username != "" {
+		return []string{"-u", arts.Credential.Username}
+	}
+	if file.remoteUserSet || arts.EnvironmentVars["ANSIBLE_REMOTE_USER"] != "" {
+		return nil
+	}
+	return []string{"-u", "root"}
+}
+
+// connectionPassword is the password the job's connections use where the inventory names none, or
+// empty. AWX answers Ansible's password prompt with it, so an inventory's ansible_password wins. A
+// password of line ends alone is none: Ansible would read it as empty and end the job.
+func connectionPassword(cred *runnercontract.Credential) string {
+	if cred == nil || cred.Type != string(models.CredentialTypeMachineSSH) || strings.Trim(cred.Password, "\r\n") == "" {
+		return ""
+	}
+	return cred.Password
 }

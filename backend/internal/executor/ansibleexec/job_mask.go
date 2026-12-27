@@ -4,6 +4,7 @@ package ansibleexec
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 
 	"github.com/michielvha/stackweaver/backend/internal/executor/outputmask"
@@ -20,6 +21,12 @@ func newJobMask(arts *runnercontract.AnsibleArtifacts) *outputmask.Mask {
 	}
 	if c := arts.Credential; c != nil {
 		m.Add(c.Password, c.SSHKey, c.SSHKeyPassphrase, c.VaultToken, c.BecomePassword)
+	}
+	for _, custom := range arts.CustomCredentials {
+		for _, field := range custom.SecretFields {
+			m.AddWords(outputmask.LeafTexts(custom.Values[field])...)
+			m.Add(booleans(custom.Values[field])...)
+		}
 	}
 	for _, vault := range arts.Vaults {
 		m.Add(vault.Password)
@@ -52,7 +59,7 @@ func newJobMask(arts *runnercontract.AnsibleArtifacts) *outputmask.Mask {
 		}
 	}
 	m.AddURLs(arts.AnsibleCfg)
-	// The password of a machine credential can reach the job in the inventory only.
+	// The passwords an inventory names itself.
 	var inventory any
 	if json.Unmarshal([]byte(arts.InventoryContent), &inventory) == nil {
 		m.AddVariables(inventory)
@@ -61,6 +68,39 @@ func newJobMask(arts *runnercontract.AnsibleArtifacts) *outputmask.Mask {
 		m.AddEnv([]string{name + "=" + value})
 	}
 	return m
+}
+
+// maskRendered masks the values rendered from the environment and extra variable templates of credential
+// that mention a secret field. The template's text decides, not the value: any use of the field can put
+// something of its secret, or only what depends on it, into the value.
+func maskRendered(m *outputmask.Mask, credential *runnercontract.CustomCredential, rendered *runnercontract.CredentialInjectors) {
+	for name, template := range credential.Injectors.Env {
+		maskMentions(m, credential.SecretFields, template, rendered.Env[name])
+	}
+	maskMentions(m, credential.SecretFields, credential.Injectors.ExtraVars, rendered.ExtraVars)
+}
+
+// maskMentions compares a template, or a tree of them, with what was rendered from it.
+func maskMentions(m *outputmask.Mask, secretFields []string, template, value any) {
+	switch template := template.(type) {
+	case string:
+		names := strings.FieldsFunc(template, func(r rune) bool {
+			return r != '_' && (r < '0' || r > '9') && (r < 'A' || r > 'Z') && (r < 'a' || r > 'z')
+		})
+		if slices.ContainsFunc(names, func(name string) bool { return slices.Contains(secretFields, name) }) {
+			m.AddDerived(outputmask.LeafTexts(value)...)
+		}
+	case []any:
+		values, _ := value.([]any)
+		for i := range min(len(template), len(values)) {
+			maskMentions(m, secretFields, template[i], values[i])
+		}
+	case map[string]any:
+		values, _ := value.(map[string]any)
+		for name := range template {
+			maskMentions(m, secretFields, template[name], values[name])
+		}
+	}
 }
 
 // booleans lists the booleans a variable's value holds, as JSON and as Ansible writes them into a text.

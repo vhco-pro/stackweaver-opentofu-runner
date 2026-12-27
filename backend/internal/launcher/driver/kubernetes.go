@@ -52,8 +52,13 @@ type Kubernetes struct {
 	Template k8s.Template
 	// RuntimeClass is the runtimeClassName every job pod gets unless the request names one.
 	RuntimeClass string
-	// RunAsUser is the uid jobs run as when the image's user is not numeric; zero keeps it.
+	// RunAsUser is the uid and gid every job pod runs as (also its fsGroup). Zero omits those
+	// pod overrides: every container image in the pod (including the job image used by the
+	// executor-copy init container) must then declare a numeric non-root user for runAsNonRoot,
+	// and retained recovery requires a positive uid.
 	RunAsUser int64
+	// UserAssigned says the cluster assigns each job pod's user, so the pod asks for none.
+	UserAssigned bool
 	// KeepFailedFor is the keep window of a job whose pool sets none.
 	KeepFailedFor time.Duration
 	// PollInterval is how often Wait reads the pod; zero means two seconds.
@@ -175,7 +180,7 @@ func (d *Kubernetes) podRequest(req Request) k8s.PodRequest {
 			MemoryRequest: req.Resources.MemoryRequest, MemoryLimit: req.Resources.MemoryLimit,
 			EphemeralStorageRequest: req.Resources.EphemeralStorageRequest, EphemeralStorageLimit: req.Resources.EphemeralStorageLimit,
 		},
-		RuntimeClass: runtime, RunAsUser: d.RunAsUser,
+		RuntimeClass: runtime, RunAsUser: d.RunAsUser, UserAssigned: d.UserAssigned,
 	}
 }
 
@@ -768,8 +773,11 @@ type KubernetesOptions struct {
 	TemplateConfigMap string
 	RuntimeClass      string
 	RecoveryFile      string
-	RunAsUser         int64
-	KeepFailedFor     time.Duration
+	// RunAsUser is the uid and gid every job pod runs as (Kubernetes.RunAsUser).
+	RunAsUser int64
+	// UserAssigned says the cluster assigns each job pod's user (Kubernetes.UserAssigned).
+	UserAssigned  bool
+	KeepFailedFor time.Duration
 	// APIEndpoint is the API's address:port as job pods reach it, opened in the network policy.
 	APIEndpoint string
 	// AllowEndpoints are further address:port pairs job pods reach inside the cluster's ranges: an
@@ -784,10 +792,13 @@ type KubernetesOptions struct {
 	LeaveNetworkPolicy bool
 }
 
+// inCluster finds the cluster the launcher runs in; a variable so that a test can stand in for it.
+var inCluster = k8s.InCluster
+
 // NewKubernetes builds the driver in the launcher's pod: the in-cluster client, the pod template
 // from its ConfigMap, and the job namespace's network policies applied (D5).
 func NewKubernetes(ctx context.Context, o KubernetesOptions) (*Kubernetes, error) {
-	client, own, err := k8s.InCluster()
+	client, own, err := inCluster()
 	if err != nil {
 		return nil, err
 	}
@@ -797,7 +808,7 @@ func NewKubernetes(ctx context.Context, o KubernetesOptions) (*Kubernetes, error
 	}
 	d := &Kubernetes{
 		Client: client, Namespace: ns, JobImages: o.JobImages, ExecutorPath: o.ExecutorPath, JobImagePull: o.JobImagePull, Hosted: o.Hosted, Auth: o.Auth, PlacementTimeout: o.PlacementTimeout,
-		RuntimeClass: o.RuntimeClass, RunAsUser: o.RunAsUser, KeepFailedFor: o.KeepFailedFor,
+		RuntimeClass: o.RuntimeClass, RunAsUser: o.RunAsUser, UserAssigned: o.UserAssigned, KeepFailedFor: o.KeepFailedFor,
 	}
 	if o.RecoveryFile != "" {
 		d.recovery, err = loadKubernetesRecovery(o.RecoveryFile, client, ns)
@@ -1064,7 +1075,7 @@ func (d *Kubernetes) preparePod(ctx context.Context, req Request, pr k8s.PodRequ
 		return k8s.RenderPod(pr, d.Template), nil
 	}
 	recovery := d.recovery
-	if !pinnedOCIImage(pr.PlatformImage) || pr.RunAsUser <= 0 ||
+	if !pinnedOCIImage(pr.PlatformImage) || pr.UserAssigned || pr.RunAsUser <= 0 ||
 		(pr.Image != "" && pr.Image != pr.PlatformImage) ||
 		(pr.RuntimeClass != "" && pr.RuntimeClass != recovery.policy.RuntimeClass) {
 		return k8s.Pod{}, k8s.ErrUnqualifiedRecovery

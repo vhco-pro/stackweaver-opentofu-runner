@@ -434,8 +434,8 @@ func (r engineRun) retained(t *testing.T) string {
 	t.Helper()
 	var kept strings.Builder
 	for _, line := range strings.Split(r.output, "\n") {
-		var data map[string]any
-		if json.Unmarshal([]byte(line), &data) != nil {
+		data, err := ansible.DecodeEventLine(line)
+		if err != nil {
 			continue
 		}
 		event, _, ok := ansible.ParseJSONLEvent(uuid.Nil, data, line, time.Now())

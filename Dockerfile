@@ -93,6 +93,7 @@ RUN apk add --no-cache git openssh-client ca-certificates wget unzip iptables ip
     echo "$(grep "  ${TRIVY_TGZ}\$" /tmp/trivy.sums | cut -d' ' -f1)  /tmp/trivy.tgz" | sha256sum -c - && \
     mkdir -p /usr/local/libexec/stackweaver && \
     tar -xzf /tmp/trivy.tgz -C /usr/local/libexec/stackweaver trivy && \
+    chown root:root /usr/local/libexec/stackweaver/trivy && \
     chmod 0555 /usr/local/libexec/stackweaver/trivy && \
     ln -s /usr/local/libexec/stackweaver/trivy /usr/local/bin/trivy && \
     rm -f /tmp/trivy.tgz /tmp/trivy.sums && \
@@ -107,7 +108,13 @@ RUN addgroup -g 1001 stackweaver && \
 
 # A launcher's node-local, read-only cache copy (RUNNER_CACHE_DIR): owned by the image's user, so a
 # named volume mounted here starts out writable by an in-process launcher too.
-RUN mkdir -p /var/cache/stackweaver-launcher && chown stackweaver:stackweaver /var/cache/stackweaver-launcher
+# A platform may run the image as a uid of its own choosing, always with the root group (OpenShift's
+# restricted-v2), so what the image makes for writing belongs to that group with the owner's
+# permissions. scripts/image-identity-check.sh holds every image to it.
+RUN mkdir -p /home/stackweaver/workspaces /var/cache/stackweaver-launcher && \
+    chown stackweaver /home/stackweaver/workspaces /var/cache/stackweaver-launcher && \
+    chgrp -R 0 /home/stackweaver /var/cache/stackweaver-launcher && \
+    chmod -R g=u /home/stackweaver /var/cache/stackweaver-launcher
 
 # The launcher binary at the constant executor path, and a link at the old path, so an older
 # launcher that runs `/usr/local/bin/runner executor` in this image still starts its executor.
@@ -116,10 +123,8 @@ COPY runner-images/opentofu/recovery/ /usr/share/stackweaver/recovery/
 RUN ln -s stackweaver-launcher /usr/local/bin/runner && \
     ln /usr/local/bin/stackweaver-launcher /usr/local/libexec/stackweaver-recovery/aux
 
-USER stackweaver
-
-# Create workspaces directory
-RUN mkdir -p /home/stackweaver/workspaces
+# By number, so that a pod can tell the user is not root (runAsNonRoot).
+USER 1001
 
 # Set working directory
 WORKDIR /home/stackweaver
@@ -136,7 +141,7 @@ USER root
 RUN apk add --no-cache python-3.12
 COPY --from=checkov-deps /opt/checkov/.venv /opt/checkov/.venv
 RUN ln -s /opt/checkov/.venv/bin/checkov /usr/local/bin/checkov && checkov --version
-USER stackweaver
+USER 1001
 
 # The flavour this build publishes; the default keeps `docker build` producing the job image.
 FROM ${JOB_IMAGE_FLAVOR}

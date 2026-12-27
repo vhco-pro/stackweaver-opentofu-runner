@@ -41,6 +41,10 @@ var pluginChecking = []string{
 // ansible.cfg, so no other source may set it.
 var decidedVars = []string{hostKeyCheckingVar, sshHostKeyCheckingVar, sshArgsVar, retryFilesVar}
 
+// noPrompts turn off the password prompts an ansible.cfg can ask for: nobody answers them, and one would
+// take the login password from standard input or be used in place of the become password's file.
+var noPrompts = []string{"ANSIBLE_ASK_PASS=false", "ANSIBLE_BECOME_ASK_PASS=false", "ANSIBLE_ASK_VAULT_PASS=false"}
+
 // boundSSHSetting is a setting of the ssh connection plugin through which an ansible.cfg could change
 // how, or to which host, ssh connects. ssh checks no key on a connection that a control socket already
 // holds open, so where the sockets are is one of them.
