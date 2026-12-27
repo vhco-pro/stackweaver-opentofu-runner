@@ -8,23 +8,31 @@ package cachedesc
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"compress/gzip"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/hashicorp/hcl/v2/hclparse"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/michielvha/stackweaver/backend/internal/executor"
+	"github.com/michielvha/stackweaver/core/models"
 	"github.com/zclconf/go-cty/cty"
 	"gopkg.in/yaml.v3"
 )
 
 // LockFileName is the dependency lock file OpenTofu writes beside a configuration.
 const LockFileName = ".terraform.lock.hcl"
+
+// MaxLockFileBytes bounds both the committed and the embedded dependency lock.
+const MaxLockFileBytes = 1 << 20
 
 // requirementsLocations are the places Ansible requirements may be in a directory, in the order AWX
 // installs them. Each holds one file: the first of its names that exists.
@@ -107,14 +115,28 @@ func ParseLockFile(data []byte) ([]LockedProvider, error) {
 	if !ok {
 		return nil, errors.New("parsing the lock file: unexpected body")
 	}
+	if len(body.Attributes) != 0 {
+		return nil, errors.New("parsing the lock file: unexpected top-level attributes")
+	}
 	var out []LockedProvider
 	for _, b := range body.Blocks {
-		if b.Type != "provider" || len(b.Labels) != 1 {
+		if b.Type == "module" && len(b.Labels) == 1 {
 			continue
+		}
+		if b.Type != "provider" || len(b.Labels) != 1 {
+			return nil, fmt.Errorf("parsing the lock file: unexpected %s block", b.Type)
+		}
+		if len(b.Body.Blocks) != 0 {
+			return nil, fmt.Errorf("parsing the lock file: unexpected nested block for %s", b.Labels[0])
+		}
+		for name := range b.Body.Attributes {
+			if name != "version" && name != "constraints" && name != "hashes" {
+				return nil, fmt.Errorf("parsing the lock file: unexpected %s attribute for %s", name, b.Labels[0])
+			}
 		}
 		p := LockedProvider{Source: b.Labels[0]}
 		if a, ok := b.Body.Attributes["version"]; ok {
-			if v, d := a.Expr.Value(nil); !d.HasErrors() && v.Type() == cty.String {
+			if v, d := a.Expr.Value(nil); !d.HasErrors() && v.Type() == cty.String && !v.IsNull() {
 				p.Version = v.AsString()
 			}
 		}
@@ -125,14 +147,70 @@ func ParseLockFile(data []byte) ([]LockedProvider, error) {
 			}
 			for it := v.ElementIterator(); it.Next(); {
 				_, h := it.Element()
-				if h.Type() == cty.String {
-					p.Hashes = append(p.Hashes, h.AsString())
+				if h.Type() != cty.String || h.IsNull() || h.AsString() == "" {
+					return nil, fmt.Errorf("parsing the lock file: the hashes of %s must be non-empty strings", p.Source)
 				}
+				p.Hashes = append(p.Hashes, h.AsString())
 			}
 		}
 		out = append(out, p)
 	}
 	return out, nil
+}
+
+// ParseLockSelections returns the locked versions and sorted, unique hash sets.
+func ParseLockSelections(data []byte) (map[string]models.ProviderLockSelection, error) {
+	providers, err := ParseLockFile(data)
+	if err != nil {
+		return nil, err
+	}
+	selections := make(map[string]models.ProviderLockSelection, len(providers))
+	for _, provider := range providers {
+		if _, exists := selections[provider.Source]; exists {
+			return nil, fmt.Errorf("provider %s appears more than once in the lock file", provider.Source)
+		}
+		if provider.Version == "" {
+			return nil, fmt.Errorf("provider %s has no version in the lock file", provider.Source)
+		}
+		slices.Sort(provider.Hashes)
+		selections[provider.Source] = models.ProviderLockSelection{Version: provider.Version, Hashes: slices.Compact(provider.Hashes)}
+	}
+	return selections, nil
+}
+
+// PlanMatchesLock reads the plan's re-serialized selections. A plan with no external providers
+// can contain an empty lock entry even when the configuration has no lock file.
+func PlanMatchesLock(plan io.ReaderAt, size int64, committed map[string]models.ProviderLockSelection) bool {
+	archive, err := zip.NewReader(plan, size)
+	if err != nil || committed == nil {
+		return false
+	}
+	var lock *zip.File
+	for _, file := range archive.File {
+		if file.Name != LockFileName {
+			continue
+		}
+		if lock != nil || file.UncompressedSize64 > MaxLockFileBytes || !file.Mode().IsRegular() {
+			return false
+		}
+		lock = file
+	}
+	if lock == nil {
+		return len(committed) == 0
+	}
+	reader, err := lock.Open()
+	if err != nil {
+		return false
+	}
+	defer func() { _ = reader.Close() }()
+	data, err := io.ReadAll(io.LimitReader(reader, MaxLockFileBytes+1))
+	if err != nil || len(data) > MaxLockFileBytes {
+		return false
+	}
+	embedded, err := ParseLockSelections(data)
+	return err == nil && maps.EqualFunc(embedded, committed, func(a, b models.ProviderLockSelection) bool {
+		return a.Version == b.Version && slices.Equal(a.Hashes, b.Hashes)
+	})
 }
 
 // Requirement is one collection or role of a requirements file.
@@ -332,12 +410,59 @@ func firstNonEmpty(vals ...string) string {
 // ErrFileTooLarge is ReadFromTarGz's error for a file over its limit.
 var ErrFileTooLarge = errors.New("the file is too large")
 
-// ReadFromTarGz reads the files of names (relative paths) that a gzipped tar carries, up to maxBytes
-// each, keyed by the name as given. It passes over symbolic links, and of a path the archive holds more than
-// once it reads the last entry, both as executor.ExtractTarGz does. It therefore reads the archive to its
-// end, and fails with ErrSnapshotTooLarge when that unpacks to more than MaxSnapshotBytes.
-func ReadFromTarGz(r io.Reader, names []string, maxBytes int64) (map[string][]byte, error) {
-	return readTarGz(r, names, tarRead{maxFile: maxBytes, maxTotal: MaxSnapshotBytes})
+// ReadFromTarGz reads named files from a configuration, up to maxBytes each. The last regular entry
+// of a path counts. A requested file reached through a link is read in a second pass so the link
+// and its target can appear in either order. The API reads at most MaxSnapshotBytes per pass.
+func ReadFromTarGz(r io.ReadSeeker, names []string, maxBytes int64) (map[string][]byte, error) {
+	start, err := r.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return nil, fmt.Errorf("locating the configuration archive: %w", err)
+	}
+	links := map[string]string{}
+	opts := tarRead{maxFile: maxBytes, maxTotal: MaxSnapshotBytes, configLinks: links}
+	files, err := readTarGz(r, names, opts)
+	if err != nil || len(links) == 0 {
+		return files, err
+	}
+	linkedNames := map[string][]string{}
+	linkPaths, cacheLinkPaths := executor.ConfigurationLinkNames(links)
+	for _, name := range names {
+		relative := filepath.FromSlash(clean(name))
+		link := executor.ConfigurationLinkOnPath(links, relative)
+		if link == "" {
+			continue
+		}
+		target, err := executor.ConfigurationLinkTarget(links, linkPaths, cacheLinkPaths, link)
+		if err != nil {
+			return nil, err
+		}
+		delete(files, name)
+		if target == "" {
+			continue
+		}
+		if relative != link {
+			target = filepath.Join(target, strings.TrimPrefix(relative, link+string(filepath.Separator)))
+		}
+		target = filepath.ToSlash(target)
+		linkedNames[target] = append(linkedNames[target], name)
+	}
+	if len(linkedNames) == 0 {
+		return files, nil
+	}
+	if _, err := r.Seek(start, io.SeekStart); err != nil {
+		return nil, fmt.Errorf("rewinding the configuration archive: %w", err)
+	}
+	opts.configLinks = nil
+	targets, err := readTarGz(r, slices.Collect(maps.Keys(linkedNames)), opts)
+	if err != nil {
+		return nil, err
+	}
+	for target, data := range targets {
+		for _, name := range linkedNames[target] {
+			files[name] = data
+		}
+	}
+	return files, nil
 }
 
 // ReadSnapshotFiles reads the files of names that a playbook snapshot carries as ReadFromTarGz does,
@@ -389,9 +514,10 @@ const (
 
 // tarRead is how readTarGz reads an archive.
 type tarRead struct {
-	maxFile  int64 // the bytes of one named file
-	maxTotal int64 // the unpacked bytes read of the archive
-	snapshot bool  // a playbook snapshot: follow its symbolic links, and stop once every name is read
+	maxFile     int64             // the bytes of one named file
+	maxTotal    int64             // the unpacked bytes read of the archive
+	snapshot    bool              // a playbook snapshot: follow its links and stop once every name is read
+	configLinks map[string]string // record configuration links for a later pass
 }
 
 // readTarGz reads the named files of an archive. The last entry of a path counts.
@@ -420,11 +546,19 @@ func readTarGz(r io.Reader, names []string, opts tarRead) (map[string][]byte, er
 		if err != nil {
 			return nil, fmt.Errorf("reading the archive: %w", err)
 		}
-		if h.Typeflag == tar.TypeSymlink && opts.snapshot {
-			if linkBytes += len(h.Name) + len(h.Linkname); linkBytes > maxLinkBytes {
-				return nil, fmt.Errorf("the archive's symbolic links take more than %d bytes", maxLinkBytes)
+		if h.Typeflag == tar.TypeSymlink && (opts.snapshot || opts.configLinks != nil) {
+			limit := maxLinkBytes
+			if opts.configLinks != nil {
+				limit = executor.MaxConfigurationLinkBytes
 			}
-			links[clean(h.Name)] = h.Linkname
+			if linkBytes += len(h.Name) + len(h.Linkname); linkBytes > limit {
+				return nil, fmt.Errorf("the archive's symbolic links take more than %d bytes", limit)
+			}
+			if opts.snapshot {
+				links[clean(h.Name)] = h.Linkname
+			} else {
+				opts.configLinks[filepath.FromSlash(clean(h.Name))] = filepath.FromSlash(h.Linkname)
+			}
 			continue
 		}
 		if h.Typeflag != tar.TypeReg {

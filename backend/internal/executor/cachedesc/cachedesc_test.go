@@ -51,6 +51,17 @@ func TestParseLockFile(t *testing.T) {
 	}
 }
 
+func TestParseLockFileInvalidHashes(t *testing.T) {
+	for _, field := range []string{`hashes = [""]`, `hashes = ["zh:example", null]`, `hashes = ["zh:example", 1]`} {
+		t.Run(field, func(t *testing.T) {
+			data := []byte("provider \"registry.opentofu.org/example/test\" {\n" + field + "\n}\n")
+			if _, err := ParseLockFile(data); err == nil {
+				t.Fatal("accepted an invalid provider hash")
+			}
+		})
+	}
+}
+
 func TestParseRequirements(t *testing.T) {
 	cases := map[string]struct {
 		src         string

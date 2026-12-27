@@ -40,7 +40,7 @@ const modulesDirName = "modules"
 
 // archiveModules returns a deterministic tar archive of dataDir/modules, or nil when init installed
 // no module.
-func archiveModules(dataDir string) ([]byte, error) {
+func archiveModules(dataDir string, logLine func(string)) ([]byte, error) {
 	root := filepath.Join(dataDir, modulesDirName)
 	if info, err := os.Lstat(root); errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -66,6 +66,9 @@ func archiveModules(dataDir string) ([]byte, error) {
 	slices.Sort(names)
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
+	const maxLoggedModuleLinks = 5
+	var skippedLinks int
+	var exampleLinks []string
 	for _, name := range names {
 		full := filepath.Join(dataDir, filepath.FromSlash(name))
 		info, err := os.Lstat(full)
@@ -79,7 +82,13 @@ func archiveModules(dataDir string) ([]byte, error) {
 		case info.Mode().IsRegular():
 			h.Typeflag, h.Mode, h.Size = tar.TypeReg, int64(info.Mode().Perm()|0o600), info.Size()
 		default:
-			// A link or special file is not carried; restore refuses them anyway.
+			// Restore accepts only directories and regular files.
+			if info.Mode()&os.ModeSymlink != 0 {
+				skippedLinks++
+				if len(exampleLinks) < maxLoggedModuleLinks {
+					exampleLinks = append(exampleLinks, name)
+				}
+			}
 			continue
 		}
 		if err := tw.WriteHeader(h); err != nil {
@@ -102,6 +111,10 @@ func archiveModules(dataDir string) ([]byte, error) {
 	}
 	if buf.Len() > maxPlanModulesBytes {
 		return nil, fmt.Errorf("the installed modules archive is %d bytes, over the %d byte limit", buf.Len(), maxPlanModulesBytes)
+	}
+	if skippedLinks > 0 && logLine != nil {
+		logLine(fmt.Sprintf("Warning: symbolic links skipped in the saved plan's modules archive (%d total, %d shown) %q",
+			skippedLinks, len(exampleLinks), exampleLinks))
 	}
 	return buf.Bytes(), nil
 }
@@ -209,8 +222,8 @@ func restorePlanModules(ctx context.Context, fetch fetchPlanModules, ref *runner
 
 // uploadPlanModules archives the modules the plan phase installed and stages them with the API,
 // returning the digest the saved plan's upload names, or "" when there are none.
-func uploadPlanModules(ctx context.Context, c *executor.Client, dataDir, jobID string) (string, error) {
-	archive, err := archiveModules(dataDir)
+func uploadPlanModules(ctx context.Context, c *executor.Client, dataDir, jobID string, logLine func(string)) (string, error) {
+	archive, err := archiveModules(dataDir, logLine)
 	if err != nil || archive == nil {
 		return "", err
 	}

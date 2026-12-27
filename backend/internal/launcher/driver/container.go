@@ -53,8 +53,7 @@ type Container struct {
 	PullStallTimeout time.Duration
 	// Network is the jobs network (EnsureNetwork); empty means the engine's default bridge.
 	Network string
-	// User is the uid:gid job containers run as when set; otherwise the image's own user, which
-	// must not be root unless AllowRoot.
+	// User overrides the user for every job. With AllowRoot off, it must name a numeric non-root uid.
 	User      string
 	AllowRoot bool
 	// Runtime is the engine runtime for job containers (runsc for gVisor, kata), container.runtime.
@@ -681,8 +680,8 @@ func (d *Container) recreateWithoutUserEntry(ctx context.Context, id, name strin
 	return again, true
 }
 
-// namedUserFallback is the user a run image with a named user runs as: the job images' own uid.
-const namedUserFallback = "1001:1001"
+// runImageUser is the default uid and gid for a job in a run image.
+const runImageUser = "1001:1001"
 
 // NonRootUser is user, "uid" or "uid:group", with its uid in plain decimal, or an error unless that
 // uid is a number other than 0. A name proves nothing: the image's own passwd file maps it.
@@ -699,15 +698,17 @@ func NonRootUser(user string) (string, error) {
 	return out, nil
 }
 
-// jobUser is the user a job container runs as: the configured one, or the image's own, which must
-// not be root unless the pool allows it. A name is taken from the launcher's own job image only. A
-// run image with one runs as namedUserFallback, as a pod runs as the launcher's RUNNER_JOB_UID.
+// jobUser selects the configured override first. When AllowRoot is off, run images use
+// runImageUser and the launcher's own job images must declare a non-root user.
 func (d *Container) jobUser(ctx context.Context, image string, ownImage bool) (string, error) {
 	if d.User != "" {
 		if d.AllowRoot {
 			return d.User, nil
 		}
 		return NonRootUser(d.User)
+	}
+	if !ownImage && !d.AllowRoot {
+		return runImageUser, nil
 	}
 	var img struct {
 		Config struct {
@@ -729,10 +730,7 @@ func (d *Container) jobUser(ctx context.Context, image string, ownImage bool) (s
 		err := fmt.Errorf("the job image %s runs as root; set a non-root USER in the image or allow root on the pool (refused under strict hosted isolation)", image)
 		return "", &JobError{Public: err.Error(), Err: err}
 	}
-	if ownImage {
-		return u, nil
-	}
-	return namedUserFallback, nil
+	return u, nil
 }
 
 // userName is a user's name in an image's configuration. Anything else that is no plain number, such

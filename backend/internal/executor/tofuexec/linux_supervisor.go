@@ -193,9 +193,17 @@ func (s *LinuxSupervisor) Dispose(ctx context.Context, request retention.SignedD
 	return result, err
 }
 
+type mutationScope interface {
+	Init(context.Context, string, []string, bool, io.Writer, io.Writer) error
+	Run(context.Context, string, []string, []string, io.Writer, io.Writer) error
+	Isolate(context.Context) error
+	Close()
+}
+
 type linuxMutation struct {
 	supervisor *LinuxSupervisor
-	scope      *retention.LinuxScope
+	scope      mutationScope
+	cache      cacheUse
 	reserve    retention.Reservation
 	proof      runnercontract.MutationPreparation
 	request    runnercontract.MutationAdmissionRequest
@@ -265,10 +273,6 @@ func (s *LinuxSupervisor) Prepare(ctx context.Context, job Job, artifacts *runne
 		return nil, retention.ErrIsolationUnconfirmed
 	}
 	p := &linuxMutation{supervisor: s, scope: scope, reserve: reservation, artifacts: *artifacts, uid: uid, gid: gid}
-	if err := p.prepareFiles(ctx, job, fetch, holdID, uid, gid); err != nil {
-		scope.Close()
-		return nil, err
-	}
 	p.proof = runnercontract.MutationPreparation{
 		HoldID: holdID.String(), OrganizationID: claim.OrganizationID, PoolID: claim.PoolID, LauncherID: claim.LauncherID,
 		ReporterID: claim.ReporterID, WorkspaceID: claim.WorkspaceID, RunID: claim.RunID, Attempt: claim.Attempt, RunType: claim.RunType,
@@ -277,14 +281,13 @@ func (s *LinuxSupervisor) Prepare(ctx context.Context, job Job, artifacts *runne
 		PublicationProfile: claim.PublicationProfile.Name, PublicationQualification: claim.PublicationProfile.Qualification,
 		RecoveryReservationID: reservation.ID.String(), ExecutionDeadline: claim.ExecutionDeadline, ReportDeadline: claim.ReportDeadline,
 	}
-	wire, err := json.Marshal(p.proof)
-	if err != nil {
+	if err := p.prepareFiles(ctx, job, fetch, holdID, uid, gid); err != nil {
 		scope.Close()
 		return nil, err
 	}
-	p.request = runnercontract.MutationAdmissionRequest{
-		AuthorityID: s.config.AuthorityID, Preparation: wire,
-		Signature: ed25519.Sign(s.config.Signer, append([]byte(runnercontract.MutationPreparationDomain), wire...)),
+	if err := p.signPreparation(); err != nil {
+		scope.Close()
+		return nil, err
 	}
 	p.work, err = os.OpenRoot(p.dir)
 	if err != nil {
@@ -292,6 +295,35 @@ func (s *LinuxSupervisor) Prepare(ctx context.Context, job Job, artifacts *runne
 		return nil, err
 	}
 	return p, nil
+}
+
+func (p *linuxMutation) signPreparation() error {
+	s := p.supervisor
+	wire, err := json.Marshal(p.proof)
+	if err != nil {
+		return err
+	}
+	p.request = runnercontract.MutationAdmissionRequest{
+		AuthorityID: s.config.AuthorityID, Preparation: wire,
+		Signature: ed25519.Sign(s.config.Signer, append([]byte(runnercontract.MutationPreparationDomain), wire...)),
+	}
+	return nil
+}
+
+func (p *linuxMutation) applyArguments(secrets *executor.SecretDir, receipt runnercontract.MutationAdmissionReceipt) ([]string, error) {
+	path, err := writeTFVars(secrets, &runnercontract.TofuArtifacts{
+		Variables: receipt.Variables, VariablesHCL: receipt.VariablesHCL,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if path != "" {
+		if err := os.Chown(path, int(p.uid), int(p.gid)); err != nil {
+			return nil, fmt.Errorf("granting the engine access to its variable file: %w", err)
+		}
+	}
+	args, _, _ := phaseArgs(p.proof.RunType, p.plan, path)
+	return append([]string{args[0], "-json"}, args[1:]...), nil
 }
 
 func (s *LinuxSupervisor) isOriginalDriver(claim *runnercontract.MutationClaim) bool {
@@ -351,6 +383,10 @@ func (p *linuxMutation) prepareFiles(ctx context.Context, job Job, fetch FetchMu
 		if err != nil {
 			return err
 		}
+		// Only unpacked configuration entries may serve as link targets.
+		if err := os.Remove(archive); err != nil {
+			return fmt.Errorf("removing the downloaded configuration tarball: %w", err)
+		}
 		if err := ExtractTarGz(raw, working); err != nil {
 			return err
 		}
@@ -372,9 +408,7 @@ func (p *linuxMutation) prepareFiles(ctx context.Context, job Job, fetch FetchMu
 	if relative := artifacts.WorkingDirectory; relative != "" && relative != "." && relative != "/" {
 		p.dir = filepath.Join(working, relative)
 	}
-	var err error
-	p.data, err = prepareManagedTofuDirectory(working, p.dir)
-	if err != nil {
+	if err := p.prepareConfig(working); err != nil {
 		return err
 	}
 	p.plan = filepath.Join(working, "stackweaver-saved-plan")
@@ -383,7 +417,9 @@ func (p *linuxMutation) prepareFiles(ctx context.Context, job Job, fetch FetchMu
 	if err := fetch(ctx, ref, "\""+ref.SHA256+"\"", p.plan, maxSavedPlanBytes); err != nil {
 		return err
 	}
-	restorePlanLockFile(p.plan, p.dir)
+	if !job.lock.readonly() {
+		restorePlanLockFile(p.plan, p.dir)
+	}
 	// The modules the plan phase installed, bound to this plan: guarded apply restores them and
 	// fetches no module source, so it never needs a Git credential (#1384).
 	if err := restorePlanModules(ctx, fetchPlanModules(fetch), plan.Modules, working, p.data); err != nil {
@@ -407,6 +443,13 @@ func (p *linuxMutation) prepareFiles(ctx context.Context, job Job, fetch FetchMu
 	if err := verifyPlanningStateFile(artifacts.StateInput, p.dir); err != nil {
 		return err
 	}
+	if job.cache != nil {
+		// The guarded engine needs the mirror for both init and apply. Keep it
+		// under the fresh data directory, away from paths supplied by the run.
+		p.cache = *job.cache
+		p.cache.scratch = filepath.Join(p.data, "cache")
+		p.cache.placeProviders(ctx)
+	}
 	if err := giveEngineScope(working, uid, gid); err != nil {
 		return err
 	}
@@ -418,8 +461,12 @@ func (p *linuxMutation) prepareFiles(ctx context.Context, job Job, fetch FetchMu
 	}
 	defer func() { _ = secrets.Shred() }()
 	defer vault.Close() //nolint:contextcheck // the revocation outlives a canceled run
-	if err := p.scope.Init(ctx, p.dir, environment, io.Discard, io.Discard); err != nil {
-		return fmt.Errorf("initialize confined OpenTofu configuration: %w", err)
+	if err := job.lock.before(p.dir, p.plan); err != nil {
+		return err
+	}
+	initErr := p.scope.Init(ctx, p.dir, environment, job.lock.readonly(), io.Discard, io.Discard)
+	if err := job.lock.after(p.dir, p.data, &p.cache, initErr); err != nil {
+		return fmt.Errorf("initializing confined OpenTofu configuration: %w", err)
 	}
 	if err := verifyInitializedBackend(p.data); err != nil {
 		return err
@@ -428,6 +475,17 @@ func (p *linuxMutation) prepareFiles(ctx context.Context, job Job, fetch FetchMu
 		return retention.ErrScopeUnavailable
 	}
 	return nil
+}
+
+func (p *linuxMutation) prepareConfig(root string) error {
+	var err error
+	p.data, err = prepareManagedTofuDirectory(root, p.dir, nil)
+	if err != nil {
+		return err
+	}
+	// Select inputs before handing the working directory to the engine for init.
+	p.proof.EphemeralVariables, err = ephemeralVariables(p.dir)
+	return err
 }
 
 func giveEngineScope(path string, uid, gid uint32) error {
@@ -461,7 +519,7 @@ func (p *linuxMutation) engineEnvironment(ctx context.Context, variables map[str
 	}
 	artifacts := p.artifacts
 	artifacts.EnvironmentVars = maps.Clone(variables)
-	env, vault, err := runVars(ctx, &artifacts, secrets, &cacheUse{})
+	env, vault, err := runVars(ctx, &artifacts, secrets, &p.cache)
 	if err != nil {
 		_ = secrets.Shred()
 		return nil, nil, nil, err
@@ -522,8 +580,10 @@ func (p *linuxMutation) Execute(ctx context.Context, receipt runnercontract.Muta
 	fail = func(err error) (Result, *RetainedMutationState) {
 		return Result{Status: "failed", ExitCode: 1, Err: err, warning: vault.Warning()}, nil
 	}
-	args, _, _ := phaseArgs(p.proof.RunType, p.plan, "")
-	args = append([]string{args[0], "-json"}, args[1:]...)
+	args, err := p.applyArguments(secrets, receipt)
+	if err != nil {
+		return fail(err)
+	}
 	var diagnosticStdout, diagnosticStderr privateDiagnosticBuffer
 	progress := make(mutationProgress)
 	reader, stdout := io.Pipe()

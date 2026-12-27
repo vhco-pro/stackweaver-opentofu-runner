@@ -25,6 +25,7 @@ type cacheUse struct {
 	// scratch is where fetched entries land; mirror is the packed filesystem mirror of providers.
 	scratch string
 	mirror  string
+	source  string
 	// fromCache are the "source version" pairs of providers placed in the mirror.
 	fromCache map[string]bool
 	include   []string

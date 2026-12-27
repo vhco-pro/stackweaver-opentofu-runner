@@ -7,17 +7,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 
 	"github.com/michielvha/stackweaver/core/runnercontract"
 	"github.com/michielvha/stackweaver/core/security/gitargs"
+	"github.com/michielvha/stackweaver/core/services/vcs/gitremote"
 )
 
 // cloner clones a repository for a work item, holding the connection's credential in memory only
 // (#933, D2, decision 18, AC68): a token reaches git through a one-shot GIT_ASKPASS helper that
-// asks this process over a socket, and an SSH deploy key and the pinned host key reach ssh as
-// memory files git inherits. Neither is in an argument, the environment or a file of the work
+// asks this process over a socket, and ssh uses an SSH deploy key through an agent socket of this
+// process (sshRemote). Neither is in an argument, the environment or a file of the work
 // directory.
 type cloner struct {
 	// askpass is the helper binary git runs: this executable, which answers as AskpassMain when
@@ -31,18 +31,14 @@ type cloner struct {
 	secretDir string
 	// budget is what the capture may still check out; nil is that of an archive's consumer.
 	budget *checkoutBudget
+	// comparison closes lazy fetching and measures the entire Git directory.
+	comparison bool
 	// submoduleToken asks the API for the credential of one submodule's repository.
 	submoduleToken func(ctx context.Context, host, repository string) (runnercontract.SubmoduleToken, error)
+	// resolver looks up the host of a clone whose address is checked; nil is the system's.
+	resolver gitremote.Resolver
 	// observe receives every git argument list and environment, for a test to read.
 	observe func(args, env []string)
-}
-
-// sshCommand is GIT_SSH_COMMAND for an SSH clone: the key and the known hosts are the memory files
-// at fd 3 and 4, nothing else is trusted, and an unknown or changed host key fails the clone.
-func (c *cloner) sshCommand() string {
-	return c.ssh + " -i /dev/fd/3 -o IdentitiesOnly=yes -o IdentityAgent=none" +
-		" -o UserKnownHostsFile=/dev/fd/4 -o GlobalKnownHostsFile=/dev/null" +
-		" -o StrictHostKeyChecking=yes -o BatchMode=yes"
 }
 
 // clone clones src's branch into dest and returns the commit it resolved. When src names a
@@ -64,10 +60,7 @@ func (c *cloner) cloneTree(ctx context.Context, src *runnercontract.CloneSource,
 		return "", nil, errors.New("the work item names no repository")
 	}
 	branch := src.Branch
-	if branch == "" {
-		branch = "main"
-	}
-	if !gitargs.RefNameRe.MatchString(branch) {
+	if branch != "" && !gitargs.RefNameRe.MatchString(branch) {
 		return "", nil, fmt.Errorf("refusing branch %q", branch)
 	}
 	if src.Commit != "" && gitargs.CommitSHARe.FindString(src.Commit) != src.Commit {
@@ -76,41 +69,29 @@ func (c *cloner) cloneTree(ctx context.Context, src *runnercontract.CloneSource,
 	if src.FetchRef != "" && gitargs.RefNameRe.FindString(src.FetchRef) != src.FetchRef {
 		return "", nil, fmt.Errorf("refusing fetch ref %q", src.FetchRef)
 	}
-	var remote gitRemote
-	switch {
-	case gitargs.HTTPSCloneURLRe.MatchString(src.URL):
-		var err error
-		if remote, err = httpsRemote(src.URL, src.Username, src.Token); err != nil {
-			return "", nil, fmt.Errorf("reading the repository URL: %w", err)
-		}
-	case gitargs.SSHCloneURLRe.MatchString(src.URL):
-		if strings.TrimSpace(src.KnownHosts) == "" {
-			return "", nil, errors.New("an SSH clone needs the connection's pinned host key")
-		}
-		if src.SSHPrivateKey == "" {
-			return "", nil, errors.New("an SSH clone needs the connection's deploy key")
-		}
-		key, err := memFile("deploy-key", []byte(strings.TrimRight(src.SSHPrivateKey, "\n")+"\n"))
-		if err != nil {
-			return "", nil, err
-		}
-		defer func() { _ = key.Close() }()
-		hosts, err := memFile("known-hosts", []byte(src.KnownHosts))
-		if err != nil {
-			return "", nil, err
-		}
-		defer func() { _ = hosts.Close() }()
-		remote = gitRemote{ssh: c.sshCommand(), files: []*os.File{key, hosts}}
-	default:
-		return "", nil, fmt.Errorf("refusing repository URL %q", src.URL)
+	remote, closeRemote, err := c.captureRemote(ctx, src)
+	if err != nil {
+		return "", nil, err
+	}
+	defer closeRemote()
+
+	if src.CheckAddress && src.Commit != "" && strings.HasPrefix(src.FetchRef, "refs/tags/") {
+		return c.cloneObservedTag(ctx, remote, src, dest, out)
 	}
 
 	// No template: one of the machine could bring a configuration and hooks into the clone.
-	stderr, err := c.fetchGit(ctx, remote, "", dest, out, "clone", "--template=", "--no-checkout", "--depth", "1", "--single-branch", "--branch", branch, "--", src.URL, dest)
+	args := []string{"clone", "--template=", "--no-checkout", "--depth", "1", "--single-branch"}
+	if branch != "" {
+		args = append(args, "--branch", branch)
+	}
+	stderr, err := c.fetchGit(ctx, remote, "", dest, out, append(args, "--", src.URL, dest)...)
 	if limited, ok := errors.AsType[checkoutLimitError](err); ok {
 		return "", nil, limited
 	}
 	if err != nil {
+		if src.CheckAddress && ctx.Err() == nil {
+			return "", nil, remoteFailure(stderr)
+		}
 		return "", nil, fmt.Errorf("cloning %s: %w: %s", src.URL, err, stderr)
 	}
 	commit, err := c.localGit(ctx, dest, "rev-parse", "HEAD")
@@ -136,14 +117,80 @@ func (c *cloner) cloneTree(ctx context.Context, src *runnercontract.CloneSource,
 		ref := src.FetchRef
 		if ref == "" {
 			ref = branch
+			if ref == "" {
+				ref = "HEAD"
+			}
 		}
 		_, _ = fmt.Fprintf(out, "The host refused a fetch of %s by id; fetching %s with its history\n", src.Commit, ref)
 		if err := fetch("--unshallow", "origin", ref); err != nil {
+			if _, limited := errors.AsType[checkoutLimitError](err); src.CheckAddress && !limited && ctx.Err() == nil {
+				return "", nil, remoteFailure(err.Error())
+			}
 			return "", nil, fmt.Errorf("fetching %s for commit %s: %w", ref, src.Commit, err)
 		}
 	}
 	tree, err := c.checkoutTree(ctx, dest, "", "--detach", src.Commit)
 	return src.Commit, tree, err
+}
+
+// cloneObservedTag starts with the observed object ID. A host that refuses fetching by ID may
+// still serve that object in the tag's history. The exact tag ref is the only fallback.
+func (c *cloner) cloneObservedTag(ctx context.Context, remote gitRemote, src *runnercontract.CloneSource, dest string, out io.Writer) (string, *treeContent, error) {
+	var objectFormat string
+	switch len(src.Commit) {
+	case 40:
+		objectFormat = "sha1"
+	case 64:
+		objectFormat = "sha256"
+	default:
+		return "", nil, errors.New("the observed tag names no full commit ID")
+	}
+	if _, err := c.localGit(ctx, "", "init", "-q", "--template=", "--object-format="+objectFormat, "--", dest); err != nil {
+		return "", nil, fmt.Errorf("initializing the tag capture: %w", err)
+	}
+	stderr, err := c.fetchGit(ctx, remote, dest, dest, out, "fetch", "--no-tags", "--depth=1", "--", src.URL, src.Commit)
+	if _, limited := errors.AsType[checkoutLimitError](err); err != nil && !limited && ctx.Err() == nil {
+		stderr, err = c.fetchGit(ctx, remote, dest, dest, out, "fetch", "--no-tags", "--", src.URL, src.FetchRef)
+	}
+	if err != nil {
+		if _, limited := errors.AsType[checkoutLimitError](err); limited || ctx.Err() != nil {
+			return "", nil, err
+		}
+		return "", nil, remoteFailure(stderr)
+	}
+	tree, err := c.checkoutTree(ctx, dest, "", "--detach", src.Commit)
+	if err != nil {
+		return "", nil, err
+	}
+	return src.Commit, tree, nil
+}
+
+// captureRemote pins the repository once for every Git command that will read it.
+func (c *cloner) captureRemote(ctx context.Context, src *runnercontract.CloneSource) (gitRemote, func(), error) {
+	pinned, err := c.pin(ctx, src)
+	if err != nil {
+		return gitRemote{}, nil, err
+	}
+	closeRemote := pinned.close
+	var remote gitRemote
+	switch {
+	case gitargs.HTTPSCloneURLRe.MatchString(src.URL):
+		remote, err = httpsRemote(src.URL, src.Username, src.Token)
+	case gitargs.SSHCloneURLRe.MatchString(src.URL):
+		var stop func()
+		remote, stop, err = c.sshRemote(src, pinned.address)
+		if err == nil {
+			closeRemote = func() { stop(); pinned.close() }
+		}
+	default:
+		err = fmt.Errorf("refusing repository URL %q", src.URL)
+	}
+	if err != nil {
+		closeRemote()
+		return gitRemote{}, nil, err
+	}
+	remote.config, remote.env = pinned.config, pinned.env
+	return remote, closeRemote, nil
 }
 
 // requireApproved fails unless the clone in repo was made of the remote's branch of that name and has

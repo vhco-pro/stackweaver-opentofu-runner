@@ -78,12 +78,12 @@ const maxSocketPath = 100
 
 // serveAskpass listens on a socket of its own in dir, which must be the job's private secret
 // directory, and answers with the credential for host. A dir whose path is too long for a socket gets
-// a private 0700 directory of its own instead.
+// a private 0700 directory under /tmp instead.
 func serveAskpass(ctx context.Context, dir, host, username, token string) (*askpassServer, error) {
 	path := filepath.Join(dir, "askpass-"+rand.Text()[:12]+".sock")
 	own := ""
 	if len(path) > maxSocketPath {
-		d, err := os.MkdirTemp("", "sw-askpass-")
+		d, err := os.MkdirTemp("/tmp", "sw-askpass-")
 		if err != nil {
 			return nil, fmt.Errorf("creating the askpass socket directory: %w", err)
 		}

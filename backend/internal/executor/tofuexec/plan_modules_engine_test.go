@@ -54,7 +54,7 @@ func TestPlanModulesWithTheRealEngine(t *testing.T) {
 	run(planDir, planData, "init", "-no-color", "-input=false")
 	planFile := filepath.Join(root, "saved.tfplan")
 	run(planDir, planData, "plan", "-no-color", "-input=false", "-out="+planFile)
-	archive, err := archiveModules(planData)
+	archive, err := archiveModules(planData, nil)
 	if err != nil || archive == nil {
 		t.Fatalf("archiving the installed modules: %v", err)
 	}

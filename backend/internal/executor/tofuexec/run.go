@@ -41,6 +41,8 @@ type Job struct {
 	ID string
 	// RunType is the offer's run type: plan, plan-only, plan-destroy, apply or apply-destroy.
 	RunType string
+	lock    *providerLockCheck
+	cache   *cacheUse
 }
 
 // Options tune an execution; the zero value is what production uses.
@@ -91,7 +93,21 @@ func Execute(ctx context.Context, c *executor.Client, job Job, opts Options) Res
 		complete(ctx, c, job, res, "")
 		return res
 	}
+	job.lock = &providerLockCheck{assignment: arts.ProviderLock, log: func(line string) {
+		_, _, phase := phaseArgs(job.RunType, "", "")
+		writeLogLine(ctx, c, job.ID, phase, line+"\n", io.Discard)
+	}}
+	if job.lock.readonly() {
+		for _, name := range []string{"TF_CLI_CONFIG_FILE", "TF_PLUGIN_CACHE_DIR", "TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE"} {
+			if os.Getenv(name) != "" {
+				job.lock.log("Read-only provider lock mode ignores the launcher setting " + name + ".")
+			}
+		}
+	}
 	if guarded || arts.MutationClaim != nil {
+		if job.lock.readonly() && arts.Cache != nil {
+			job.cache = newCacheUse(c, opts.CacheDir, arts.Cache, "", opts.CacheRemoteExhausted)
+		}
 		res := runPreparedMutation(ctx, c, job, &arts, opts.MutationSupervisor)
 		complete(ctx, c, job, res, "")
 		return res
@@ -104,6 +120,9 @@ func Execute(ctx context.Context, c *executor.Client, job Job, opts Options) Res
 // complete reports a phase's result, with the plan's resource counts after a successful plan.
 func complete(ctx context.Context, c *executor.Client, job Job, res Result, planJSON string) {
 	req := runnercontract.JobCompleteRequest{Status: res.Status, ExitCode: res.ExitCode, Output: res.Output}
+	if job.lock != nil {
+		req.ProviderLock = job.lock.observation
+	}
 	if res.Status == "completed" {
 		req.CacheManifest = res.Manifest
 	}
@@ -134,6 +153,9 @@ func complete(ctx context.Context, c *executor.Client, job Job, res Result, plan
 // run executes the phase. It watches the job's status and stops the engine when the API says the
 // job is over for this executor.
 func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.TofuArtifacts, opts Options) (Result, string) {
+	if job.lock == nil {
+		job.lock = &providerLockCheck{assignment: arts.ProviderLock}
+	}
 	failed := func(output string, err error) (Result, string) {
 		return Result{Status: "failed", ExitCode: 1, Output: output, Err: err}, ""
 	}
@@ -176,7 +198,8 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	if err := validateWorkspaceEngineEnvironment(arts.EnvironmentVars); err != nil {
 		return failed("", err)
 	}
-	dataDir, err := prepareManagedTofuDirectory(workDir, terraformDir)
+	var ignored []string
+	dataDir, err := prepareManagedTofuDirectory(workDir, terraformDir, &ignored)
 	if err != nil {
 		return failed("", err)
 	}
@@ -198,13 +221,24 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		vars["HOME"] = home
 	}
 
-	// Only a plan reads the run's variables. An apply applies the saved plan, which holds the
-	// values it was planned with, so the variables as they are now are not its to check or write.
-	varFile := ""
-	if _, plans, _ := phaseArgs(job.RunType, "", ""); plans {
-		if varFile, err = writeTFVars(secrets, arts); err != nil {
+	// The saved plan holds ordinary inputs. Apply needs fresh values for ephemeral inputs only.
+	_, isPlan, _ := phaseArgs(job.RunType, "", "")
+	inputs := arts
+	if !isPlan && len(arts.Variables) != 0 {
+		names, err := ephemeralVariables(terraformDir)
+		if err != nil {
 			return failed("", err)
 		}
+		inputs = &runnercontract.TofuArtifacts{Variables: map[string]string{}, VariablesHCL: arts.VariablesHCL}
+		for _, name := range names {
+			if value, ok := arts.Variables[name]; ok {
+				inputs.Variables[name] = value
+			}
+		}
+	}
+	varFile, err := writeTFVars(secrets, inputs)
+	if err != nil {
+		return failed("", err)
 	}
 	if err := restoreState(ctx, c, arts, terraformDir); err != nil {
 		return failed("", fmt.Errorf("restoring the workspace state: %w", err))
@@ -227,19 +261,35 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		stdout, stderr = opts.Console, opts.Console
 	}
 
-	// The log opens with the engine and where it came from; an engine that cannot be got fails the
-	// run here, before init, with the reason in the log (#1069, D1).
+	// Report the engine source or the reason resolution failed before init.
 	tfBinary, source, err := cache.tofuBinary(ctx, arts.TofuVersion, releases)
 	engine := engineReport(arts.TofuVersion, source, err)
-	writeLogLine(ctx, c, job.ID, logPhase, engine, stdout)
+	opening := engine
+	if logPhase == "apply" {
+		if err != nil {
+			opening = c.ApplyLogHeader("") + engine
+		} else {
+			opening = c.ApplyLogHeader(engine)
+		}
+	}
+	writeLogLine(ctx, c, job.ID, logPhase, opening, stdout)
+	if isPlan {
+		for _, typ := range ignored {
+			writeLogLine(ctx, c, job.ID, logPhase, fmt.Sprintf("Ignoring backend %q: state for this run is stored in the workspace.\n", typ), stdout)
+		}
+	}
 	if warning := vault.Warning(); warning != "" {
 		writeLogLine(ctx, c, job.ID, logPhase, vaultWarningLine(warning), stdout)
 	}
 	if err != nil {
 		return failed("", errors.New(strings.TrimSuffix(engine, "\n")))
 	}
-	tfEnv := tofu.RunEnv(vars)
-	tfEnv = append(tfEnv, "TF_DATA_DIR="+dataDir, "TF_WORKSPACE=default")
+	runEnv := tofu.RunEnv
+	if job.lock.readonly() {
+		runEnv = tofu.ReadonlyRunEnv
+	}
+	tfEnv := runEnv(vars)
+	tfEnv = append(tfEnv, "TF_DATA_DIR="+dataDir, "TF_WORKSPACE=default", "TF_IN_AUTOMATION=1")
 
 	// The apply phase applies the plan phase's saved plan as it is (AC6): never a second plan,
 	// which would apply something nobody reviewed. OpenTofu refuses a saved plan the state moved
@@ -264,19 +314,32 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		if err != nil {
 			return failed("", fmt.Errorf("downloading the saved plan: %w", err))
 		}
-		restorePlanLockFile(planPath, terraformDir)
+		if !job.lock.readonly() {
+			restorePlanLockFile(planPath, terraformDir)
+		}
 	}
 
+	var savedPlan string
+	if !isPlan {
+		savedPlan = planPath
+	}
+	if err := job.lock.before(terraformDir, savedPlan); err != nil {
+		return failed("", err)
+	}
 	self, err := os.Executable()
 	if err != nil {
 		return failed("", fmt.Errorf("locating the launcher binary for git credentials: %w", err))
 	}
 	// init fetches the module sources; private git:: modules get the credential the organization
 	// granted the workspace, through the broker, which closes before plan or apply starts (#1384).
-	gitLog := func(line string) { writeLogLine(ctx, c, job.ID, logPhase, line+"\n", stdout) }
-	out, err := initWithGitCredentials(ctx, jobGitCredentials{c: c, jobID: job.ID}, secrets.Dir(), self, tfEnv, gitLog,
+	logLine := func(line string) { writeLogLine(ctx, c, job.ID, logPhase, line+"\n", stdout) }
+	out, err := initWithGitCredentials(ctx, jobGitCredentials{c: c, jobID: job.ID}, secrets.Dir(), self, tfEnv, logLine,
 		func(env []string, started func(pid int)) ([]byte, error) {
-			initCmd := executor.AuxiliaryCommand(ctx, tfBinary, "init", "-no-color", "-input=false", "-reconfigure")
+			initArgs := []string{"init", "-no-color", "-input=false", "-reconfigure"}
+			if job.lock.readonly() {
+				initArgs = append(initArgs, "-lockfile=readonly")
+			}
+			initCmd := executor.AuxiliaryCommand(ctx, tfBinary, initArgs...)
 			initCmd.Dir = terraformDir
 			// The run's environment never carries the executor's own (its job token, whatever the
 			// host holds): tofu.RunEnv admits only what OpenTofu needs and what the operator passes
@@ -285,8 +348,8 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 			// The broker answers only this init's descendants, from the moment it has started.
 			return executor.CombinedOutputStarted(ctx, initCmd, started)
 		})
-	if err != nil {
-		return failed(string(out), fmt.Errorf("opentofu init failed: %s: %w", string(out), err))
+	if err := job.lock.after(terraformDir, dataDir, cache, err); err != nil {
+		return failed(string(out), fmt.Errorf("initializing OpenTofu: %w", err))
 	}
 	if err := verifyInitializedBackend(dataDir); err != nil {
 		return failed("", err)
@@ -404,7 +467,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 			}
 			// The installed modules go first: the plan's upload names their digest and finalizes
 			// with them, for guarded apply to restore (#1384).
-			modulesSHA, err := uploadPlanModules(ctx, c, dataDir, job.ID)
+			modulesSHA, err := uploadPlanModules(ctx, c, dataDir, job.ID, logLine)
 			if err != nil {
 				return failed(fullOutput.String(), err)
 			}
@@ -438,8 +501,11 @@ func phaseArgs(runType, planPath, varFile string) (args []string, isPlan bool, l
 	case "plan-destroy":
 		return plan("-destroy"), true, "plan"
 	case "apply", "apply-destroy":
-		// A destroy and the variables are recorded in the saved plan, so both apply it the same way.
-		return []string{"apply", "-no-color", "-input=false", planPath}, false, "apply"
+		args := []string{"apply", "-no-color", "-input=false"}
+		if varFile != "" {
+			args = append(args, "-var-file="+varFile)
+		}
+		return append(args, planPath), false, "apply"
 	default: // plan, plan-only
 		return plan(), true, "plan"
 	}
@@ -473,7 +539,7 @@ func materializeSource(ctx context.Context, c *executor.Client, job Job, arts *r
 	return nil
 }
 
-// writeTFVars writes the run's variables into the secret directory and returns the file the plan
+// writeTFVars writes the run's variables into the secret directory and returns the file the engine
 // reads with -var-file, or "" when the run has none. AUD-022: HCL-typed variables are written
 // unquoted. Every other variable is a string and is written as an HCL string literal with HCL's own
 // escaping: a quoted HCL string is a template, in which ${ and %{ start a sequence, and it knows
@@ -837,8 +903,7 @@ func (w *streamWriter) flush() {
 	}
 }
 
-// writeLogLine sends one line the executor writes itself into the run's log for phase, ahead of
-// the engine's output, and copies it to the console.
+// writeLogLine copies executor output to the console and the run's phase log.
 func writeLogLine(ctx context.Context, c *executor.Client, jobID, phase, line string, console io.Writer) {
 	_, _ = io.WriteString(console, line)
 	sendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -934,12 +999,23 @@ func runVars(ctx context.Context, arts *runnercontract.TofuArtifacts, secrets *e
 	if arts.Mirror != nil {
 		networkMirror = arts.Mirror.ProviderNetworkMirror
 	}
-	if cfg := providerInstallation(networkMirror, cache.mirror, cache.include); cfg != "" {
+	cfg := providerInstallation(networkMirror, cache.mirror, cache.include)
+	cache.source = "registry"
+	if networkMirror != "" {
+		cache.source = "mirror"
+	}
+	if cfg == "" && arts.ProviderLock != nil && arts.ProviderLock.Mode == "readonly" {
+		cfg = "provider_installation {\n  direct {}\n}\n"
+	}
+	if cfg == "" && os.Getenv("TF_CLI_CONFIG_FILE") != "" {
+		cache.source = "unknown"
+	}
+	if cfg != "" {
 		path, err := secrets.Write("stackweaver.tofurc", []byte(cfg))
 		if err != nil {
 			return nil, nil, fmt.Errorf("writing the CLI configuration: %w", err)
 		}
-		if inherited := os.Getenv("TF_CLI_CONFIG_FILE"); inherited != "" {
+		if inherited := os.Getenv("TF_CLI_CONFIG_FILE"); inherited != "" && (arts.ProviderLock == nil || arts.ProviderLock.Mode != "readonly") {
 			logger.Warnf("The run's provider installation replaces the runner's TF_CLI_CONFIG_FILE %s for this run", inherited)
 		}
 		vars["TF_CLI_CONFIG_FILE"] = path

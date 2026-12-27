@@ -94,6 +94,14 @@ func TestInventoryCommandEnv(t *testing.T) {
 	}
 }
 
+func TestInventoryCommandEnvKeepsVerboseOutputOffStdout(t *testing.T) {
+	const disabled = "ANSIBLE_VERBOSE_TO_STDERR=false"
+	env := InventoryCommandEnv(nil, []string{disabled})
+	if slices.Index(env, "ANSIBLE_VERBOSE_TO_STDERR=true") <= slices.Index(env, disabled) {
+		t.Fatal("inventory verbosity must go to stderr even when a credential disables it")
+	}
+}
+
 func lastOf(s []string) string {
 	if len(s) == 0 {
 		return ""

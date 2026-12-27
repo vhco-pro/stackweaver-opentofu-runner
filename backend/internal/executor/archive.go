@@ -5,8 +5,10 @@ package executor
 import (
 	"archive/tar"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -35,30 +37,43 @@ var ExtractLimits = struct {
 // maxLinkTarget is the longest target of a symbolic link, as Linux bounds it.
 const maxLinkTarget = 4095
 
-// ExtractTarGz unpacks a gzip-compressed tarball read from r into targetDir: a job's configuration,
-// a playbook snapshot or any other archive the executor is served. Every entry name is validated
-// before a path is built from it, and the unpacked size is bounded per file, in total and in
-// entries; an archive over a limit fails the extraction rather than leaving a truncated tree,
-// because a truncated playbook or configuration would run.
-//
-// Symbolic links are left out. ExtractPlaybookSnapshot restores them.
+// MaxConfigurationLinkBytes bounds the link names and targets retained during configuration reads.
+const MaxConfigurationLinkBytes = 4 << 20
+
+// ExtractTarGz unpacks a configuration into the executor's private, empty work directory.
+// It copies in-tree link targets as files or directories after extracting the archive's data.
 func ExtractTarGz(r io.Reader, targetDir string) error {
-	return extractTarGz(r, targetDir, nil)
+	root, err := os.OpenRoot(targetDir)
+	if err != nil {
+		return fmt.Errorf("opening the configuration directory: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return fmt.Errorf("reading the configuration directory: %w", err)
+	}
+	if len(entries) != 0 {
+		return errors.New("the configuration directory must be empty before extraction")
+	}
+	return extractTarGz(r, root, map[string]string{}, true)
 }
 
 // ExtractPlaybookSnapshot unpacks a playbook snapshot as ExtractTarGz does, and restores the symbolic
 // links it holds. They are made once every file is written, so no file is written through one, and a
 // link that does not lead to something inside targetDir is left out.
 func ExtractPlaybookSnapshot(r io.Reader, targetDir string) error {
-	links := map[string]string{}
-	if err := extractTarGz(r, targetDir, links); err != nil || len(links) == 0 {
-		return err
+	if err := os.MkdirAll(targetDir, 0o750); err != nil {
+		return fmt.Errorf("creating the snapshot directory: %w", err)
 	}
 	root, err := os.OpenRoot(targetDir)
 	if err != nil {
-		return fmt.Errorf("opening the extracted snapshot: %w", err)
+		return fmt.Errorf("opening the snapshot directory: %w", err)
 	}
 	defer func() { _ = root.Close() }()
+	links := map[string]string{}
+	if err := extractTarGz(r, root, links, false); err != nil {
+		return err
+	}
 	names := slices.Sorted(maps.Keys(links))
 	for _, name := range names {
 		if err := root.MkdirAll(filepath.Dir(name), 0o750); err != nil {
@@ -85,16 +100,15 @@ func ExtractPlaybookSnapshot(r io.Reader, targetDir string) error {
 	return nil
 }
 
-// extractTarGz unpacks an archive's files and directories, and records its symbolic links, name to
-// target, in links unless that is nil.
-func extractTarGz(r io.Reader, targetDir string, links map[string]string) error {
+// extractTarGz writes ordinary archive entries and records symbolic links without creating them.
+func extractTarGz(r io.Reader, root *os.Root, links map[string]string, configuration bool) error {
 	gzr, err := gzip.NewReader(r)
 	if err != nil {
 		return fmt.Errorf("creating gzip reader: %w", err)
 	}
 	defer func() {
 		if err := gzr.Close(); err != nil {
-			logger.Warnf("Failed to close gzip reader: %v", err)
+			logger.Warnf("Closing gzip reader: %v", err)
 		}
 	}()
 
@@ -103,6 +117,7 @@ func extractTarGz(r io.Reader, targetDir string, links map[string]string) error 
 	var (
 		entries   int
 		extracted int64
+		linkBytes int
 	)
 	for {
 		header, err := tr.Next()
@@ -117,37 +132,58 @@ func extractTarGz(r io.Reader, targetDir string, links map[string]string) error 
 			return fmt.Errorf("archive has more than %d entries", ExtractLimits.Entries)
 		}
 
-		// Validate the entry name BEFORE constructing any filesystem path.
-		// archive.SafeEntryName uses filepath.IsLocal which CodeQL's
-		// go/zipslip query recognises as a sanitiser (Wave 8 / D3).
 		safeName, err := archive.SafeEntryName(header.Name)
 		if err != nil {
 			return fmt.Errorf("invalid file path in archive: %w", err)
 		}
-		target := filepath.Join(targetDir, safeName) //nolint:gosec // safeName validated by archive.SafeEntryName
-
-		// Defence-in-depth: also verify the joined path stays under targetDir.
-		cleanTarget := filepath.Clean(target)
-		cleanTargetDir := filepath.Clean(targetDir)
-		if !strings.HasPrefix(cleanTarget, cleanTargetDir+string(filepath.Separator)) && cleanTarget != cleanTargetDir {
-			return fmt.Errorf("invalid file path in archive (directory traversal attempt): %s", header.Name)
+		name := filepath.Clean(safeName)
+		if configuration {
+			for part := range strings.SplitSeq(safeName, string(filepath.Separator)) {
+				if part == ".." {
+					return fmt.Errorf("archive entry %q contains a parent path component", header.Name)
+				}
+			}
+			if link := ConfigurationLinkOnPath(links, name); link != "" {
+				if link == name {
+					return fmt.Errorf("archive entry %q conflicts with symbolic link %q", header.Name, link)
+				}
+				return fmt.Errorf("archive entry %q is under symbolic link %q", header.Name, link)
+			}
 		}
 
 		switch header.Typeflag {
-		case tar.TypeSymlink:
-			if links != nil {
-				if len(header.Linkname) > maxLinkTarget {
-					return fmt.Errorf("the target of symbolic link %s is longer than %d bytes", header.Name, maxLinkTarget)
-				}
-				links[safeName] = filepath.FromSlash(header.Linkname)
+		case tar.TypeLink:
+			if configuration {
+				return fmt.Errorf("archive entry %q is a hard link", header.Name)
 			}
+		case tar.TypeSymlink:
+			if len(header.Linkname) > maxLinkTarget {
+				return fmt.Errorf("the target of symbolic link %q is longer than %d bytes", header.Name, maxLinkTarget)
+			}
+			if configuration {
+				linkBytes += len(header.Name) + len(header.Linkname)
+				if linkBytes > MaxConfigurationLinkBytes {
+					return fmt.Errorf("the archive's symbolic links take more than %d bytes", MaxConfigurationLinkBytes)
+				}
+				if _, err := root.Lstat(name); !errors.Is(err, fs.ErrNotExist) {
+					if err != nil {
+						return fmt.Errorf("checking symbolic link %q: %w", name, err)
+					}
+					return fmt.Errorf("archive entry %q conflicts with symbolic link %q", header.Name, name)
+				}
+				// Reserve implicit parents, including those of a link that comes before its target.
+				if err := root.MkdirAll(filepath.Dir(name), 0o750); err != nil {
+					return fmt.Errorf("creating parent directory for symbolic link %q: %w", name, err)
+				}
+			}
+			links[name] = filepath.FromSlash(header.Linkname)
 		case tar.TypeDir:
-			if err := os.MkdirAll(target, 0o755); err != nil { //nolint:gosec // archive directory permissions
+			if err := root.MkdirAll(name, 0o755); err != nil { //nolint:gosec // archive directory permissions
 				return fmt.Errorf("creating directory: %w", err)
 			}
 		case tar.TypeReg:
 			// Ensure parent directory exists
-			if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+			if err := root.MkdirAll(filepath.Dir(name), 0o750); err != nil {
 				return fmt.Errorf("creating parent directory: %w", err)
 			}
 
@@ -157,7 +193,7 @@ func extractTarGz(r io.Reader, targetDir string, links map[string]string) error 
 				fileMode = 0o644 // Default to safe permissions if invalid
 			}
 
-			f, err := os.OpenFile(target, os.O_CREATE|os.O_RDWR|os.O_TRUNC, os.FileMode(fileMode)) //nolint:gosec // fileMode is validated above
+			f, err := root.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(fileMode)) //nolint:gosec // fileMode is validated above
 			if err != nil {
 				return fmt.Errorf("creating file: %w", err)
 			}
@@ -166,10 +202,7 @@ func extractTarGz(r io.Reader, targetDir string, links map[string]string) error 
 			// read so a file at the limit is told apart from one over it: an oversized file
 			// fails the extraction, because cutting it off would run a truncated playbook.
 			written, err := io.Copy(f, io.LimitReader(tr, ExtractLimits.PerFile+1))
-			if closeErr := f.Close(); closeErr != nil {
-				logger.Warnf("Failed to close file %s: %v", target, closeErr)
-			}
-			if err != nil {
+			if err := errors.Join(err, f.Close()); err != nil {
 				return fmt.Errorf("writing file: %w", err)
 			}
 			if written > ExtractLimits.PerFile {
@@ -182,5 +215,154 @@ func extractTarGz(r io.Reader, targetDir string, links map[string]string) error 
 		}
 	}
 
+	if configuration {
+		return copyConfigurationLinks(root, links, entries, extracted)
+	}
 	return nil
+}
+
+// ConfigurationLinkOnPath finds a recorded link at name or in one of its parents.
+// Both name and the link keys are clean, native paths relative to the configuration root.
+func ConfigurationLinkOnPath(links map[string]string, name string) string {
+	for at := name; at != "."; at = filepath.Dir(at) {
+		if _, ok := links[at]; ok {
+			return at
+		}
+	}
+	return ""
+}
+
+func isTerraformDataPath(name string) bool {
+	// Managed runs initialize a fresh TF_DATA_DIR.
+	for part := range strings.SplitSeq(name, string(filepath.Separator)) {
+		if part == ".terraform" {
+			return true
+		}
+	}
+	return false
+}
+
+// ConfigurationLinkNames sorts configuration links and cache links for target subtree checks.
+func ConfigurationLinkNames(links map[string]string) (names, cacheNames []string) {
+	for name := range links {
+		if isTerraformDataPath(name) {
+			cacheNames = append(cacheNames, name)
+		} else {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	slices.Sort(cacheNames)
+	return names, cacheNames
+}
+
+// ConfigurationLinkTarget resolves a recorded link without traversing any other link.
+// It returns an empty path for links in uploaded .terraform data directories. The sorted lists
+// from ConfigurationLinkNames are used to check directory targets.
+func ConfigurationLinkTarget(links map[string]string, names, cacheNames []string, name string) (string, error) {
+	if isTerraformDataPath(name) {
+		return "", nil
+	}
+	target := links[name]
+	if len(target) > maxLinkTarget {
+		return "", fmt.Errorf("the target of symbolic link %q is longer than %d bytes", name, maxLinkTarget)
+	}
+	if target == "" || os.IsPathSeparator(target[0]) || filepath.VolumeName(target) != "" || strings.ContainsRune(target, 0) {
+		return "", fmt.Errorf("symbolic link %q requires a relative target, got %q", name, target)
+	}
+	at := filepath.Dir(name)
+	for part := range strings.SplitSeq(target, string(filepath.Separator)) {
+		switch part {
+		case "", ".":
+		case "..":
+			if at == "." {
+				return "", fmt.Errorf("target %q of symbolic link %q escapes the configuration", target, name)
+			}
+			at = filepath.Dir(at)
+		default:
+			if !filepath.IsLocal(part) {
+				return "", fmt.Errorf("symbolic link %q has an invalid target %q", name, target)
+			}
+			at = filepath.Join(at, part)
+			if _, ok := links[at]; ok {
+				return "", fmt.Errorf("symbolic link %q target passes through symbolic link %q", name, at)
+			}
+		}
+	}
+	if isTerraformDataPath(at) {
+		// The copy makes this cache subtree part of the configuration.
+		names = cacheNames
+	}
+	prefix := at + string(filepath.Separator)
+	index, _ := slices.BinarySearch(names, prefix)
+	if at == "." || index < len(names) && strings.HasPrefix(names[index], prefix) {
+		return "", fmt.Errorf("symbolic link %q target directory contains symbolic links", name)
+	}
+	return at, nil
+}
+
+// copyConfigurationLinks works on the private tree while it still contains only ordinary files and
+// directories. Rejecting links in source paths and subtrees makes the copies independent of order.
+func copyConfigurationLinks(root *os.Root, links map[string]string, entries int, extracted int64) error {
+	names, cacheNames := ConfigurationLinkNames(links)
+	for _, name := range names {
+		target, err := ConfigurationLinkTarget(links, names, cacheNames, name)
+		if err != nil {
+			return err
+		}
+		prefix := target + string(filepath.Separator)
+		// Check the original spelling too. A component before '..' must exist as a directory.
+		rawPath := filepath.Dir(name) + string(filepath.Separator) + links[name]
+		if _, err := root.Lstat(rawPath); err != nil {
+			return fmt.Errorf("checking target %q of symbolic link %q: %w", links[name], name, err)
+		}
+		err = fs.WalkDir(root.FS(), filepath.ToSlash(target), func(source string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			source = filepath.FromSlash(source)
+			destination := name
+			if source != target {
+				entries++ // The top-level copy already counts as the archive's link entry.
+				if entries > ExtractLimits.Entries {
+					return fmt.Errorf("archive unpacks to more than %d entries", ExtractLimits.Entries)
+				}
+				destination = filepath.Join(name, strings.TrimPrefix(source, prefix))
+			}
+			if entry.IsDir() {
+				return root.Mkdir(destination, 0o750)
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("target %q is neither a regular file nor a directory", source)
+			}
+			if info.Size() > ExtractLimits.PerFile || info.Size() > ExtractLimits.Total-extracted {
+				return fmt.Errorf("copying %q would exceed the archive's unpacked size limit", source)
+			}
+			written, err := copyConfigurationFile(root, source, destination, info.Mode().Perm(), info.Size())
+			extracted += written
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("copying target %q of symbolic link %q: %w", links[name], name, err)
+		}
+	}
+	return nil
+}
+
+func copyConfigurationFile(root *os.Root, source, destination string, perm fs.FileMode, size int64) (int64, error) {
+	in, err := root.Open(source)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = in.Close() }()
+	out, err := root.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	if err != nil {
+		return 0, err
+	}
+	written, err := io.CopyN(out, in, size)
+	return written, errors.Join(err, out.Close())
 }

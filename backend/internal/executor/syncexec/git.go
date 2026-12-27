@@ -10,7 +10,6 @@ import (
 	"io"
 	"io/fs"
 	"net/url"
-	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -19,6 +18,7 @@ import (
 	"time"
 
 	"github.com/michielvha/stackweaver/backend/internal/executor"
+	"github.com/michielvha/stackweaver/backend/internal/executor/sshkey"
 )
 
 // gitInherits are the variables a git command of a capture takes from the capture's environment: where
@@ -37,6 +37,9 @@ func (c *cloner) gitEnv() []string {
 	env := []string{
 		"HOME=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_ATTR_NOSYSTEM=1",
 		"GIT_TERMINAL_PROMPT=0",
+	}
+	if c.comparison {
+		env = append(env, "GIT_NO_LAZY_FETCH=1", "GIT_NO_REPLACE_OBJECTS=1")
 	}
 	for _, kv := range c.env {
 		if name, _, _ := strings.Cut(kv, "="); slices.Contains(gitInherits, name) {
@@ -70,9 +73,11 @@ type gitRemote struct {
 	// host is the host and port the credential is for; no other is answered with it.
 	host            string
 	username, token string
-	// ssh is GIT_SSH_COMMAND of an SSH clone and files what it inherits.
-	ssh   string
-	files []*os.File
+	// ssh is GIT_SSH_COMMAND of an SSH clone, and key what serves its key to the running command.
+	ssh string
+	key *sshkey.Agent
+	// config and env hold the command to the address and the authorities of pin.
+	config, env []string
 }
 
 // httpsRemote is the remote at the HTTPS address repo, read with a credential unless token is empty.
@@ -90,7 +95,7 @@ func httpsRemote(repo, username, token string) (gitRemote, error) {
 func (c *cloner) remoteGit(ctx context.Context, remote gitRemote, dir string, out io.Writer, args ...string) (string, error) {
 	env, config := c.gitEnv(), gitConfig
 	if remote.ssh != "" {
-		env = append(env, "GIT_SSH_COMMAND="+remote.ssh)
+		env = append(env, "GIT_SSH_COMMAND="+remote.ssh, "GIT_SSH_VARIANT=ssh")
 		config = append(slices.Clone(config), "-c", "protocol.ssh.allow=always")
 	}
 	if remote.token != "" {
@@ -101,15 +106,30 @@ func (c *cloner) remoteGit(ctx context.Context, remote gitRemote, dir string, ou
 		defer srv.Close()
 		env = append(env, "GIT_ASKPASS="+c.askpass, EnvAskpassSocket+"="+srv.path)
 	}
-	args = slices.Concat(config, args)
+	env = append(env, remote.env...)
+	args = slices.Concat(config, remote.config, args)
 	if c.observe != nil {
 		c.observe(args, env)
 	}
 	cmd := executor.AuxiliaryCommand(ctx, "git", args...)
-	cmd.Dir, cmd.Env, cmd.ExtraFiles = dir, env, remote.files
+	cmd.Dir, cmd.Env = dir, env
 	var stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = out, io.MultiWriter(out, &stderr)
-	err := executor.Run(ctx, cmd)
+	var bounded boundedBuffer
+	var diagnostics io.Writer = &stderr
+	if c.comparison {
+		bounded.limit = 64 << 10
+		diagnostics = &bounded
+	}
+	cmd.Stdout, cmd.Stderr = out, io.MultiWriter(out, diagnostics)
+	var started func(int)
+	if remote.key != nil {
+		started = remote.key.SetRoot // only what this command starts may use the key
+		defer remote.key.SetRoot(0)
+	}
+	err := executor.RunStarted(ctx, cmd, started)
+	if c.comparison {
+		return strings.TrimSpace(bounded.String()), err
+	}
 	return strings.TrimSpace(stderr.String()), err
 }
 
@@ -121,6 +141,15 @@ var fetchLook = 200 * time.Millisecond
 // finds too much, and what it left is looked at once more.
 func (c *cloner) fetchGit(ctx context.Context, remote gitRemote, dir, repo string, out io.Writer, args ...string) (string, error) {
 	fetching, cancel := context.WithCancelCause(ctx)
+	store := func() error { return c.budget.store(repo) }
+	if c.comparison {
+		store = func() error {
+			if sizeOf(repo) > comparisonDiskLimit {
+				return checkoutLimitError("the comparison exceeded its disk limit")
+			}
+			return nil
+		}
+	}
 	watched := make(chan struct{})
 	go func() {
 		defer close(watched)
@@ -131,7 +160,7 @@ func (c *cloner) fetchGit(ctx context.Context, remote gitRemote, dir, repo strin
 			case <-fetching.Done():
 				return
 			case <-tick.C:
-				if err := c.budget.store(repo); err != nil {
+				if err := store(); err != nil {
 					cancel(err)
 					return
 				}
@@ -144,7 +173,7 @@ func (c *cloner) fetchGit(ctx context.Context, remote gitRemote, dir, repo strin
 	if limited, ok := errors.AsType[checkoutLimitError](context.Cause(fetching)); ok {
 		return "", limited
 	}
-	if limited := c.budget.store(repo); limited != nil && ctx.Err() == nil {
+	if limited := store(); limited != nil && ctx.Err() == nil {
 		return "", limited
 	}
 	return stderr, err

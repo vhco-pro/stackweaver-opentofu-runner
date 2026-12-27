@@ -14,7 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
+	"sort"
 	"strings"
 
 	"github.com/hashicorp/hcl/v2"
@@ -28,7 +28,7 @@ const (
 	managedEmergencyFile = "errored.tfstate"
 )
 
-func prepareManagedTofuDirectory(root, dir string) (string, error) {
+func prepareManagedTofuDirectory(root, dir string, ignored *[]string) (string, error) {
 	rootPath, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		return "", fmt.Errorf("resolving the run directory: %w", err)
@@ -46,7 +46,7 @@ func prepareManagedTofuDirectory(root, dir string) (string, error) {
 			return "", fmt.Errorf("configuration contains a reserved state path %s", file)
 		}
 	}
-	if err := replaceRemoteBackend(dir); err != nil {
+	if err := replaceRemoteBackend(dir, ignored); err != nil {
 		return "", err
 	}
 	backend, err := os.CreateTemp(dir, "stackweaver-backend-*.tf")
@@ -154,18 +154,17 @@ func validateWorkspaceEngineEnvironment(environment map[string]string) error {
 	return nil
 }
 
-// replaceRemoteBackend keeps the existing cloud and remote rewrite and rejects any effective
-// backend that would send state outside the runner's selected local workspace. The same rules
-// apply to normal and override files in native and JSON syntax.
-func replaceRemoteBackend(dir string) error {
+// rootConfigFiles returns the engine's root configuration in filename order.
+func rootConfigFiles(dir string) ([]string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return fmt.Errorf("reading the OpenTofu configuration: %w", err)
+		return nil, fmt.Errorf("reading the OpenTofu configuration: %w", err)
 	}
 	names := make(map[string]bool, len(entries))
 	for _, entry := range entries {
 		names[entry.Name()] = !entry.IsDir()
 	}
+	var files []string
 	for _, entry := range entries {
 		name := entry.Name()
 		if entry.IsDir() || strings.HasPrefix(name, ".") || strings.HasSuffix(name, "~") {
@@ -180,8 +179,20 @@ func replaceRemoteBackend(dir string) error {
 			continue
 		}
 		if !entry.Type().IsRegular() {
-			return fmt.Errorf("OpenTofu configuration %s must be a regular file", name)
+			return nil, fmt.Errorf("OpenTofu configuration %s must be a regular file", name)
 		}
+		files = append(files, name)
+	}
+	return files, nil
+}
+
+func replaceRemoteBackend(dir string, ignored *[]string) error {
+	files, err := rootConfigFiles(dir)
+	if err != nil {
+		return err
+	}
+	for _, name := range files {
+		isJSON := strings.HasSuffix(name, ".json")
 		path := filepath.Join(dir, name)
 		content, err := os.ReadFile(path) //nolint:gosec // G304: the regular entry belongs to the job directory
 		if err != nil {
@@ -189,9 +200,9 @@ func replaceRemoteBackend(dir string) error {
 		}
 		var updated []byte
 		if isJSON {
-			updated, err = rewriteJSONBackends(content)
+			updated, err = rewriteJSONBackends(content, ignored)
 		} else {
-			updated, err = rewriteNativeBackends(content, name)
+			updated, err = rewriteNativeBackends(content, name, ignored)
 		}
 		if err != nil {
 			return fmt.Errorf("checking the backend in %s: %w", name, err)
@@ -202,10 +213,13 @@ func replaceRemoteBackend(dir string) error {
 			}
 		}
 	}
+	if ignored != nil {
+		sort.Strings(*ignored)
+	}
 	return nil
 }
 
-func rewriteNativeBackends(content []byte, name string) ([]byte, error) {
+func rewriteNativeBackends(content []byte, name string, ignored *[]string) ([]byte, error) {
 	file, diagnostics := hclwrite.ParseConfig(content, name, hcl.InitialPos)
 	if diagnostics.HasErrors() {
 		return nil, diagnostics
@@ -226,22 +240,8 @@ func rewriteNativeBackends(content []byte, name string) ([]byte, error) {
 				if len(labels) != 1 {
 					return nil, errors.New("backend must have one type")
 				}
-				if labels[0] == "remote" {
-					body.RemoveBlock(block)
-					changed = true
-					continue
-				}
-				if labels[0] != "local" {
-					return nil, fmt.Errorf("backend %q is outside the managed state workspace", labels[0])
-				}
-				if len(block.Body().Blocks()) != 0 {
-					return nil, errors.New("local backend contains unsupported settings")
-				}
-				for key, attr := range block.Body().Attributes() {
-					got, err := strconv.Unquote(strings.TrimSpace(string(attr.Expr().BuildTokens(nil).Bytes())))
-					if err != nil || !managedBackendPath(key, got) {
-						return nil, fmt.Errorf("local backend setting %s differs from the managed state path", key)
-					}
+				if labels[0] != "remote" && ignored != nil {
+					*ignored = append(*ignored, labels[0])
 				}
 				body.RemoveBlock(block)
 				changed = true
@@ -254,7 +254,7 @@ func rewriteNativeBackends(content []byte, name string) ([]byte, error) {
 	return file.Bytes(), nil
 }
 
-func rewriteJSONBackends(content []byte) ([]byte, error) {
+func rewriteJSONBackends(content []byte, ignored *[]string) ([]byte, error) {
 	var root map[string]json.RawMessage
 	if err := json.Unmarshal(content, &root); err != nil {
 		return nil, err
@@ -282,15 +282,9 @@ func rewriteJSONBackends(content []byte) ([]byte, error) {
 			return nil, err
 		}
 		for _, backend := range backends {
-			for typ, config := range backend {
-				if typ == "remote" {
-					continue
-				}
-				if typ != "local" {
-					return nil, fmt.Errorf("backend %q is outside the managed state workspace", typ)
-				}
-				if err := verifyJSONLocalBackend(config); err != nil {
-					return nil, err
+			for typ := range backend {
+				if typ != "remote" && ignored != nil {
+					*ignored = append(*ignored, typ)
 				}
 			}
 		}

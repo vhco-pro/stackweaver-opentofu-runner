@@ -16,6 +16,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -26,11 +27,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/michielvha/stackweaver/backend/internal/executor"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 	"github.com/michielvha/stackweaver/core/tofu"
@@ -50,6 +53,15 @@ version)
   echo '{"terraform_version":"0.0.0-executetest"}' ;;
 init)
   printf '%s\n' '{"backend":{"type":"local","config":{"path":null,"workspace_dir":null}}}' > "$TF_DATA_DIR/terraform.tfstate"
+  if [ -f "$rec/module-links" ]; then
+    mkdir -p "$TF_DATA_DIR/modules/m"
+    touch "$TF_DATA_DIR/modules/m/main.tf"
+    i=10
+    while [ "$i" -lt 55 ]; do
+      ln -s main.tf "$TF_DATA_DIR/modules/m/shared-$i.tf"
+      i=$((i + 1))
+    done
+  fi
   if [ -n "$TF_CLI_CONFIG_FILE" ]; then
     cp "$TF_CLI_CONFIG_FILE" "$rec/tofurc"
     p=$(sed -n 's/^ *path *= *"\(.*\)"$/\1/p' "$TF_CLI_CONFIG_FILE")
@@ -88,15 +100,19 @@ exit 0
 
 // fakeTofuAPI is the slice of the runner control plane an OpenTofu job touches.
 type fakeTofuAPI struct {
-	mu             sync.Mutex
-	artifacts      runnercontract.TofuArtifacts
-	plan           []byte // stored by POST /plan, served by GET /plan
-	planInvocation string
-	planEngine     string
-	outputs        []runnercontract.JobOutputRequest
-	state          []byte
-	completed      *runnercontract.JobCompleteRequest
-	planGets       int
+	checkpointUploaded    bool
+	checkpointKey         ed25519.PublicKey
+	checkpointHold        string
+	checkpointPreparation string
+	mu                    sync.Mutex
+	artifacts             runnercontract.TofuArtifacts
+	plan                  []byte // stored by POST /plan, served by GET /plan
+	planInvocation        string
+	planEngine            string
+	outputs               []runnercontract.JobOutputRequest
+	state                 []byte
+	completed             *runnercontract.JobCompleteRequest
+	planGets              int
 }
 
 func (f *fakeTofuAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -119,6 +135,27 @@ func (f *fakeTofuAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = w.Write(f.plan)
+	case strings.HasSuffix(r.URL.Path, "/plan-modules") && r.Method == http.MethodPost:
+		_, _ = w.Write([]byte(`{"status":"stored"}`))
+	case strings.HasSuffix(r.URL.Path, "/admit-mutation"):
+		var request runnercontract.MutationAdmissionRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		proof, ok := request.Verify(f.checkpointKey)
+		if !ok || !slices.Equal(proof.EphemeralVariables, []string{"credential"}) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		f.checkpointHold = proof.HoldID
+		f.checkpointPreparation = sum(request.Preparation)
+		//nolint:errchkjson // a test fake's answer
+		_ = json.NewEncoder(w).Encode(runnercontract.MutationAdmissionResponse{Meta: runnercontract.MutationAdmissionReceipt{
+			HoldID: proof.HoldID, PreparationSHA256: sum(request.Preparation),
+			ExecutionDeadline: proof.ExecutionDeadline, ReportDeadline: proof.ReportDeadline,
+			Variables: map[string]string{"credential": "current"},
+		}})
 	case strings.HasSuffix(r.URL.Path, "/output"):
 		var req runnercontract.JobOutputRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
@@ -129,6 +166,19 @@ func (f *fakeTofuAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "state blob is unavailable", http.StatusNotFound)
 	case strings.HasSuffix(r.URL.Path, "/state"):
 		f.state, _ = io.ReadAll(r.Body)
+		if f.checkpointKey != nil {
+			proof, ok := runnercontract.VerifyStateCheckpoint(r.Header.Get(runnercontract.StateCheckpointHeader), f.checkpointKey)
+			if !ok || proof.HoldID != f.checkpointHold || proof.PreparationSHA256 != f.checkpointPreparation ||
+				proof.SHA256 != sum(f.state) || proof.SizeBytes != int64(len(f.state)) {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			f.checkpointUploaded = true
+			//nolint:errchkjson // a test fake's answer
+			_ = json.NewEncoder(w).Encode(map[string]runnercontract.StatePublicationReceipt{"meta": {
+				PublicationID: uuid.NewString(), VersionID: "sv-engine", Version: 1, SHA256: proof.SHA256, SizeBytes: proof.SizeBytes,
+			}})
+		}
 	case strings.HasSuffix(r.URL.Path, "/complete"):
 		var req runnercontract.JobCompleteRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
@@ -144,7 +194,7 @@ func configTarball(t *testing.T) string {
 	return configFileTarball(t, "main.tf", "resource \"null_resource\" \"a\" {}\n")
 }
 
-func configFileTarball(t *testing.T, name, content string) string {
+func configFileTarball(t *testing.T, name, content string, links ...tar.Header) string {
 	t.Helper()
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
@@ -153,9 +203,17 @@ func configFileTarball(t *testing.T, name, content string) string {
 	if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(body)), Typeflag: tar.TypeReg}); err != nil {
 		t.Fatal(err)
 	}
-	_, _ = tw.Write(body)
-	_ = tw.Close()
-	_ = gz.Close()
+	if _, err := tw.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	for _, link := range links {
+		if err := tw.WriteHeader(&link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(tw.Close(), gz.Close()); err != nil {
+		t.Fatal(err)
+	}
 	return base64.StdEncoding.EncodeToString(buf.Bytes())
 }
 
@@ -173,12 +231,19 @@ func newTofuHarness(t *testing.T, runID string) *tofuHarness {
 	t.Setenv("STUB_RECORD", record)
 	t.Setenv("STUB_RUN", runID)
 	installStub(t, stubTofuVersion, stubTofu)
-	api := &fakeTofuAPI{artifacts: runnercontract.TofuArtifacts{
+	h := startTofuHarness(t, runnercontract.TofuArtifacts{
 		JobID: runID, ContractVersion: runnercontract.Version, TofuVersion: stubTofuVersion, ConfigTarball: configTarball(t),
-	}}
+	})
+	h.record = record
+	return h
+}
+
+func startTofuHarness(t *testing.T, artifacts runnercontract.TofuArtifacts) *tofuHarness {
+	t.Helper()
+	api := &fakeTofuAPI{artifacts: artifacts}
 	srv := httptest.NewServer(api)
 	t.Cleanup(srv.Close)
-	return &tofuHarness{api: api, client: executor.NewClient(srv.URL, "placeholder-job-token", "runner-1"), record: record}
+	return &tofuHarness{api: api, client: executor.NewClient(srv.URL, "placeholder-job-token", "runner-1")}
 }
 
 // prepare passes the stand-in its recording environment and bounds installed stubs to the test.
@@ -278,6 +343,28 @@ func TestExecute_AppliesTheSavedPlanOfThePlanPhase(t *testing.T) {
 	}
 }
 
+func TestExecute_PlanSummarizesSkippedModuleLinks(t *testing.T) {
+	h := newTofuHarness(t, "run-module-links")
+	writeTree(t, h.record, map[string]string{"module-links": ""})
+	if res := h.execute(t, "plan"); res.Status != "completed" {
+		t.Fatalf("plan = %+v", res)
+	}
+	var warnings []string
+	for _, req := range h.api.outputs {
+		if req.Stream == "plan" && strings.Contains(req.Output, "symbolic link") {
+			warnings = append(warnings, req.Output)
+		}
+	}
+	if len(warnings) != 1 {
+		t.Fatalf("got %d plan output requests about skipped links, want 1", len(warnings))
+	}
+	warning := warnings[0]
+	if !strings.Contains(warning, "45 total") || !strings.Contains(warning, `"modules/m/shared-10.tf"`) ||
+		strings.Count(warning, `"modules/m/shared-`) != 5 || strings.Count(warning, "\n") != 1 {
+		t.Errorf("warning = %q, want the total of 45 and five quoted paths on one line", warning)
+	}
+}
+
 // A plan-only run is never applied, so it uploads no saved plan.
 func TestExecute_PlanOnlyUploadsNoSavedPlan(t *testing.T) {
 	h := newTofuHarness(t, "run-plan-only")
@@ -286,6 +373,20 @@ func TestExecute_PlanOnlyUploadsNoSavedPlan(t *testing.T) {
 	}
 	if h.api.plan != nil {
 		t.Errorf("a plan-only run uploaded a saved plan (%q)", h.api.plan)
+	}
+}
+
+func TestExecute_PlanRunsInAutomation(t *testing.T) {
+	t.Setenv("TF_IN_AUTOMATION", "operator-value")
+	h := newTofuHarness(t, "run-automation")
+	h.api.artifacts.EnvironmentVars = map[string]string{"TF_IN_AUTOMATION": ""}
+	if res := h.execute(t, "plan-only"); res.Status != "completed" {
+		t.Fatalf("plan-only = %+v", res)
+	}
+	_, rest, _ := strings.Cut("\n"+h.read(t, "plan.env"), "\nTF_IN_AUTOMATION=")
+	got, _, _ := strings.Cut(rest, "\n")
+	if got != "1" {
+		t.Errorf("plan TF_IN_AUTOMATION = %q, want %q", got, "1")
 	}
 }
 
@@ -332,15 +433,52 @@ func TestExecute_ApplyWithoutASavedPlanFails(t *testing.T) {
 // A saved plan the state moved past is refused by tofu, and the run fails with tofu's message
 // (AC6), never a silent re-plan.
 func TestExecute_StaleSavedPlanFailsTheApply(t *testing.T) {
+	for _, kind := range []string{"apply", "apply-destroy"} {
+		t.Run(kind, func(t *testing.T) {
+			checkStaleSavedPlan(t, kind, "")
+		})
+	}
+	t.Run("with limits notice", func(t *testing.T) {
+		checkStaleSavedPlan(t, "apply", "resource limits not enforced by this driver or engine: memory=1Gi")
+	})
+}
+
+func checkStaleSavedPlan(t *testing.T, kind, notice string) {
+	t.Helper()
 	h := newTofuHarness(t, "run-stale")
 	h.api.plan = []byte("saved-plan-for-run-stale\n")
 	h.api.artifacts.Plan = &runnercontract.PlanDescriptor{Path: "/api/v2/runner/jobs/run-stale/plan", SizeBytes: int64(len(h.api.plan))}
 	if err := os.WriteFile(filepath.Join(h.record, "stale"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	res := h.execute(t, "apply")
+	if notice != "" {
+		t.Setenv(executor.EnvNetworkGuard, "")
+		t.Setenv(executor.EnvUserGuard, "")
+		t.Setenv(executor.EnvPlaced, "")
+		h.client.SetLimitsReport(notice)
+		if !h.client.Preflight(t.Context(), "run-stale", "apply") {
+			t.Fatal("preflight refused the apply")
+		}
+	}
+	res := h.execute(t, kind)
 	if res.Status != "failed" {
 		t.Fatalf("stale apply = %+v, want failed", res)
+	}
+	// Terraform and OpenTofu skip three lines before displaying the apply log.
+	log := runLog(h)
+	lines := strings.SplitN(log, "\n", 4)
+	if notice != "" {
+		if len(lines) != 4 || !strings.HasPrefix(lines[3], "Stackweaver: "+notice+"\n") ||
+			strings.Count(log, "Stackweaver apply\n") != 1 || !strings.Contains(lines[3], "Error: Saved plan is stale\n") {
+			t.Errorf("apply log = %q, want one header followed by the limits notice and stale-plan error", log)
+		}
+	} else if len(lines) != 4 || !strings.HasPrefix(lines[0], "OpenTofu "+stubTofuVersion+" from ") || !strings.HasPrefix(lines[3], "Error: Saved plan is stale\n") {
+		t.Errorf("apply log = %q, want the stale-plan error immediately after the three-line header", log)
+	}
+	for _, output := range h.api.outputs {
+		if output.Stream != "apply" {
+			t.Errorf("output stream = %q, want apply", output.Stream)
+		}
 	}
 	if h.api.completed == nil || !strings.Contains(h.api.completed.ErrorMessage+h.api.completed.Output, "Saved plan is stale") {
 		t.Errorf("completion = %+v, want tofu's stale-plan message", h.api.completed)
@@ -394,16 +532,6 @@ func TestExecute_RefusesConflictingEngineSettings(t *testing.T) {
 		config      string
 		environment map[string]string
 	}{
-		{
-			name:   "external backend",
-			file:   "main.tf",
-			config: "terraform {\n  backend \"s3\" {}\n}\n",
-		},
-		{
-			name:   "override redirects local state",
-			file:   "override.tf.json",
-			config: `{"terraform":{"backend":{"local":{"path":"different.tfstate"}}}}`,
-		},
 		{
 			name:        "workspace CLI argument override",
 			environment: map[string]string{"TF_CLI_ARGS_plan": "-state=another.tfstate"},

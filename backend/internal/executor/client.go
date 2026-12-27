@@ -44,6 +44,7 @@ var capabilities = strings.Join([]string{
 	runnercontract.CapabilityBlob,
 	runnercontract.CapabilityJobToken,
 	runnercontract.CapabilityClaimRecovery,
+	runnercontract.CapabilityProviderLockReadonly,
 }, ",")
 
 // Client speaks the runner control plane for one job.
@@ -61,7 +62,8 @@ type Client struct {
 	placedBy   *runnercontract.Placement
 	// limitsReport is the in-process driver's limits report; a placed executor reads its own from
 	// EnvLimitsReport.
-	limitsReport string
+	limitsReport    string
+	applyLogStarted bool
 	// reported records received committed-completion headers. retired records a terminal
 	// disposition independently, including revocation after an acknowledgement was lost.
 	reported         atomic.Bool
@@ -936,16 +938,29 @@ func (c *Client) download(ctx context.Context, path, dest string, maxBytes int64
 	}
 }
 
+// ApplyLogHeader opens the apply stream once. Terraform and OpenTofu skip
+// three lines. Preflight can write before the engine and its source are known.
+func (c *Client) ApplyLogHeader(engineLine string) string {
+	if c.applyLogStarted {
+		return engineLine
+	}
+	c.applyLogStarted = true
+	if engineLine == "" {
+		engineLine = "OpenTofu\n"
+	}
+	return engineLine + "Stackweaver apply\n\n"
+}
+
 // ReportRefusal writes why the executor refuses its job into the job's output, so the run or job
 // shows the reason beside its failure (AC72). A refusal over the contract version names the fix.
 func (c *Client) ReportRefusal(ctx context.Context, jobID, stream string, err error) {
-	line := "Stackweaver: refusing this job: " + err.Error() + "\n"
+	message := "refusing this job: " + err.Error()
 	if errors.Is(err, runnercontract.ErrUnknownVersion) {
-		line = fmt.Sprintf("Stackweaver: refusing this job: %v. The API speaks a job contract this job image does not; upgrade the job image to the API's release.\n", err)
+		message = fmt.Sprintf("refusing this job: %v. The API speaks a job contract this job image does not; upgrade the job image to the API's release.", err)
 	}
 	reportCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	_ = c.Output(reportCtx, jobID, runnercontract.JobOutputRequest{Output: line, Stream: stream})
+	_ = c.Output(reportCtx, jobID, runnercontract.JobOutputRequest{Output: c.preflightLine(stream, message), Stream: stream})
 }
 
 // Preflight runs what an executor checks before it starts a job, and on a refusal reports it as
@@ -961,12 +976,12 @@ func (c *Client) Preflight(ctx context.Context, jobID, stream string) bool {
 			report = os.Getenv(EnvLimitsReport)
 		}
 		if report != "" {
-			_ = c.Output(ctx, jobID, runnercontract.JobOutputRequest{Output: "Stackweaver: " + report + "\n", Stream: stream})
+			_ = c.Output(ctx, jobID, runnercontract.JobOutputRequest{Output: c.preflightLine(stream, report), Stream: stream})
 		}
 		if notice := missingUserEntry(); notice != "" {
 			// A notice, so it never holds the job up for long.
 			noticeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			_ = c.Output(noticeCtx, jobID, runnercontract.JobOutputRequest{Output: "Stackweaver: " + notice + "\n", Stream: stream})
+			_ = c.Output(noticeCtx, jobID, runnercontract.JobOutputRequest{Output: c.preflightLine(stream, notice), Stream: stream})
 			cancel()
 		}
 		return true
@@ -976,6 +991,14 @@ func (c *Client) Preflight(ctx context.Context, jobID, stream string) bool {
 	defer cancel()
 	_ = c.Complete(reportCtx, jobID, runnercontract.JobCompleteRequest{Status: "failed", ExitCode: 1, ErrorMessage: err.Error()})
 	return false
+}
+
+func (c *Client) preflightLine(stream, message string) string {
+	line := "Stackweaver: " + message + "\n"
+	if stream == "apply" {
+		return c.ApplyLogHeader("") + line
+	}
+	return line
 }
 
 // ErrInterrupted is why a job failed that nobody canceled: its container or pod was told to stop, as

@@ -47,7 +47,7 @@ func TestReplaceRemoteBackend(t *testing.T) {
 			if err := os.WriteFile(path, []byte(tc.in), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if err := replaceRemoteBackend(dir); err != nil {
+			if err := replaceRemoteBackend(dir, nil); err != nil {
 				t.Fatal(err)
 			}
 			data, err := os.ReadFile(path) //nolint:gosec // G304: the test's own file

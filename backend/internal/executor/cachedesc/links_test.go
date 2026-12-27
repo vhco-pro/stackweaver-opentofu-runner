@@ -40,17 +40,42 @@ func linkArchive(t *testing.T, file string, links ...[2]string) []byte {
 	return buf.Bytes()
 }
 
-// An OpenTofu configuration is extracted without its links, so a file behind one does not exist for
-// the run and is not read here.
-func TestReadFromTarGz_DoesNotFollowLinks(t *testing.T) {
+func TestReadFromTarGz_ReadsLinkedProviderLock(t *testing.T) {
 	data := linkArchive(t, "shared/lock", [2]string{LockFileName, "shared/lock"})
 	files, err := ReadFromTarGz(bytes.NewReader(data), []string{LockFileName}, 10)
-	if err != nil || len(files) != 0 {
-		t.Errorf("ReadFromTarGz() = %v, %v; want nothing", files, err)
+	if err != nil || string(files[LockFileName]) != "x" {
+		t.Errorf("ReadFromTarGz() = %v, %v; want the linked lock file", files, err)
 	}
 	files, err = ReadSnapshotFiles(bytes.NewReader(data), []string{LockFileName}, 10)
 	if err != nil || string(files[LockFileName]) != "x" {
 		t.Errorf("ReadSnapshotFiles() = %v, %v; want the linked file", files, err)
+	}
+	data = linkArchive(t, "shared/"+LockFileName, [2]string{"prod", "shared"})
+	name := "prod/" + LockFileName
+	files, err = ReadFromTarGz(bytes.NewReader(data), []string{name}, 10)
+	if err != nil || string(files[name]) != "x" {
+		t.Errorf("ReadFromTarGz() = %v, %v; want the lock file under a linked directory", files, err)
+	}
+}
+
+func TestReadFromTarGz_SkipsLinksInTerraformDataDirectory(t *testing.T) {
+	name := ".terraform/modules/x/" + LockFileName
+	data := linkArchive(t, LockFileName, [2]string{name, "../../../" + LockFileName})
+	files, err := ReadFromTarGz(bytes.NewReader(data), []string{name, LockFileName}, 10)
+	if _, ok := files[name]; err != nil || ok || string(files[LockFileName]) != "x" {
+		t.Errorf("ReadFromTarGz() = %v, %v, want only the regular lock file", files, err)
+	}
+}
+
+func TestReadFromTarGz_ReadsLockFromLinkedDirectoryWithCachedLinks(t *testing.T) {
+	name := "prod/" + LockFileName
+	data := linkArchive(t, "shared/"+LockFileName,
+		[2]string{"prod", "shared"},
+		[2]string{"shared/.terraform/modules/x/parent", ".."},
+	)
+	files, err := ReadFromTarGz(bytes.NewReader(data), []string{name}, 10)
+	if err != nil || string(files[name]) != "x" {
+		t.Errorf("ReadFromTarGz() = %v, %v; want the lock file under the linked directory", files, err)
 	}
 }
 
@@ -133,8 +158,11 @@ func (zeros) Read(p []byte) (int, error) {
 // A cache descriptor reads an archive up to a bound on what it unpacks to, not on its compressed size.
 func TestReadFiles_StopAtTheUnpackedLimit(t *testing.T) {
 	data := largeArchive(t, "first", "last")
-	for name, read := range map[string]func(io.Reader, []string, int64) (map[string][]byte, error){
-		"a snapshot": ReadSnapshotFiles, "a configuration": ReadFromTarGz,
+	for name, read := range map[string]func(io.ReadSeeker, []string, int64) (map[string][]byte, error){
+		"a snapshot": func(r io.ReadSeeker, names []string, maxBytes int64) (map[string][]byte, error) {
+			return ReadSnapshotFiles(r, names, maxBytes)
+		},
+		"a configuration": ReadFromTarGz,
 	} {
 		if _, err := read(bytes.NewReader(data), []string{"last", "none"}, 10); !errors.Is(err, ErrSnapshotTooLarge) {
 			t.Errorf("%s of %d bytes that unpacks to more than %d: %v, want ErrSnapshotTooLarge", name, len(data), MaxSnapshotBytes, err)

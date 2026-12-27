@@ -2,7 +2,7 @@
 
 //go:build linux
 
-package gitbroker
+package sshkey
 
 import (
 	"errors"
@@ -29,8 +29,8 @@ func TestDescends(t *testing.T) {
 		{"a descendant", 40, 20, nil},
 		{"a descendant of the first process", 40, 1, nil},
 		{"the first process as root and peer", 1, 1, nil},
-		{"another branch", 50, 20, errNotDescendant},
-		{"an ancestor of the root", 1, 20, errNotDescendant},
+		{"another branch", 50, 20, ErrNotDescendant},
+		{"an ancestor of the root", 1, 20, ErrNotDescendant},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := descends(tc.pid, tc.root, parent); !errors.Is(got, tc.want) {

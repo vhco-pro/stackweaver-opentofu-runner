@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -111,9 +112,13 @@ func (r *sshRun) socket(t *testing.T) string {
 		if b, err := os.ReadFile(r.out + ".sock"); err == nil && len(b) > 0 { //nolint:gosec // G304: the test's own temporary file
 			return strings.TrimSpace(string(b))
 		}
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case err := <-r.done:
+			t.Fatalf("git-ssh exited before reporting its socket: %v: %s", err, r.stderr.String())
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
-	t.Fatalf("the fake ssh never started: %s", r.stderr.String())
+	t.Fatal("the fake ssh did not report its socket")
 	return ""
 }
 
@@ -135,6 +140,11 @@ func (r *sshRun) finish(t *testing.T) string {
 // AC-04: ssh, after it closes inherited descriptors, gets the served key through the agent and the
 // known hosts by path, and the private key is written nowhere.
 func TestSSHWrapperServesKeyAndKnownHostsToSSH(t *testing.T) {
+	tmp := filepath.Join(t.TempDir(), strings.Repeat("x", 120))
+	if err := os.Mkdir(tmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", tmp)
 	priv, pub := testSSHKey(t)
 	r := startGitSSH(t, priv)
 	sock := r.socket(t)
@@ -170,8 +180,8 @@ func TestSSHAgentServesOnlyItsChild(t *testing.T) {
 	}
 }
 
-// AC-16: git-ssh is non-dumpable while ssh runs: the kernel hands its /proc/<pid>/status to root, and
-// even its own child cannot open its descriptors under /proc.
+// AC-16: git-ssh is non-dumpable while ssh runs: the kernel changes its /proc/<pid>/status owner,
+// and even its own child cannot open its descriptors under /proc.
 func TestSSHWrapperIsNotDumpable(t *testing.T) {
 	priv, _ := testSSHKey(t)
 	r := startGitSSH(t, priv)
@@ -180,7 +190,15 @@ func TestSSHWrapperIsNotDumpable(t *testing.T) {
 	if !strings.Contains(got, "PARENT\nunreadable") {
 		t.Fatalf("ssh could read git-ssh's descriptors: %q", got)
 	}
-	if os.Getuid() != 0 && !strings.Contains(got, "STATUS-OWNER 0\n") {
-		t.Fatalf("git-ssh's /proc status is not root-owned, so it is dumpable: %q", got)
+	// The kernel reports an overflow UID if its chosen owner has no mapping in this namespace.
+	if uid := os.Geteuid(); uid != 0 {
+		_, statusOwner, _ := strings.Cut(got, "\nSTATUS-OWNER ")
+		owner, err := strconv.Atoi(strings.TrimSpace(statusOwner))
+		if err != nil {
+			t.Fatalf("could not read git-ssh's /proc status owner: %v", err)
+		}
+		if owner == uid {
+			t.Fatalf("git-ssh still owns its /proc status as UID %d", uid)
+		}
 	}
 }

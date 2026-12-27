@@ -305,6 +305,21 @@ func TestExecute_FailsWithTheResolutionReason(t *testing.T) {
 	}))
 	t.Cleanup(tampered.Close)
 
+	t.Run("apply shows the checksum error after the header", func(t *testing.T) {
+		h := newTofuHarness(t, "run-engine-fail")
+		h.api.artifacts.TofuVersion = version
+		h.api.artifacts.Mirror = &runnercontract.Mirror{TofuReleasesURL: tampered.URL}
+		res := h.execute(t, "apply")
+		if res.Status != "failed" || res.Err == nil || !strings.Contains(res.Err.Error(), "checksum mismatch") {
+			t.Fatalf("apply = %+v, want a checksum error", res)
+		}
+		log := runLog(h)
+		lines := strings.SplitN(log, "\n", 4)
+		if len(lines) != 4 || lines[3] != res.Err.Error()+"\n" {
+			t.Errorf("apply log = %q, want the full resolution error after three header lines", log)
+		}
+	})
+
 	for _, tc := range []struct {
 		name      string
 		releases  string
