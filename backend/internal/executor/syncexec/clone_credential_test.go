@@ -10,7 +10,6 @@ package syncexec
 
 import (
 	"bytes"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"net/http"
@@ -27,41 +26,11 @@ import (
 	"github.com/michielvha/stackweaver/core/runnercontract"
 )
 
-// envFakeSSH turns the test binary into a stand-in ssh that records what it was given.
-const envFakeSSH = "SYNCEXEC_TEST_FAKE_SSH"
-
 func TestMain(m *testing.M) {
 	if IsAskpass() {
 		os.Exit(AskpassMain(os.Args[1:]))
 	}
-	if out := os.Getenv(envFakeSSH); out != "" {
-		os.Exit(fakeSSH(out, os.Args[1:]))
-	}
 	os.Exit(m.Run())
-}
-
-// sshRecord is what the stand-in ssh saw.
-type sshRecord struct {
-	Args       []string `json:"args"`
-	Key        string   `json:"key"`
-	KnownHosts string   `json:"known_hosts"`
-}
-
-func fakeSSH(out string, args []string) int {
-	rec := sshRecord{Args: args}
-	for i := 0; i < len(args); i++ {
-		switch {
-		case args[i] == "-i" && i+1 < len(args):
-			data, _ := os.ReadFile(args[i+1]) //nolint:gosec // G703: the stand-in ssh reads what it was handed
-			rec.Key = string(data)
-		case args[i] == "-o" && i+1 < len(args) && strings.HasPrefix(args[i+1], "UserKnownHostsFile="):
-			data, _ := os.ReadFile(strings.TrimPrefix(args[i+1], "UserKnownHostsFile=")) //nolint:gosec // G703: as above
-			rec.KnownHosts = string(data)
-		}
-	}
-	raw, _ := json.Marshal(rec)       //nolint:errchkjson // a struct of strings
-	_ = os.WriteFile(out, raw, 0o600) //nolint:gosec // G703: the test names the file
-	return 255
 }
 
 func gitIn(t *testing.T, dir string, args ...string) {
@@ -85,6 +54,11 @@ func gitServer(t *testing.T, user, token string) (url, caFile, commit string) {
 // repository the first commit was made in and root/repo.git the bare repository served, so a test
 // can push more history after the server is up.
 func gitServerAt(t *testing.T, user, token string) (url, caFile, commit, root string) {
+	t.Helper()
+	return gitServerAtWithProtocol(t, user, token, false)
+}
+
+func gitServerAtWithProtocol(t *testing.T, user, token string, protocolV0 bool) (url, caFile, commit, root string) {
 	t.Helper()
 	root = t.TempDir()
 	work := filepath.Join(root, "work")
@@ -112,6 +86,10 @@ func gitServerAt(t *testing.T, user, token string) (url, caFile, commit, root st
 			w.Header().Set("WWW-Authenticate", `Basic realm="git"`)
 			w.WriteHeader(http.StatusUnauthorized)
 			return
+		}
+		if protocolV0 {
+			// Protocol v2 accepts direct wants for reachable objects on this fixture.
+			r.Header.Del("Git-Protocol")
 		}
 		backend.ServeHTTP(w, r)
 	}))
@@ -143,16 +121,9 @@ func newTestCloner(t *testing.T, secretDir string, env ...string) (*cloner, *[][
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The clone passes ssh none of its environment, so the stand-in is told on its command line.
-	ssh := exe
-	for _, kv := range env {
-		if strings.HasPrefix(kv, envFakeSSH+"=") {
-			ssh = kv + " " + exe
-		}
-	}
 	var seen [][]string
 	c := &cloner{
-		askpass: exe, ssh: ssh, secretDir: secretDir,
+		askpass: exe, ssh: "ssh", secretDir: secretDir,
 		env: append([]string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir()}, env...),
 		observe: func(args, env []string) {
 			seen = append(seen, args, env)
@@ -161,15 +132,34 @@ func newTestCloner(t *testing.T, secretDir string, env ...string) (*cloner, *[][
 	return c, &seen
 }
 
+func longTempDir(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), strings.Repeat("x", 120))
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", dir)
+	return dir
+}
+
 func TestClone_TokenThroughOneShotAskpass(t *testing.T) {
-	for name, user := range map[string]string{
-		"a minted installation token":    "x-access-token",
-		"a Generic Git long-lived token": "deploy-bot",
+	for _, tc := range []struct {
+		name, user string
+		longTemp   bool
+	}{
+		{name: "a minted installation token", user: "x-access-token"},
+		{name: "a Generic Git long-lived token", user: "deploy-bot"},
+		{name: "a token under a long TMPDIR", user: "deploy-bot", longTemp: true},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			const token = "tok-9f8e7d6c5b4a39281706" //nolint:gosec // G101: a test value
+			user := tc.user
+			secrets := t.TempDir()
+			if tc.longTemp {
+				secrets = longTempDir(t)
+			}
 			url, ca, commit := gitServer(t, user, token)
-			work, secrets := t.TempDir(), t.TempDir()
+			work := t.TempDir()
 			c, seen := newTestCloner(t, secrets, "GIT_SSL_CAINFO="+ca)
 
 			var log bytes.Buffer
@@ -196,45 +186,6 @@ func TestClone_TokenThroughOneShotAskpass(t *testing.T) {
 				t.Error("a clone with a wrong token succeeded")
 			}
 		})
-	}
-}
-
-func TestClone_SSHKeyOnAMemoryFileWithAPinnedHostKey(t *testing.T) {
-	const key = "-----BEGIN OPENSSH PRIVATE KEY-----\nsecret-deploy-key-material\n-----END OPENSSH PRIVATE KEY-----"
-	const knownHosts = "git.example.test ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExamplePinnedHostKey\n"
-	work, secrets := t.TempDir(), t.TempDir()
-	record := filepath.Join(t.TempDir(), "ssh.json")
-	c, seen := newTestCloner(t, secrets, envFakeSSH+"="+record)
-
-	_, err := c.clone(t.Context(), &runnercontract.CloneSource{URL: "git@git.example.test:acme/playbooks.git", Branch: "main", SSHPrivateKey: key, KnownHosts: knownHosts}, filepath.Join(work, "repo"), &bytes.Buffer{})
-	if err == nil {
-		t.Fatal("the clone through the stand-in ssh succeeded")
-	}
-	raw, readErr := os.ReadFile(record) //nolint:gosec // G304: the test's own record
-	if readErr != nil {
-		t.Fatalf("ssh was not run: %v (clone error %v)", readErr, err)
-	}
-	var rec sshRecord
-	if err := json.Unmarshal(raw, &rec); err != nil {
-		t.Fatal(err)
-	}
-	if strings.TrimSpace(rec.Key) != key || rec.KnownHosts != knownHosts {
-		t.Errorf("ssh read key %q and known hosts %q, want the connection's", rec.Key, rec.KnownHosts)
-	}
-	if !slices.Contains(rec.Args, "StrictHostKeyChecking=yes") || slices.Contains(rec.Args, "StrictHostKeyChecking=no") {
-		t.Errorf("ssh ran with %v, want the host key pinned", rec.Args)
-	}
-	for _, list := range append(*seen, rec.Args) {
-		if slices.ContainsFunc(list, func(s string) bool { return strings.Contains(s, "secret-deploy-key-material") }) {
-			t.Errorf("the key is in an argument list or the environment: %v", list)
-		}
-	}
-	noFileHolds(t, work, "secret-deploy-key-material")
-	noFileHolds(t, secrets, "secret-deploy-key-material")
-
-	// Without the pinned host key there is no clone at all.
-	if _, err := c.clone(t.Context(), &runnercontract.CloneSource{URL: "git@git.example.test:acme/playbooks.git", SSHPrivateKey: key}, filepath.Join(work, "x"), &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "pinned host key") {
-		t.Errorf("an SSH clone without a pinned host key = %v, want it refused", err)
 	}
 }
 

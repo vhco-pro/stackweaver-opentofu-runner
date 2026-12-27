@@ -11,9 +11,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	_ "embed"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -23,18 +21,17 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/michielvha/stackweaver/backend/internal/executor/sshkey"
 	"github.com/michielvha/stackweaver/core/runnercontract"
+	"github.com/michielvha/stackweaver/core/security/knownhosts"
 )
 
 // EnvSocket names the broker's socket for the helper modes.
 const EnvSocket = "STACKWEAVER_GIT_BROKER_SOCKET"
 
-//go:embed known_hosts
-var pinnedKnownHosts string
-
 // PinnedKnownHosts is the host keys of github.com, gitlab.com, bitbucket.org and ssh.dev.azure.com,
 // as their providers publish them. Any other SSH host needs keys from its credential.
-func PinnedKnownHosts() string { return pinnedKnownHosts }
+func PinnedKnownHosts() string { return knownhosts.Published() }
 
 // Asker asks the API for the credential of one repository fetch; the executor client is one.
 type Asker interface {
@@ -193,7 +190,7 @@ func (s *Server) handle(ctx context.Context, conn *net.UnixConn) {
 		s.log("The Git credential broker refused a connection: the run's init has not started")
 		return
 	}
-	if err := descendsFrom(conn, root); err != nil {
+	if err := sshkey.DescendsFrom(conn, root); err != nil {
 		s.log("The Git credential broker refused a connection: " + err.Error())
 		return
 	}
@@ -271,5 +268,3 @@ func request(req runnercontract.GitCredentialRequest) (runnercontract.GitCredent
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
-
-var errNotDescendant = errors.New("the peer does not descend from this run's init process")

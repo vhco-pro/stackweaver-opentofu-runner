@@ -79,7 +79,8 @@ func TestExecute_RevokesTheVaultTokenAfterTheRun(t *testing.T) {
 // A guarded apply has no client while it runs, so its warning is sent to the run's log afterwards.
 func TestRunPreparedMutation_TheVaultWarningReachesTheLog(t *testing.T) {
 	line := vaultWarningLine("Warning: continuing without a Vault token: placeholder.")
-	if got := guardedOutput(t, "Warning: continuing without a Vault token: placeholder."); got != line {
-		t.Errorf("apply log = %q, want %q", got, line)
+	got := guardedOutput(t, "Warning: continuing without a Vault token: placeholder.")
+	if lines := strings.SplitN(got, "\n", 4); len(lines) != 4 || lines[3] != line {
+		t.Errorf("apply log = %q, want the warning after three header lines", got)
 	}
 }

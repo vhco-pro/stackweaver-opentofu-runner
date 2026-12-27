@@ -97,7 +97,7 @@ resource "terraform_data" "fixture" {
 	}
 	environment := []string{"HOME=" + work, "PATH=/usr/bin:/bin", "TF_IN_AUTOMATION=1"}
 	var output bytes.Buffer
-	if err := scope.Init(ctx, work, environment, &output, &output); err != nil {
+	if err := scope.Init(ctx, work, environment, false, &output, &output); err != nil {
 		t.Fatalf("installed init: %v\n%s", err, output.String())
 	}
 	if err := scope.command(ctx, work, []string{"plan", "-input=false", "-out=apply.plan"}, environment, &output, &output); err != nil {

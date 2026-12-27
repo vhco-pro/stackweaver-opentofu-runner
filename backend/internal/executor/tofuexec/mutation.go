@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 
 	"github.com/michielvha/stackweaver/backend/internal/executor"
 	"github.com/michielvha/stackweaver/core/runnercontract"
@@ -71,6 +72,11 @@ func runPreparedMutation(ctx context.Context, client *executor.Client, job Job, 
 		!receipt.ExecutionDeadline.Equal(proof.ExecutionDeadline) || !receipt.ReportDeadline.Equal(proof.ReportDeadline) {
 		return fail(errors.New("mutation admission changed the prepared deadlines"))
 	}
+	for name := range receipt.Variables {
+		if !slices.Contains(proof.EphemeralVariables, name) {
+			return fail(errors.New("mutation admission returned an unrequested variable"))
+		}
+	}
 	runCtx, cancel := context.WithDeadline(ctx, receipt.ExecutionDeadline)
 	defer cancel()
 	if err := runCtx.Err(); err != nil {
@@ -79,8 +85,12 @@ func runPreparedMutation(ctx context.Context, client *executor.Client, job Job, 
 	result, retained := prepared.Execute(runCtx, receipt)
 	// Sent last: a slow log request must not use up the time to publish the state.
 	defer func() {
+		opening := client.ApplyLogHeader("")
 		if result.warning != "" {
-			writeLogLine(ctx, client, job.ID, "apply", vaultWarningLine(result.warning), io.Discard)
+			opening += vaultWarningLine(result.warning)
+		}
+		if opening != "" {
+			writeLogLine(ctx, client, job.ID, "apply", opening, io.Discard)
 		}
 	}()
 	if len(result.privateDiagnostics) != 0 || result.mutationProgress != nil {

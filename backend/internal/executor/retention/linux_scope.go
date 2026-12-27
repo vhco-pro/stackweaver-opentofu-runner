@@ -155,12 +155,20 @@ func VerifyLinuxPreparation(policy LinuxPolicy, binary, digest string) error {
 	return verifyEngineFile(binary, digest)
 }
 
-func (s *LinuxScope) Init(ctx context.Context, dir string, environment []string, stdout, stderr io.Writer) error {
+func (s *LinuxScope) Init(ctx context.Context, dir string, environment []string, readonly bool, stdout, stderr io.Writer) error {
 	if s.used.Load() {
 		return ErrIsolationUnconfirmed
 	}
 	// -get=false: guarded apply restores the modules its plan phase installed and fetches none (#1384).
-	return s.command(ctx, dir, []string{"init", "-no-color", "-input=false", "-reconfigure", "-get=false"}, environment, stdout, stderr)
+	return s.command(ctx, dir, initArgs(readonly), environment, stdout, stderr)
+}
+
+func initArgs(readonly bool) []string {
+	args := []string{"init", "-no-color", "-input=false", "-reconfigure", "-get=false"}
+	if readonly {
+		args = append(args, "-lockfile=readonly")
+	}
+	return args
 }
 
 // Run consumes the prepared scope. Only fd 0–2 are provided to the engine.

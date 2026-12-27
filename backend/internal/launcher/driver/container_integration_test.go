@@ -111,6 +111,7 @@ func buildStampedProbeImage(t *testing.T, e *engine, base, tag, user, stamp stri
 
 type probeResult struct {
 	UID           int             `json:"uid"`
+	GID           int             `json:"gid"`
 	CapEff        string          `json:"CapEff"`
 	NoNewPrivs    string          `json:"NoNewPrivs"`
 	Seccomp       string          `json:"Seccomp"`
@@ -251,8 +252,8 @@ func TestContainerHardening(t *testing.T) {
 	}
 }
 
-// An image that runs as root is refused unless the pool allows it (AC71).
-func TestContainerRefusesARootImage(t *testing.T) {
+// A launcher-provided job image that runs as root is refused unless the pool allows it (AC71).
+func TestContainerRefusesARootJobImage(t *testing.T) {
 	sfx := uuid.NewString()[:8]
 	d := newTestDriver(t, "sw-probe-root-"+sfx+":1")
 	buildProbeImage(t, d.engine(), d.JobImages["tofu"], "")
@@ -320,28 +321,33 @@ func TestContainerGivesARunImageAPasswdEntryForItsUser(t *testing.T) {
 	buildProbeImageFrom(t, d.engine(), "alpine:3.22", platform, "1001:1001", map[string]string{LabelManaged: "true"})
 
 	for _, tc := range []struct {
-		name, base, user string
-		uid              int
-		keeps            string // a line of the image's own file that must still be there
-		lost             string // the start of a line that must not be
+		name, base, user, launcherUser string
+		uid, gid                       int
+		keeps                          string // a line of the image's own file that must still be there
+		lost                           string // the start of a line that must not be
 	}{
-		// An execution environment: a numeric user the image's passwd file does not know.
-		{name: "unknown-uid", base: "alpine:3.22", user: "1000", uid: 1000, keeps: "root:x:0:0:root:/root:/bin/sh"},
-		// A named user runs as the fallback uid, which the image does not know either.
-		{name: "named-user", base: "alpine:3.22", user: "guest", uid: 1001, keeps: "guest:x:405:100:guest:/dev/null:/sbin/nologin"},
+		// Numeric, named, and root image users all get the default job uid and gid.
+		{name: "unknown-uid", base: "alpine:3.22", user: "1000", uid: 1001, gid: 1001, keeps: "root:x:0:0:root:/root:/bin/sh"},
+		{name: "named-user", base: "alpine:3.22", user: "guest", uid: 1001, gid: 1001, keeps: "guest:x:405:100:guest:/dev/null:/sbin/nologin"},
+		{name: "root", base: "alpine:3.22", user: "root", uid: 1001, gid: 1001, keeps: "root:x:0:0:root:/root:/bin/sh"},
 		// An image without a passwd file at all.
-		{name: "no-passwd-file", base: "scratch", user: "1000", uid: 1000},
-		// A uid the image knows, with a home the job cannot write: the record stays, and its home
-		// is the job's.
-		{name: "known-uid", base: "alpine:3.22", user: "405:100", uid: 405, keeps: "guest:x:405:100:guest:/tmp:/sbin/nologin", lost: "guest:x:405:100:guest:/dev/null:"},
+		{name: "no-passwd-file", base: "scratch", user: "1000", uid: 1001, gid: 1001},
+		// The launcher selects a uid the image knows. Its passwd record keeps the name and gets
+		// a writable home.
+		{name: "known-uid", base: "alpine:3.22", user: "405:100", launcherUser: "405:100", uid: 405, gid: 100, keeps: "guest:x:405:100:guest:/tmp:/sbin/nologin", lost: "guest:x:405:100:guest:/dev/null:"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			d.User = tc.launcherUser
+			t.Cleanup(func() { d.User = "" })
 			custom := "sw-probe-" + tc.name + "-" + sfx + ":1"
 			buildProbeImageFrom(t, d.engine(), tc.base, custom, tc.user, map[string]string{LabelManaged: "true"})
 			res, p, exit := runProbe(t, d, Request{JobID: "pw-" + tc.name + "-" + sfx, Attempt: 1, Image: custom})
 			t.Cleanup(func() { _ = d.removeContainer(context.Background(), p.ID, p.Labels) })
-			if exit.Code != 0 || res.UID != tc.uid {
-				t.Fatalf("the job = exit %+v uid %d, want uid %d", exit, res.UID, tc.uid)
+			if exit.Code != 0 || res.UID != tc.uid || res.GID != tc.gid {
+				t.Fatalf("the job = exit %+v uid:gid %d:%d, want uid:gid %d:%d", exit, res.UID, res.GID, tc.uid, tc.gid)
+			}
+			if !res.TmpWritable {
+				t.Error("the job cannot write to /tmp")
 			}
 			if !res.PasswdEntry {
 				t.Errorf("uid %d has no passwd entry in the job's /etc/passwd:\n%s", tc.uid, res.Passwd)
@@ -374,7 +380,7 @@ func TestContainerGivesARunImageAPasswdEntryForItsUser(t *testing.T) {
 }
 
 // The image AWX itself runs, unmodified, as a run image: its ssh gets as far as connecting. Without
-// the passwd entry it stops before that with "No user exists for uid 1000" (#1598). The test needs
+// the passwd entry it stops before that with "No user exists" (#1598). The test needs
 // the image on the engine already and pulls nothing: docker pull quay.io/ansible/awx-ee:24.6.1.
 func TestContainerRunsSSHInAnUnmodifiedAWXExecutionEnvironment(t *testing.T) {
 	const awxEE = "quay.io/ansible/awx-ee:24.6.1"
@@ -390,8 +396,8 @@ func TestContainerRunsSSHInAnUnmodifiedAWXExecutionEnvironment(t *testing.T) {
 		Env: []string{"PROBE_SHELL=ssh -o BatchMode=yes -o ConnectTimeout=3 -p 1 nobody@127.0.0.1 true"},
 	})
 	t.Cleanup(func() { _ = d.removeContainer(context.Background(), p.ID, p.Labels) })
-	if exit.Code != 0 || res.UID != 1000 {
-		t.Fatalf("the job = exit %+v uid %d, want the image's own uid 1000", exit, res.UID)
+	if exit.Code != 0 || res.UID != 1001 {
+		t.Fatalf("the job = exit %+v uid %d, want uid 1001", exit, res.UID)
 	}
 	if strings.Contains(res.ExecOutput, "No user exists") || !strings.Contains(res.ExecOutput, "connect to host 127.0.0.1 port 1") {
 		t.Errorf("ssh in the execution environment said %q, want it to get as far as connecting", res.ExecOutput)
@@ -469,8 +475,8 @@ func TestContainerReachesAnSSHHostFromAnAWXExecutionEnvironment(t *testing.T) {
 		Env: []string{"PROBE_SHELL=" + play, "PROBE_KEY=" + strings.TrimSpace(string(private)), "PROBE_TARGET=" + address, "ANSIBLE_LOCAL_TEMP=/tmp/.ansible/tmp"},
 	})
 	t.Cleanup(func() { _ = d.removeContainer(context.Background(), p.ID, p.Labels) })
-	if exit.Code != 0 || res.UID != 1000 {
-		t.Fatalf("the job = exit %+v uid %d, want the image's own uid 1000", exit, res.UID)
+	if exit.Code != 0 || res.UID != 1001 {
+		t.Fatalf("the job = exit %+v uid %d, want uid 1001", exit, res.UID)
 	}
 	if !strings.Contains(res.ExecOutput, "SUCCESS") || !strings.Contains(res.ExecOutput, `"ping": "pong"`) || strings.Contains(res.ExecOutput, "No user exists") {
 		t.Errorf("ansible in the execution environment said:\n%s\nwant a ping answered over SSH", res.ExecOutput)
@@ -486,7 +492,7 @@ func TestContainerReachesAnSSHHostFromAnAWXExecutionEnvironment(t *testing.T) {
 	// The file is copied in, not appended to by a command: a build step that runs the image is slow.
 	files := map[string][]byte{
 		"Dockerfile": []byte("FROM " + awxEE + "\nCOPY passwd /etc/passwd\n"),
-		"passwd":     []byte("root:x:0:0:root:/root:/bin/bash\nrunner:x:1000:0:EE user:/home/runner:/bin/bash\n"),
+		"passwd":     []byte("root:x:0:0:root:/root:/bin/bash\nrunner:x:1001:1001:EE user:/home/runner:/bin/bash\n"),
 	}
 	for name, content := range files {
 		_ = tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(content))})
@@ -506,10 +512,10 @@ func TestContainerReachesAnSSHHostFromAnAWXExecutionEnvironment(t *testing.T) {
 		Env: []string{"PROBE_SHELL=" + play, "PROBE_KEY=" + strings.TrimSpace(string(private)), "PROBE_TARGET=" + address},
 	})
 	t.Cleanup(func() { _ = d.removeContainer(context.Background(), p.ID, p.Labels) })
-	if exit.Code != 0 || res.UID != 1000 {
-		t.Fatalf("the job = exit %+v uid %d, want the image's own uid 1000", exit, res.UID)
+	if exit.Code != 0 || res.UID != 1001 {
+		t.Fatalf("the job = exit %+v uid %d, want uid 1001", exit, res.UID)
 	}
-	if !strings.Contains(res.Passwd, "runner:x:1000:0:EE user:/tmp:/bin/bash\n") || strings.Contains(res.Passwd, "/home/runner:/bin/bash") {
+	if !strings.Contains(res.Passwd, "runner:x:1001:1001:EE user:/tmp:/bin/bash\n") || strings.Contains(res.Passwd, "/home/runner:/bin/bash") {
 		t.Errorf("the job's /etc/passwd does not give the image's record the job's home:\n%s", res.Passwd)
 	}
 	if res.ExecFailed || !strings.Contains(res.ExecOutput, `"ping": "pong"`) || !strings.Contains(res.ExecOutput, "known hosts: 1") || !strings.Contains(res.ExecOutput, "local-task-ran") {

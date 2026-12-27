@@ -35,7 +35,7 @@ func main() {
 		}
 		return
 	}
-	out := map[string]any{"args": os.Args[1:], "uid": os.Getuid(), "stamp": stamp}
+	out := map[string]any{"args": os.Args[1:], "uid": os.Getuid(), "gid": os.Getgid(), "stamp": stamp}
 	if passwd, err := os.ReadFile("/etc/passwd"); err == nil {
 		out["passwd"] = string(passwd)
 		out["passwd_entry"] = executor.HasPasswdEntry(passwd, os.Getuid())

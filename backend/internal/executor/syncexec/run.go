@@ -153,6 +153,10 @@ func run(ctx context.Context, c *executor.Client, jobID string, arts *runnercont
 		return Result{Status: "canceled", ErrorMessage: "the work item was stopped"}, result
 	}
 	if timed.Err() != nil {
+		if arts.Kind == models.WorkItemRepositoryComparison {
+			result.Comparison = unknownComparison("timeout")
+			return Result{Status: "completed"}, result
+		}
 		return Result{Status: "failed", ErrorMessage: fmt.Sprintf("the work item exceeded its time limit of %s", timeout)}, result
 	}
 	if err != nil {
@@ -173,18 +177,28 @@ func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runner
 		return c.UploadSnapshot(ctx, jobID, result.Commit, manifest, data)
 	}
 	cloneInto := func() error {
-		_, _ = fmt.Fprintf(out, "Cloning %s (branch %s)\n", arts.Clone.URL, branchOf(arts.Clone))
+		if arts.Clone.Branch == "" {
+			_, _ = fmt.Fprintf(out, "Cloning %s (default branch)\n", arts.Clone.URL)
+		} else {
+			_, _ = fmt.Fprintf(out, "Cloning %s (branch %s)\n", arts.Clone.URL, arts.Clone.Branch)
+		}
 		commit, tree, err := cl.cloneTree(ctx, arts.Clone, repo, out)
 		if err != nil {
 			return err
 		}
 		result.Commit = commit
+		if arts.Clone.Submodules && arts.Clone.CheckAddress {
+			return errors.New("submodules cannot be read from this kind of connection")
+		}
 		if arts.Clone.Submodules {
 			manifest.Submodules, err = cl.cloneSubmodules(ctx, arts.Clone, repo, tree, out)
 		}
 		return err
 	}
 	switch arts.Kind {
+	case models.WorkItemRepositoryComparison:
+		result.Comparison = cl.compare(ctx, arts.Clone, arts.Comparison, workDir, mask)
+		return nil
 	case models.WorkItemPlaybookSnapshot:
 		if arts.Clone == nil {
 			return errors.New("the work item names no repository")
@@ -193,10 +207,11 @@ func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runner
 			return err
 		}
 		// The subject and author only describe the commit: a capture without them still runs.
-		if subject, author, err := describeCommit(ctx, repo, cl.gitEnv()); err != nil {
+		if subject, author, err := describeCommit(ctx, repo, cl.gitEnv(), mask); err != nil {
 			_, _ = fmt.Fprintf(out, "%v\n", err)
 		} else {
-			result.CommitSubject, result.CommitAuthor = subject, author
+			result.CommitSubject = subject
+			result.CommitAuthor = author
 		}
 		playbook, err := executor.RepositoryPath(arts.PlaybookPath)
 		if err != nil {

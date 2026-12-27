@@ -46,7 +46,7 @@ func commitRepo(t *testing.T, subject, author string) string {
 
 func TestDescribeCommitReadsSubjectAndAuthorName(t *testing.T) {
 	dir := commitRepo(t, "Pin the kernel to 6.8", "Ada Lovelace")
-	subject, author, err := describeCommit(t.Context(), dir, cleanGitEnv(dir))
+	subject, author, err := describeCommit(t.Context(), dir, cleanGitEnv(dir), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +72,7 @@ func TestCleanCommitTextStripsControlsAndCuts(t *testing.T) {
 		{"author cut", strings.Repeat("a", 300), strings.Repeat("a", 255), 255},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := cleanCommitText(tc.in, tc.limit)
+			got := cleanCommitText(tc.in, tc.limit, nil)
 			if got != tc.want {
 				t.Errorf("cleanCommitText(%q) = %q, want %q", tc.in, got, tc.want)
 			}

@@ -3,6 +3,8 @@
 package syncexec
 
 import (
+	"encoding/base64"
+
 	"github.com/michielvha/stackweaver/backend/internal/executor/outputmask"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 )
@@ -12,7 +14,11 @@ import (
 func newSyncMask(arts *runnercontract.WorkItemArtifacts) *outputmask.Mask {
 	m := &outputmask.Mask{}
 	if c := arts.Clone; c != nil {
-		m.Add(c.Token, c.SSHPrivateKey)
+		m.AddSecrets(c.Token, c.SSHPrivateKey)
+		if c.Token != "" {
+			// Git servers can repeat the HTTP Basic credential in diagnostics or commit metadata.
+			m.AddSecrets(base64.StdEncoding.EncodeToString([]byte(c.Username + ":" + c.Token)))
+		}
 	}
 	if cmd := arts.Inventory; cmd != nil {
 		m.AddEnv(cmd.Env)

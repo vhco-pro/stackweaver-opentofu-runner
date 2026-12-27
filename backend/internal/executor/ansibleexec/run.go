@@ -58,6 +58,8 @@ type Result struct {
 	// publication that was refused. A job whose play did not end by itself has neither.
 	Artifacts        json.RawMessage
 	ArtifactsDropped int
+	// Recap is the play's last recap line, "" when it wrote none.
+	Recap string
 }
 
 // maxPlaybookSnapshotBytes matches the API cap on a compressed playbook archive.
@@ -80,7 +82,7 @@ func Execute(ctx context.Context, c *executor.Client, job Job, opts Options) Res
 		res = run(ctx, c, job, &arts, mask, opts)
 	}
 	res.ErrorMessage = mask.Lines(res.ErrorMessage)
-	req := runnercontract.JobCompleteRequest{Status: res.Status, ErrorMessage: res.ErrorMessage, TimedOut: res.TimedOut, Artifacts: res.Artifacts, ArtifactsDropped: res.ArtifactsDropped}
+	req := runnercontract.JobCompleteRequest{Status: res.Status, ErrorMessage: res.ErrorMessage, TimedOut: res.TimedOut, Artifacts: res.Artifacts, ArtifactsDropped: res.ArtifactsDropped, Recap: res.Recap}
 	if res.TimedOut {
 		req.TimeoutPhase = runnercontract.TimeoutPhasePlay
 	}
@@ -438,6 +440,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	}
 	stderr := executor.NewTail(executor.MaxReportedOutput)
 	stdoutW := &streamWriter{client: c, jobID: job.ID, stream: "stdout", mask: mask}
+	defer func() { ended.Recap = stdoutW.lastRecap() }()
 	stderrW := &streamWriter{client: c, jobID: job.ID, stream: "stderr", mask: mask, tail: stderr}
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stderrW
@@ -691,6 +694,8 @@ type streamWriter struct {
 	lines executor.LineSplitter
 	// artifacts is what the output callback said last about a publication of the play.
 	artifacts string
+	// recap is the last recap line of the output, as it was sent.
+	recap string
 	// sshpassMissing is true once the output callback said that a task failed for want of sshpass.
 	sshpassMissing bool
 }
@@ -699,6 +704,12 @@ func (w *streamWriter) artifactsResult() string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.artifacts
+}
+
+func (w *streamWriter) lastRecap() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.recap
 }
 
 func (w *streamWriter) reportedMissingSSHPass() bool {
@@ -736,6 +747,9 @@ func (w *streamWriter) send(line string) {
 			return
 		}
 		line = w.mask.Line(line)
+		if isRecap(line) {
+			w.recap = line
+		}
 	} else {
 		line, w.rests = w.mask.StderrLine(line, w.rests)
 		_, _ = w.tail.Write([]byte(line))
@@ -745,6 +759,17 @@ func (w *streamWriter) send(line string) {
 	if err := w.client.Output(ctx, w.jobID, runnercontract.JobOutputRequest{Output: line, Stream: w.stream}); err != nil {
 		logger.Debugf("Failed to stream output of job %s: %v", w.jobID, err)
 	}
+}
+
+// isRecap reports whether a line is the output callback's event with the totals of the hosts.
+func isRecap(line string) bool {
+	if !strings.HasPrefix(line, "{") || !strings.Contains(line, "v2_playbook_on_stats") {
+		return false
+	}
+	var event struct {
+		Event string `json:"_event"`
+	}
+	return json.Unmarshal([]byte(line), &event) == nil && event.Event == "v2_playbook_on_stats"
 }
 
 // exitFailure is the failure of an ansible-playbook that exited non-zero: its exit code, then what

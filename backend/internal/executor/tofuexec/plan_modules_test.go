@@ -37,11 +37,11 @@ func TestModulesArchiveRoundTrip(t *testing.T) {
 		"m/main.tf":       `output "v" { value = 1 }`,
 		"m/nested/var.tf": `variable "x" {}`,
 	})
-	first, err := archiveModules(data)
+	first, err := archiveModules(data, nil)
 	if err != nil || first == nil {
 		t.Fatalf("archive = %v, %v", first, err)
 	}
-	second, _ := archiveModules(data)
+	second, _ := archiveModules(data, nil)
 	if !bytes.Equal(first, second) {
 		t.Fatal("archiving the same modules twice gave different bytes")
 	}
@@ -53,7 +53,7 @@ func TestModulesArchiveRoundTrip(t *testing.T) {
 	if err != nil || string(got) != `variable "x" {}` {
 		t.Fatalf("restored file = %q, %v", got, err)
 	}
-	if none, err := archiveModules(t.TempDir()); err != nil || none != nil {
+	if none, err := archiveModules(t.TempDir(), nil); err != nil || none != nil {
 		t.Fatalf("a configuration without modules archived %d bytes, %v", len(none), err)
 	}
 }
@@ -155,7 +155,7 @@ func (f *fakeFetch) fetch(_ context.Context, ref runnercontract.BlobRef, validat
 func TestRestorePlanModules(t *testing.T) {
 	data := t.TempDir()
 	writeTree(t, filepath.Join(data, "modules"), map[string]string{"modules.json": "{}", "m/main.tf": "x"})
-	archive, err := archiveModules(data)
+	archive, err := archiveModules(data, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

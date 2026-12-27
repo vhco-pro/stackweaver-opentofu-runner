@@ -32,13 +32,15 @@ const failOnUnparsedSource = "ANSIBLE_INVENTORY_ANY_UNPARSED_IS_FAILED=true"
 // executable inventory file as a program. auto still finds the plugin a configuration names.
 const enabledInventoryPlugins = "ANSIBLE_INVENTORY_ENABLED=host_list,auto,yaml,ini,toml"
 
+// Keep verbose diagnostics off the JSON stream that RunAnsibleInventory decodes.
+const verboseToStderr = "ANSIBLE_VERBOSE_TO_STDERR=true"
+
 // InventoryCommandEnv is the environment for an ansible-inventory run whose output will be
 // reconciled into the database: base (ansible.InheritedEnv, never the launcher's whole
-// environment), then the credentials of the source being synced, then enabledInventoryPlugins and
-// failOnUnparsedSource. The order matters, because os/exec keeps the last value of a duplicated key:
-// neither a variable set on the launcher nor one a credential carries can undo either setting.
+// environment), then the source credentials, then the executor's settings. os/exec keeps the
+// last value of a duplicated key, so neither the launcher nor a credential can override them.
 func InventoryCommandEnv(base, credentials []string) []string {
-	return slices.Concat(base, credentials, []string{enabledInventoryPlugins, failOnUnparsedSource})
+	return slices.Concat(base, credentials, []string{enabledInventoryPlugins, verboseToStderr, failOnUnparsedSource})
 }
 
 // RunAnsibleInventory runs ansible-inventory with args and returns the inventory it printed. The

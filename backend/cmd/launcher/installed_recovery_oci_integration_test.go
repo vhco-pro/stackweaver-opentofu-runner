@@ -136,7 +136,7 @@ func testInstalledOCIRecoveryScope(t *testing.T, cfg ociRecoveryConfig, siblingC
 	}
 	environment := []string{"PATH=/usr/bin:/bin", "HOME=" + working, "TF_IN_AUTOMATION=1"}
 	var output bytes.Buffer
-	if err := scope.Init(t.Context(), working, environment, &output, &output); err != nil {
+	if err := scope.Init(t.Context(), working, environment, false, &output, &output); err != nil {
 		t.Fatalf("installed init: %v\n%s", err, output.String())
 	}
 	buildPlan := func(args ...string) {

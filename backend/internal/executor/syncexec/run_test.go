@@ -10,6 +10,7 @@ package syncexec
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net"
@@ -24,7 +25,9 @@ import (
 	"testing"
 
 	"github.com/michielvha/stackweaver/backend/internal/executor"
+	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/runnercontract"
+	"github.com/michielvha/stackweaver/core/services/vcs/gitfixture"
 )
 
 type fakeAPI struct {
@@ -101,6 +104,116 @@ func TestExecute_PlaybookSnapshot(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(root); len(entries) != 0 {
 		t.Errorf("the work root still holds %d entries after the work item", len(entries))
+	}
+}
+
+func TestExecute_GenericGitPlaybookSnapshotOmitsCredentialFromCommitDetails(t *testing.T) {
+	const token = "fixture-playbook-token"
+	server := gitfixture.NewHTTPS(t)
+	server.Protect("git", token)
+	repo := gitfixture.NewRepo(t, server.Root, "plays.git")
+	repo.Commit(map[string]*string{"site.yml": text("- hosts: all\n")})
+	api := &fakeAPI{arts: runnercontract.WorkItemArtifacts{
+		ContractVersion: runnercontract.Version, JobID: "wi-snap", Kind: models.WorkItemPlaybookSnapshot, PlaybookPath: "site.yml",
+		Clone: &runnercontract.CloneSource{
+			URL: server.Address + "/plays.git", Branch: "main", Username: "git", Token: token,
+			CheckAddress: true, PrivateHost: true, CACertificate: server.CA,
+		},
+	}}
+	client := executor.NewClient(api.serve(t).URL, "job-token", "runner")
+	for _, tt := range []struct {
+		name, subject, author string
+	}{
+		{"within the limits", "Update playbook " + token, token},
+		{"across the limits", strings.Repeat("x", 490) + token, strings.Repeat("x", 245) + token},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			repo.Git("commit", "--allow-empty", "--author="+tt.author+" <ada@example.test>", "-qm", tt.subject)
+			repo.Git("push", "origin", "main")
+			commit := repo.Git("rev-parse", "HEAD")
+			res := Execute(t.Context(), client, "wi-snap", Options{WorkRoot: t.TempDir()})
+			if res.Status != "completed" || api.complete == nil || api.complete.WorkResult == nil || api.commit != commit {
+				t.Fatal("the playbook snapshot did not complete at the expected commit")
+			}
+			result := api.complete.WorkResult
+			if result.CommitSubject != "" || result.CommitAuthor != "" {
+				t.Errorf("the completion retained a subject of %d and an author of %d bytes from credential-bearing metadata",
+					len(result.CommitSubject), len(result.CommitAuthor))
+			}
+			if strings.Contains(api.output.String(), token) {
+				t.Error("the capture log contains the token")
+			}
+		})
+	}
+}
+
+func TestExecute_GenericGitPlaybookSnapshotMasksShortTokenInLog(t *testing.T) {
+	const token = "qZ"
+	const repository = "plays-" + token + ".git"
+	server := gitfixture.NewHTTPS(t)
+	server.Protect("git", token)
+	repo := gitfixture.NewRepo(t, server.Root, repository)
+	commit := repo.Commit(map[string]*string{"site.yml": text("- hosts: all\n")})
+	api := &fakeAPI{arts: runnercontract.WorkItemArtifacts{
+		ContractVersion: runnercontract.Version, JobID: "wi-snap", Kind: models.WorkItemPlaybookSnapshot, PlaybookPath: "site.yml",
+		Clone: &runnercontract.CloneSource{
+			URL: server.Address + "/" + repository, Branch: "main", Username: "git", Token: token,
+			CheckAddress: true, PrivateHost: true, CACertificate: server.CA,
+		},
+	}}
+	res := Execute(t.Context(), executor.NewClient(api.serve(t).URL, "job-token", "runner"), "wi-snap", Options{WorkRoot: t.TempDir()})
+	if res.Status != "completed" || api.commit != commit {
+		t.Fatal("the authenticated capture did not complete at the expected commit")
+	}
+	output := api.output.String()
+	if strings.Contains(output, token) {
+		t.Error("the capture log contains the short token")
+	}
+	if !strings.Contains(output, "Cloning ") || !strings.Contains(output, "Captured site.yml") {
+		t.Error("the capture log omits the clone or capture record")
+	}
+}
+
+func TestExecute_GenericGitRedactsBasicAuthInLogAndCommitDetails(t *testing.T) {
+	const username, token = "git", "fixture-basic-auth-token"
+	wireCredential := base64.StdEncoding.EncodeToString([]byte(username + ":" + token))
+	server := gitfixture.NewHTTPS(t)
+	server.Protect(username, token)
+	repo := gitfixture.NewRepo(t, server.Root, "plays.git")
+	repo.Commit(map[string]*string{"site.yml": text("- hosts: all\n")})
+	repo.Git("commit", "--allow-empty", "--author="+wireCredential+" <ada@example.test>", "-qm", "Update playbook "+wireCredential)
+	repo.Git("push", "origin", "main")
+	commit := repo.Git("rev-parse", "HEAD")
+	api := &fakeAPI{arts: runnercontract.WorkItemArtifacts{
+		ContractVersion: runnercontract.Version, JobID: "wi-snap", Kind: models.WorkItemPlaybookSnapshot, PlaybookPath: "site.yml",
+		Clone: &runnercontract.CloneSource{
+			URL: server.Address + "/plays.git", Branch: "main", Username: username, Token: token,
+			CheckAddress: true, PrivateHost: true, CACertificate: server.CA,
+		},
+	}}
+	client := executor.NewClient(api.serve(t).URL, "job-token", "runner")
+	res := Execute(t.Context(), client, "wi-snap", Options{WorkRoot: t.TempDir()})
+	if res.Status != "completed" || api.complete == nil || api.complete.WorkResult == nil || api.commit != commit {
+		t.Fatal("the authenticated capture did not complete at the expected commit")
+	}
+	result := api.complete.WorkResult
+	if result.CommitSubject != "" || result.CommitAuthor != "" {
+		t.Error("the completion includes the HTTP authorization credential")
+	}
+
+	server.Before(func(w http.ResponseWriter, r *http.Request) bool {
+		if authorization := r.Header.Get("Authorization"); authorization != "" {
+			http.Error(w, "fixture echoed "+authorization, http.StatusForbidden)
+			return true
+		}
+		return false
+	})
+	res = Execute(t.Context(), client, "wi-snap", Options{WorkRoot: t.TempDir()})
+	if res.Status != "failed" || !strings.Contains(api.output.String(), "fixture echoed Basic ") {
+		t.Fatal("Git did not report the fixture's response to the authenticated request")
+	}
+	if strings.Contains(api.output.String(), wireCredential) || strings.Contains(res.ErrorMessage, wireCredential) {
+		t.Error("the failed capture exposed the HTTP authorization credential")
 	}
 }
 

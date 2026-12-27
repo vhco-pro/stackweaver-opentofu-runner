@@ -34,6 +34,7 @@ var capabilities = []string{
 	runnercontract.CapabilityJobToken,
 	runnercontract.CapabilityWorkItems,
 	runnercontract.CapabilityClaimRecovery,
+	runnercontract.CapabilityProviderLockReadonly,
 }
 
 // Backoff is the retry schedule for calls that must eventually succeed: registration and

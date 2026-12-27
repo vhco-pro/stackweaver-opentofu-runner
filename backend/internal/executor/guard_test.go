@@ -71,17 +71,25 @@ func TestPreflightRefusesRoot(t *testing.T) {
 	geteuid = func() int { return 0 }
 	t.Cleanup(func() { geteuid = os.Geteuid })
 	var completed runnercontract.JobCompleteRequest
+	var output runnercontract.JobOutputRequest
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/complete") {
 			_ = json.NewDecoder(r.Body).Decode(&completed)
 		}
+		if strings.HasSuffix(r.URL.Path, "/output") {
+			_ = json.NewDecoder(r.Body).Decode(&output)
+		}
 		_, _ = io.WriteString(w, `{}`)
 	}))
 	t.Cleanup(srv.Close)
-	if NewClient(srv.URL, "token", "runner-1").Preflight(t.Context(), "job-1", "stdout") {
+	if NewClient(srv.URL, "token", "runner-1").Preflight(t.Context(), "run-1", "apply") {
 		t.Error("Preflight let a job run as root")
 	}
 	if completed.Status != "failed" || !strings.Contains(completed.ErrorMessage, "root") {
 		t.Errorf("reported %q %q, want it failed because it runs as root", completed.Status, completed.ErrorMessage)
+	}
+	lines := strings.SplitN(output.Output, "\n", 4)
+	if output.Stream != "apply" || len(lines) != 4 || lines[3] != "Stackweaver: refusing this job: "+completed.ErrorMessage+"\n" {
+		t.Errorf("apply log = %q, want the refusal after three header lines", output.Output)
 	}
 }

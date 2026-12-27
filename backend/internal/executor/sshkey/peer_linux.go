@@ -2,7 +2,7 @@
 
 //go:build linux
 
-package gitbroker
+package sshkey
 
 import (
 	"fmt"
@@ -14,10 +14,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// descendsFrom reports whether the peer of conn, read with SO_PEERCRED, is root or one of its
+// DescendsFrom reports whether the peer of conn, read with SO_PEERCRED, is root or one of its
 // descendants. A concurrent job on the same launcher runs under another executor, so its helpers are
 // refused even though they share the user.
-func descendsFrom(conn *net.UnixConn, root int) error {
+func DescendsFrom(conn *net.UnixConn, root int) error {
 	raw, err := conn.SyscallConn()
 	if err != nil {
 		return err
@@ -52,7 +52,7 @@ func descends(pid, root int, parent func(int) (int, error)) error {
 		}
 		pid = next
 	}
-	return errNotDescendant
+	return ErrNotDescendant
 }
 
 func parentOf(pid int) (int, error) {
