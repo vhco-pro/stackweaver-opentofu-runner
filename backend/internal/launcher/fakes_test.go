@@ -26,6 +26,7 @@ type fakeAPI struct {
 	// response lost on the way back would; inventoryReports counts every inventory taken in.
 	failHeartbeats   int
 	inventoryReports int
+	inventoryAges    []*time.Duration
 	capabilities     []string
 	offers           []runnercontract.PendingJob  // offered once each
 	activeClaims     []runnercontract.ActiveClaim // complete startup inventory, empty by default
@@ -131,6 +132,7 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if req.Inventory != nil {
 			f.inventory = req.Inventory
 			f.inventoryReports++
+			f.inventoryAges = append(f.inventoryAges, req.InventoryAge)
 		}
 		if f.failHeartbeats > 0 && req.Inventory != nil {
 			f.failHeartbeats--

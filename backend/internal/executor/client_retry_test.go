@@ -156,6 +156,33 @@ func TestClient_SendsAgainThroughAnUpgrade(t *testing.T) {
 	}
 }
 
+func TestClient_DoesNotReplayAnInterruptedSnapshot(t *testing.T) {
+	fastRetry(t)
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		if _, err := io.CopyN(io.Discard, r.Body, 1); err != nil {
+			t.Errorf("reading the first byte of the snapshot: %v", err)
+		}
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	client := NewClient(server.URL, "job-token", "runner-1")
+	if err := client.UploadSnapshot(ctx, "wi-1", "commit-1", runnercontract.CaptureManifest{}, make([]byte, 4<<20)); err == nil {
+		t.Error("the client reported success after the connection was interrupted")
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Errorf("the client attempted the upload %d times, want one", got)
+	}
+}
+
 func TestClient_AFinalAnswerIsNotSentAgain(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

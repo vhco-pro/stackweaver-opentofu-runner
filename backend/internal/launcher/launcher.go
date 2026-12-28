@@ -209,7 +209,7 @@ type Launcher struct {
 	// it was last read; inventory is what was read and not reported yet.
 	collecting    atomic.Bool
 	lastInventory time.Time
-	inventory     atomic.Pointer[[]runnercontract.InventoryEntry]
+	inventory     atomic.Pointer[inventorySnapshot]
 	// gate holds work back while the driver cannot place any.
 	gate placementGate
 	// ensured is closed once the objects the API last asked for are created or refused.
@@ -549,20 +549,20 @@ func (l *Launcher) loop(ctx context.Context) {
 		if state.CurrentJobs > 0 {
 			state.Status = "busy"
 		}
-		state.Inventory = l.inventoryDue(ctx)
+		inventory := l.inventoryDue(ctx)
 		listed, claimed := l.listed.Swap(nil), false
 		var resp runnercontract.HeartbeatResponse
 		var err error
 		if free > 0 {
-			resp, err = l.poller.Poll(ctx, state)
+			resp, err = l.poller.Poll(ctx, state, inventory)
 		} else {
 			// Full, or waiting for the API: a plain heartbeat keeps the runner online, then wait
 			// for a job to end or the next beat.
-			resp, err = l.client.Heartbeat(ctx, state, 0)
+			resp, err = l.client.Heartbeat(ctx, state, 0, inventory)
 		}
-		if err != nil && state.Inventory != nil {
+		if err != nil && inventory != nil {
 			// Not reported: the next heartbeat carries it, unless a newer one was read.
-			l.inventory.CompareAndSwap(nil, &state.Inventory)
+			l.inventory.CompareAndSwap(nil, inventory)
 		}
 		if err == nil {
 			l.lastBeat.Store(time.Now().UnixNano())
@@ -826,7 +826,7 @@ func (l *Launcher) drain(ctx context.Context) error {
 			waiting = false
 		case <-ticker.C:
 			beatCtx, cancel := context.WithDeadline(bg, deadline)
-			_, _ = l.client.Heartbeat(beatCtx, runnercontract.HeartbeatRequest{Status: "busy", CurrentJobs: l.running()}, 0)
+			_, _ = l.client.Heartbeat(beatCtx, runnercontract.HeartbeatRequest{Status: "busy", CurrentJobs: l.running()}, 0, nil)
 			cancel()
 		case <-time.After(time.Until(deadline)):
 			l.stopAll(bg)
@@ -855,7 +855,7 @@ func (l *Launcher) awaitStopped(ctx context.Context, finished <-chan struct{}, b
 			sent := make(chan struct{})
 			go func() {
 				defer close(sent)
-				_, _ = l.client.Heartbeat(beatCtx, runnercontract.HeartbeatRequest{Status: "busy", CurrentJobs: l.running()}, 0)
+				_, _ = l.client.Heartbeat(beatCtx, runnercontract.HeartbeatRequest{Status: "busy", CurrentJobs: l.running()}, 0, nil)
 			}()
 			// The exit is not held behind a heartbeat in flight; that heartbeat is abandoned.
 			select {
@@ -902,9 +902,14 @@ func besideLoop(f func()) {
 	}
 }
 
+type inventorySnapshot struct {
+	startedAt time.Time
+	entries   []runnercontract.InventoryEntry
+}
+
 // inventoryDue returns the job namespace's inventory when a report is due, else nil. One that took
 // longer than the loop waits is returned by a later call.
-func (l *Launcher) inventoryDue(ctx context.Context) []runnercontract.InventoryEntry {
+func (l *Launcher) inventoryDue(ctx context.Context) *inventorySnapshot {
 	om, ok := l.driver.(ObjectManager)
 	if !ok {
 		return nil
@@ -919,13 +924,11 @@ func (l *Launcher) inventoryDue(ctx context.Context) []runnercontract.InventoryE
 			})
 		}
 	}
-	if inv := l.inventory.Swap(nil); inv != nil {
-		return *inv
-	}
-	return nil
+	return l.inventory.Swap(nil)
 }
 
 func (l *Launcher) collectInventory(ctx context.Context, om ObjectManager) {
+	startedAt := time.Now()
 	inv, err := om.Inventory(ctx)
 	if err != nil {
 		l.client.logf("Reading the job namespace's inventory: %v", err)
@@ -936,7 +939,7 @@ func (l *Launcher) collectInventory(ctx context.Context, om ObjectManager) {
 	if inv == nil {
 		inv = []runnercontract.InventoryEntry{}
 	}
-	l.inventory.Store(&inv)
+	l.inventory.Store(&inventorySnapshot{startedAt: startedAt, entries: inv})
 }
 
 // ensureObjects creates the objects the API asked for; the driver's pre-write check leaves any

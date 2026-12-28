@@ -14,7 +14,7 @@ require (
 	github.com/hashicorp/jsonapi v1.4.3-0.20250220162346-81a76b606f3e
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/michielvha/logger v0.1.2
-	github.com/michielvha/stackweaver/core v0.692.0
+	github.com/michielvha/stackweaver/core v0.693.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
 	github.com/prometheus/common v0.72.0

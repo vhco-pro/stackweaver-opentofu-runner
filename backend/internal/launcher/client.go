@@ -240,9 +240,13 @@ func (c *Client) logRetry(what string) func(int, error) {
 // request until an offer exists or wait elapses (the long poll, AC70); the call's own deadline is
 // a little longer than wait, so a cut connection surfaces as an error the caller answers by
 // polling again.
-func (c *Client) Heartbeat(ctx context.Context, req runnercontract.HeartbeatRequest, wait time.Duration) (runnercontract.HeartbeatResponse, error) {
+func (c *Client) Heartbeat(ctx context.Context, req runnercontract.HeartbeatRequest, wait time.Duration, inventory *inventorySnapshot) (runnercontract.HeartbeatResponse, error) {
 	req.RunnerID = c.RunnerID()
 	req.WaitSeconds = int(wait / time.Second)
+	if inventory != nil {
+		req.Inventory = inventory.entries
+		req.InventoryAge = new(time.Since(inventory.startedAt))
+	}
 	var resp runnercontract.HeartbeatResponse
 	err := c.call(ctx, http.MethodPost, "/api/v2/runner/heartbeat", c.token(), req, &resp, wait+runnercontract.HeartbeatRequestOverhead)
 	return resp, err

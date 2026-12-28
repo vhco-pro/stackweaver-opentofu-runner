@@ -106,6 +106,21 @@ const EnvLimitsReport = "STACKWEAVER_LIMITS_REPORT"
 // driver, which hands it over in memory.
 func (c *Client) SetLimitsReport(report string) { c.limitsReport = report }
 
+var executorTransport = func() *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ExpectContinueTimeout = 5 * time.Second
+	return transport
+}()
+
+// clientTransport is the executor's transport, or the process's default one where that was replaced
+// by something other than a network transport.
+func clientTransport() http.RoundTripper {
+	if _, ok := http.DefaultTransport.(*http.Transport); !ok {
+		return http.DefaultTransport
+	}
+	return executorTransport
+}
+
 // NewClient builds a client for serverURL authenticating with token, the job token of the attempt
 // it executes.
 func NewClient(serverURL, token, runnerID string) *Client {
@@ -113,7 +128,7 @@ func NewClient(serverURL, token, runnerID string) *Client {
 		serverURL: strings.TrimRight(serverURL, "/"),
 		token:     token,
 		runnerID:  runnerID,
-		http:      &http.Client{Timeout: 5 * time.Minute},
+		http:      &http.Client{Transport: clientTransport(), Timeout: 5 * time.Minute},
 	}
 }
 
@@ -669,6 +684,8 @@ func (c *Client) UploadSnapshot(ctx context.Context, jobID, commit string, manif
 		return err
 	}
 	header := http.Header{}
+	// Let the server refuse a busy registry capture before we send the archive.
+	header.Set("Expect", "100-continue")
 	header.Set(runnercontract.HeaderSnapshotManifestSize, strconv.Itoa(len(encoded)))
 	header.Set(runnercontract.HeaderSnapshotCommit, commit)
 	if _, err := c.send(ctx, writeRequest, http.MethodPost, jobPath(jobID, "/snapshot"), "application/gzip", append(data, encoded...), header); err != nil {

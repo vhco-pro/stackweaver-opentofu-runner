@@ -32,7 +32,7 @@ func TestHeartbeatDefaultsMatchTheMonitorRecoveryBound(t *testing.T) {
 			}
 			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}"))}, nil
 		})
-		if _, err := client.Heartbeat(t.Context(), runnercontract.HeartbeatRequest{}, DefaultHeartbeatWait); err != nil {
+		if _, err := client.Heartbeat(t.Context(), runnercontract.HeartbeatRequest{}, DefaultHeartbeatWait, nil); err != nil {
 			t.Fatal(err)
 		}
 		if !called {
@@ -67,7 +67,7 @@ func TestPollRepollsACutConnection(t *testing.T) {
 	p := &Poller{Client: NewClient(srv.URL, "registration"), Wait: 20 * time.Second}
 	p.Client.Log = func(string, ...any) { logged.Add(1) }
 	start := time.Now()
-	resp, err := p.Poll(t.Context(), runnercontract.HeartbeatRequest{Status: "online"})
+	resp, err := p.Poll(t.Context(), runnercontract.HeartbeatRequest{Status: "online"}, nil)
 	if err != nil {
 		t.Fatalf("Poll: %v", err)
 	}
@@ -96,7 +96,7 @@ func TestPollBacksOffAFailingAPI(t *testing.T) {
 	p.Client.backoff = Backoff{Initial: 20 * time.Millisecond, Max: 50 * time.Millisecond}
 	ctx, cancel := contextWithTimeout(t, 400*time.Millisecond)
 	defer cancel()
-	if _, err := p.Poll(ctx, runnercontract.HeartbeatRequest{}); err == nil {
+	if _, err := p.Poll(ctx, runnercontract.HeartbeatRequest{}, nil); err == nil {
 		t.Fatal("Poll returned no error once its context ended")
 	}
 	if n := calls.Load(); n < 3 || n > 40 {
