@@ -149,7 +149,7 @@ func TestInventoryReadIsLoggedOncePerRead(t *testing.T) {
 	l := New(testConfig(api), &objectDriver{fakeDriver: newFakeDriver("kubernetes")})
 	lines := logLines(l)
 
-	if inv := l.inventoryDue(t.Context()); len(inv) != 1 {
+	if inv := l.inventoryDue(t.Context()); inv == nil || len(inv.entries) != 1 {
 		t.Fatalf("first read = %+v, want the one object", inv)
 	}
 	if got := lines(); inventoryReads(got) != 1 {
@@ -260,6 +260,11 @@ func TestSlowClusterHoldsNoHeartbeatBack(t *testing.T) {
 		defer api.mu.Unlock()
 		return len(api.inventory) == 1 && api.inventory[0].Name == "sw-late"
 	})
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if age := api.inventoryAges[0]; age == nil || *age < clusterWait {
+		t.Errorf("late inventory age = %v, want it to include the blocked collection", age)
+	}
 }
 
 // An inventory whose heartbeat fails goes out with the next one. A full launcher sends plain
@@ -278,6 +283,37 @@ func TestInventoryOfAFailedHeartbeatIsKept(t *testing.T) {
 		defer api.mu.Unlock()
 		return api.inventoryReports >= 2
 	})
+}
+
+func TestEmptyInventoryIsSentAndAgesOnResend(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		caps []string
+	}{
+		{name: "long poll", caps: []string{runnercontract.CapabilityJobToken, runnercontract.CapabilityClaimRecovery}},
+		{name: "plain heartbeat"},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			api := newFakeAPI(t, mode.caps...)
+			api.failHeartbeats = 1
+			cfg := testConfig(api)
+			cfg.InventoryInterval = time.Hour
+			l := New(cfg, &listDriver{fakeDriver: newFakeDriver("kubernetes")})
+			l.goos = "linux"
+			runLauncher(t, l)
+			eventually(t, "two heartbeats carrying an empty inventory list", func() bool {
+				api.mu.Lock()
+				defer api.mu.Unlock()
+				return api.inventoryReports == 2 && api.inventory != nil && len(api.inventory) == 0
+			})
+			api.mu.Lock()
+			defer api.mu.Unlock()
+			first, retry := api.inventoryAges[0], api.inventoryAges[1]
+			if first == nil || retry == nil || *first < 0 || *retry <= *first {
+				t.Fatalf("inventory ages = %v, %v, want the age to increase on resend", first, retry)
+			}
+		})
+	}
 }
 
 // A job offered in the answer that asks for the objects it runs with is placed once they exist.

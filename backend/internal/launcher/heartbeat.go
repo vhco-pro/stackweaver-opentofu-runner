@@ -37,10 +37,10 @@ func (p *Poller) wait() time.Duration {
 // sent again: at once after the first failure in a row, since a proxy cutting an idle connection is
 // the common cause, and with the client's backoff after that, so an API that is down is not
 // hammered. Repeated failures are logged; Poll returns an error only when ctx ends.
-func (p *Poller) Poll(ctx context.Context, state runnercontract.HeartbeatRequest) (runnercontract.HeartbeatResponse, error) {
+func (p *Poller) Poll(ctx context.Context, state runnercontract.HeartbeatRequest, inventory *inventorySnapshot) (runnercontract.HeartbeatResponse, error) {
 	wait := p.wait()
 	for failures := 0; ; failures++ {
-		resp, err := p.Client.Heartbeat(ctx, state, wait)
+		resp, err := p.Client.Heartbeat(ctx, state, wait, inventory)
 		if err == nil {
 			return resp, nil
 		}

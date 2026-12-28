@@ -154,6 +154,7 @@ func TestSSH_RealClone(t *testing.T) {
 func TestSSH_OnlyTheCloneUsesTheKey(t *testing.T) {
 	// Use a short root so the test can inspect the socket inside the job directory.
 	t.Setenv("TMPDIR", "/tmp")
+	t.Setenv("GOTMPDIR", "/tmp") // t.TempDir prefers it to TMPDIR
 	closed(t)
 	server := gitfixture.NewSSH(t)
 	src, _ := sshSource(t, server)

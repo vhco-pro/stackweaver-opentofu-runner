@@ -312,7 +312,7 @@ func (p *linuxMutation) signPreparation() error {
 
 func (p *linuxMutation) applyArguments(secrets *executor.SecretDir, receipt runnercontract.MutationAdmissionReceipt) ([]string, error) {
 	path, err := writeTFVars(secrets, &runnercontract.TofuArtifacts{
-		Variables: receipt.Variables, VariablesHCL: receipt.VariablesHCL,
+		Variables: receipt.Variables, VariablesHCL: receipt.VariablesHCL, RunVariableKeys: receipt.RunVariableKeys,
 	})
 	if err != nil {
 		return nil, err
@@ -322,7 +322,7 @@ func (p *linuxMutation) applyArguments(secrets *executor.SecretDir, receipt runn
 			return nil, fmt.Errorf("granting the engine access to its variable file: %w", err)
 		}
 	}
-	args, _, _ := phaseArgs(p.proof.RunType, p.plan, path)
+	args, _, _ := phaseArgs(p.proof.RunType, p.plan, path, nil)
 	return append([]string{args[0], "-json"}, args[1:]...), nil
 }
 

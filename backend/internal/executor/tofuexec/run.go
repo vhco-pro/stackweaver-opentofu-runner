@@ -76,7 +76,7 @@ type Result struct {
 // and reports the completion, and returns what it reported.
 func Execute(ctx context.Context, c *executor.Client, job Job, opts Options) Result {
 	var arts runnercontract.TofuArtifacts
-	_, isPlan, _ := phaseArgs(job.RunType, "", "")
+	_, isPlan, _ := phaseArgs(job.RunType, "", "", nil)
 	guarded := !isPlan && opts.MutationSupervisor != nil
 	var err error
 	if guarded {
@@ -86,15 +86,15 @@ func Execute(ctx context.Context, c *executor.Client, job Job, opts Options) Res
 	}
 	if err != nil {
 		if errors.Is(err, runnercontract.ErrUnknownVersion) {
-			_, _, phase := phaseArgs(job.RunType, "", "")
+			_, _, phase := phaseArgs(job.RunType, "", "", nil)
 			c.ReportRefusal(ctx, job.ID, phase, err)
 		}
 		res := Result{Status: "failed", ExitCode: 1, Err: err, Output: fmt.Sprintf("Failed to download artifacts: %v", err)}
-		complete(ctx, c, job, res, "")
+		complete(ctx, c, job, res, "", false)
 		return res
 	}
 	job.lock = &providerLockCheck{assignment: arts.ProviderLock, log: func(line string) {
-		_, _, phase := phaseArgs(job.RunType, "", "")
+		_, _, phase := phaseArgs(job.RunType, "", "", nil)
 		writeLogLine(ctx, c, job.ID, phase, line+"\n", io.Discard)
 	}}
 	if job.lock.readonly() {
@@ -109,16 +109,16 @@ func Execute(ctx context.Context, c *executor.Client, job Job, opts Options) Res
 			job.cache = newCacheUse(c, opts.CacheDir, arts.Cache, "", opts.CacheRemoteExhausted)
 		}
 		res := runPreparedMutation(ctx, c, job, &arts, opts.MutationSupervisor)
-		complete(ctx, c, job, res, "")
+		complete(ctx, c, job, res, "", false)
 		return res
 	}
 	res, planJSON := run(ctx, c, job, &arts, opts)
-	complete(ctx, c, job, res, planJSON)
+	complete(ctx, c, job, res, planJSON, arts.PlanOptions != nil && arts.PlanOptions.RefreshOnly)
 	return res
 }
 
 // complete reports a phase's result, with the plan's resource counts after a successful plan.
-func complete(ctx context.Context, c *executor.Client, job Job, res Result, planJSON string) {
+func complete(ctx context.Context, c *executor.Client, job Job, res Result, planJSON string, refreshOnly bool) {
 	req := runnercontract.JobCompleteRequest{Status: res.Status, ExitCode: res.ExitCode, Output: res.Output}
 	if job.lock != nil {
 		req.ProviderLock = job.lock.observation
@@ -137,7 +137,7 @@ func complete(ctx context.Context, c *executor.Client, job Job, res Result, plan
 		req.ErrorMessage = msg
 	}
 	if planJSON != "" && res.Status == "completed" {
-		meta := parsePlanJSON(planJSON)
+		meta := parsePlanJSON(planJSON, refreshOnly)
 		req.ResourceAdditions = meta.Additions
 		req.ResourceChanges = meta.Changes
 		req.ResourceDestructions = meta.Destructions
@@ -222,14 +222,16 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	}
 
 	// The saved plan holds ordinary inputs. Apply needs fresh values for ephemeral inputs only.
-	_, isPlan, _ := phaseArgs(job.RunType, "", "")
+	_, isPlan, _ := phaseArgs(job.RunType, "", "", nil)
 	inputs := arts
 	if !isPlan && len(arts.Variables) != 0 {
 		names, err := ephemeralVariables(terraformDir)
 		if err != nil {
 			return failed("", err)
 		}
-		inputs = &runnercontract.TofuArtifacts{Variables: map[string]string{}, VariablesHCL: arts.VariablesHCL}
+		inputs = &runnercontract.TofuArtifacts{
+			Variables: map[string]string{}, VariablesHCL: arts.VariablesHCL, RunVariableKeys: arts.RunVariableKeys,
+		}
 		for _, name := range names {
 			if value, ok := arts.Variables[name]; ok {
 				inputs.Variables[name] = value
@@ -255,7 +257,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 			}
 		}
 	}
-	args, isPlan, logPhase := phaseArgs(job.RunType, planPath, varFile)
+	args, isPlan, logPhase := phaseArgs(job.RunType, planPath, varFile, arts.PlanOptions)
 	stdout, stderr := io.Writer(os.Stdout), io.Writer(os.Stderr)
 	if opts.Console != nil {
 		stdout, stderr = opts.Console, opts.Console
@@ -488,9 +490,23 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 
 // phaseArgs maps an offer's run type to the OpenTofu command. Destroy runs follow the same
 // two-phase flow as plan-and-apply: the plan phase saves its plan, the apply phase applies it.
-func phaseArgs(runType, planPath, varFile string) (args []string, isPlan bool, logPhase string) {
+func phaseArgs(runType, planPath, varFile string, options *runnercontract.TofuPlanOptions) (args []string, isPlan bool, logPhase string) {
 	plan := func(extra ...string) []string {
 		a := append([]string{"plan"}, extra...)
+		if options != nil {
+			for _, target := range options.TargetAddrs {
+				a = append(a, "-target="+target)
+			}
+			for _, replacement := range options.ReplaceAddrs {
+				a = append(a, "-replace="+replacement)
+			}
+			if options.RefreshOnly {
+				a = append(a, "-refresh-only")
+			}
+			if options.SkipRefresh {
+				a = append(a, "-refresh=false")
+			}
+		}
 		a = append(a, "-no-color", "-input=false", "-out="+planPath)
 		if varFile != "" {
 			a = append(a, "-var-file="+varFile)
@@ -568,7 +584,11 @@ func writeTFVars(secrets *executor.SecretDir, arts *runnercontract.TofuArtifacts
 		value := arts.Variables[key]
 		b.WriteString(key + " = ")
 		if hcl[key] {
-			if err := tofu.CheckExpression(value); err != nil {
+			if slices.Contains(arts.RunVariableKeys, key) {
+				if err := tofu.CheckRunExpression(value); err != nil {
+					return "", fmt.Errorf("checking the HCL expression for run variable %s: %w", key, err)
+				}
+			} else if err := tofu.CheckExpression(value); err != nil {
 				return "", fmt.Errorf("the value of Terraform variable %s is marked HCL: %w; correct the value, or unmark it to pass it as text", key, err)
 			}
 			// In parentheses a line break is space, as it is to the check above, so an

@@ -245,7 +245,7 @@ func TestProviderLockEngineGuarded(t *testing.T) {
 				}
 				defer vault.Close()
 				defer func() { _ = secrets.Shred() }()
-				args, _, _ := phaseArgs("apply", p.plan, "")
+				args, _, _ := phaseArgs("apply", p.plan, "", nil)
 				var output bytes.Buffer
 				if err := scope.Run(t.Context(), p.dir, args, env, &output, &output); err != nil {
 					t.Fatalf("applying the saved plan: %v\n%s", err, output.String())

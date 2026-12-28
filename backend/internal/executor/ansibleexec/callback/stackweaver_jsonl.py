@@ -54,6 +54,11 @@ _NO_LOG_MARKER = "_ansible_no_log"
 _MAX_PUBLISHED = 8 * 64 * 1024
 
 
+def _is_host_name(name):
+    """Whether a host can have the name: at most 253 characters, no line break and no brace."""
+    return len(name) <= 253 and not any(c in "\r\n{}" for c in name)
+
+
 def _now():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
@@ -315,13 +320,22 @@ class CallbackModule(CallbackBase):
         self._play = None
         self._task = None
         self._per_host = {}
+        self._invalid_hosts = {}
         self._lockstep = True
         # Taken out of the environment: what a play that this one starts publishes is not the job's.
         self._artifacts_file = os.environ.pop("STACKWEAVER_ARTIFACTS_FILE", None)
+        # The same for the reader of this play's inventory, which was read before the callback was loaded.
+        os.environ.pop("ANSIBLE_INVENTORY_ENABLED", None)
         self._sshpass_told = False
         self._missing_sshpass = _MissingSSHPass()
         if _HOST_KEYS_REQUIRED:
             _require_host_keys(self._display)
+
+    def _host_name(self, name):
+        """name, or for one no host can have a label of its own, so that the recap still counts each host."""
+        if _is_host_name(name):
+            return name
+        return self._invalid_hosts.setdefault(name, "(invalid host name %d)" % (len(self._invalid_hosts) + 1))
 
     def _emit(self, event, doc):
         doc["_event"] = event
@@ -372,9 +386,11 @@ class CallbackModule(CallbackBase):
         outcome = dict(result._result)
         if _published_unlogged(outcome):
             outcome = {key: outcome[key] for key in ("changed", "failed", "skipped") if key in outcome}
+        if not _is_host_name(host.get_name()):  # only how the task ended
+            outcome = {key: outcome[key] for key in ("changed", "failed", "skipped", "unreachable") if key in outcome}
         outcome.update(flags)
         outcome["action"] = task.action
-        doc["hosts"] = {host.get_name(): outcome}
+        doc["hosts"] = {self._host_name(host.get_name()): outcome}
         self._emit(event, doc)
 
     def v2_runner_on_ok(self, result):
@@ -402,7 +418,7 @@ class CallbackModule(CallbackBase):
     def v2_playbook_on_stats(self, stats):
         summary = {}
         for name in sorted(stats.processed.keys()):
-            summary[name] = stats.summarize(name)
+            summary[self._host_name(name)] = stats.summarize(name)
         self._publish(stats)
         self._emit("v2_playbook_on_stats", {"stats": summary, "custom_stats": {}, "global_custom_stats": {}})
 

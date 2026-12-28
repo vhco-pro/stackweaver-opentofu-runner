@@ -10,6 +10,7 @@ import (
 
 	"github.com/michielvha/logger"
 	"github.com/michielvha/stackweaver/backend/internal/executor"
+	"github.com/michielvha/stackweaver/core/models"
 )
 
 // ExtractTarGz unpacks a run's configuration tarball into destDir with the executor's shared,
@@ -51,7 +52,7 @@ type planMetadata struct {
 }
 
 // parsePlanJSON extracts resource and output change counts from terraform show -json output
-func parsePlanJSON(planJSON string) planMetadata {
+func parsePlanJSON(planJSON string, refreshOnly bool) planMetadata {
 	var plan map[string]interface{}
 	if err := json.Unmarshal([]byte(planJSON), &plan); err != nil {
 		logger.Warnf("Failed to parse plan JSON: %v", err)
@@ -61,7 +62,7 @@ func parsePlanJSON(planJSON string) planMetadata {
 	meta := planMetadata{}
 
 	// Count resource changes
-	if resourceChanges, ok := plan["resource_changes"].([]interface{}); ok {
+	if resourceChanges, ok := plan["resource_changes"].([]interface{}); ok && !refreshOnly {
 		for _, rc := range resourceChanges {
 			change, ok := rc.(map[string]interface{})
 			if !ok {
@@ -112,6 +113,10 @@ func parsePlanJSON(planJSON string) planMetadata {
 		}
 	}
 
+	if refreshOnly {
+		meta.HasChanges = models.PlanOutput(plan).RefreshOnlyIndicatesChanges()
+		return meta
+	}
 	meta.HasChanges = meta.Additions > 0 || meta.Changes > 0 || meta.Destructions > 0 || meta.OutputChanges > 0
 	return meta
 }

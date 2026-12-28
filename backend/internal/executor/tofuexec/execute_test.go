@@ -100,6 +100,7 @@ exit 0
 
 // fakeTofuAPI is the slice of the runner control plane an OpenTofu job touches.
 type fakeTofuAPI struct {
+	admissionInputs       *runnercontract.MutationAdmissionReceipt
 	checkpointUploaded    bool
 	checkpointKey         ed25519.PublicKey
 	checkpointHold        string
@@ -150,12 +151,14 @@ func (f *fakeTofuAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		f.checkpointHold = proof.HoldID
 		f.checkpointPreparation = sum(request.Preparation)
+		receipt := runnercontract.MutationAdmissionReceipt{Variables: map[string]string{"credential": "current"}}
+		if f.admissionInputs != nil {
+			receipt = *f.admissionInputs
+		}
+		receipt.HoldID, receipt.PreparationSHA256 = proof.HoldID, sum(request.Preparation)
+		receipt.ExecutionDeadline, receipt.ReportDeadline = proof.ExecutionDeadline, proof.ReportDeadline
 		//nolint:errchkjson // a test fake's answer
-		_ = json.NewEncoder(w).Encode(runnercontract.MutationAdmissionResponse{Meta: runnercontract.MutationAdmissionReceipt{
-			HoldID: proof.HoldID, PreparationSHA256: sum(request.Preparation),
-			ExecutionDeadline: proof.ExecutionDeadline, ReportDeadline: proof.ReportDeadline,
-			Variables: map[string]string{"credential": "current"},
-		}})
+		_ = json.NewEncoder(w).Encode(runnercontract.MutationAdmissionResponse{Meta: receipt})
 	case strings.HasSuffix(r.URL.Path, "/output"):
 		var req runnercontract.JobOutputRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)

@@ -1935,3 +1935,95 @@ func TestExecute_ArtifactLimits(t *testing.T) {
 		})
 	}
 }
+
+// A job's inventory is the JSON the platform writes, and Ansible reads it as that alone, whatever readers the
+// repository's ansible.cfg turns on. An ansible-playbook that a task starts keeps every reader for its own
+// inventory.
+func TestExecute_ReadsTheJobsInventoryAsJSON(t *testing.T) {
+	requireAnsiblePlaybook(t)
+	slice := func(more string) string {
+		return `{"all":{"children":{"web":null}},"web":{"hosts":{"web-1":{"ansible_connection":"local","rack":"rack-of-web-1"` + more + `}}}}`
+	}
+	const debug = "    - ansible.builtin.debug: {msg: \"ran on {{ inventory_hostname }}\"}\n"
+	const inner = `    - ansible.builtin.copy: {dest: "{{ playbook_dir }}/hosts.ini", content: "[g]\nfrom-ini ansible_connection=local\n"}
+    - ansible.builtin.copy: {dest: "{{ playbook_dir }}/inner.yml", content: "[{hosts: g, gather_facts: false, tasks: [{ansible.builtin.debug: {msg: 'inner {{ '{{' }} inventory_hostname }}'}}]}]"}
+    - ansible.builtin.command: {cmd: "ansible-playbook -i {{ playbook_dir }}/hosts.ini {{ playbook_dir }}/inner.yml"}
+`
+	for name, tc := range map[string]struct{ cfg, inventory, tasks, want string }{
+		"an ansible.cfg without the YAML reader": {"[inventory]\nenable_plugins = host_list, script, auto, ini\n", slice(""), debug, "ran on web-1"},
+		"an ansible.cfg with a cloud plugin":     {"[inventory]\nenable_plugins = amazon.aws.aws_ec2\n", slice(""), debug, "ran on web-1"},
+		"an inventory Ansible cannot read":       {"", slice(`,"deep":` + strings.Repeat(`{"a":`, 1500) + "1" + strings.Repeat("}", 1500)), debug, ""},
+		"a play that starts Ansible itself":      {"", slice(""), inner, "inner from-ini"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			files := map[string]string{"playbooks/x/site.yml": "- hosts: all\n  gather_facts: false\n  tasks:\n" + tc.tasks}
+			if tc.cfg != "" {
+				files["ansible.cfg"] = tc.cfg
+			}
+			cp := nestedPlaybookJob(t, map[string]any{"inventory_content": tc.inventory}, files)
+			runJob(t, cp, Options{})
+			output := strings.Join(cp.outputs, "\n")
+			if !strings.Contains(output, tc.want) || (tc.want == "" && strings.Contains(output, "ran on ")) {
+				t.Errorf("want %q in the output, and no task when it is empty:\n%.900s", tc.want, output)
+			}
+			if strings.Contains(output, "rack-of-web-1") {
+				t.Errorf("want only what the tasks print in the output:\n%.900s", output)
+			}
+		})
+	}
+}
+
+// An event names a host by a name a host can have: at most 253 characters, no line break and no brace.
+func TestExecute_EventsNameHosts(t *testing.T) {
+	requireAnsiblePlaybook(t)
+	for name, host := range map[string]string{
+		"too long": strings.Repeat("h", 254), "a brace": "h{1}", "a line break": "h\n1", "a usual name": "web_1.example-2",
+	} {
+		t.Run(name, func(t *testing.T) {
+			// The task fails on its host, so that its result has a message.
+			tasks, err := json.Marshal([]any{
+				map[string]any{"hosts": "localhost", "gather_facts": false, "tasks": []any{map[string]any{
+					"ansible.builtin.add_host": map[string]any{"name": "{{ item }}", "groups": "added", "ansible_connection": "local"}, "no_log": true,
+					"loop": []string{"{{ added }}", "{{ added }}{"},
+				}}},
+				map[string]any{"hosts": "added", "gather_facts": false, "tasks": []any{map[string]any{
+					"ansible.builtin.fail": map[string]any{"msg": "on {{ inventory_hostname }}"},
+				}}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cp := nestedPlaybookJob(t, map[string]any{
+				"inventory_content": `{"all":{"hosts":{"localhost":{"ansible_connection":"local"}}}}`, "extra_vars": map[string]any{"added": host},
+			}, map[string]string{"playbooks/x/site.yml": string(tasks)})
+			run := runJob(t, cp, Options{})
+			quoted, _ := json.Marshal(host)
+			named, replaced := 0, 0
+			var recap struct {
+				Stats map[string]struct {
+					Failures int `json:"failures"`
+				} `json:"stats"`
+			}
+			for _, line := range cp.outputs {
+				if strings.Contains(line, `"_event":"v2_runner_on_failed"`) || strings.Contains(line, `"_event":"v2_playbook_on_stats"`) {
+					named += strings.Count(line, string(quoted)+":")
+					replaced += strings.Count(line, `"(invalid host name `)
+					if name != "a usual name" && strings.Contains(line, strings.Trim(string(quoted), `"`)) {
+						t.Errorf("want only names a host can have in the event: %.400s", line)
+					}
+				}
+			}
+			// The recap counts each host, the added one and its neighbor, whose name always holds a brace.
+			if err := json.Unmarshal([]byte(run.result.Recap), &recap); err != nil || len(recap.Stats) != 3 {
+				t.Errorf("the recap counts %d hosts (%v), want 3", len(recap.Stats), err)
+			}
+			wantNamed, wantReplaced := 0, 4
+			if name == "a usual name" {
+				wantNamed, wantReplaced = 2, 2
+			}
+			if named != wantNamed || replaced != wantReplaced {
+				t.Errorf("the failures and the recap name the host %d times and replace a name %d times, want %d and %d", named, replaced, wantNamed, wantReplaced)
+			}
+		})
+	}
+}

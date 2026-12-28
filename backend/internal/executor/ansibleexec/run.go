@@ -559,7 +559,8 @@ func playEnv(ctx context.Context, arts *runnercontract.AnsibleArtifacts, stages 
 		return nil, vault, "Failed to create the Kerberos ticket cache: " + err.Error()
 	}
 	env = append(env, "KRB5CCNAME=DIR:"+kerberosCache)
-	return append(env, noPrompts...), vault, ""
+	env = append(env, noPrompts...)
+	return append(env, inventoryReader), vault, ""
 }
 
 // resolvePlaybook is the absolute path of the job's playbook inside repoDir, or a message saying why
