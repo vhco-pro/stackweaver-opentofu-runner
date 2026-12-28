@@ -15,8 +15,6 @@ The self-hosted OpenTofu runner for the [Stackweaver](https://stackweaver.sh) De
 
 </div>
 
-This is the public release repository for the Stackweaver OpenTofu Runner. It is published from the Stackweaver source tree on every release. See the [release sync architecture](https://stackweaver.sh/docs/security/sync-architecture) for how releases are built, signed, and mirrored here.
-
 ## Overview
 
 This runner executes OpenTofu plan/apply/destroy operations as part of the Stackweaver orchestration pipeline. It connects to the Stackweaver API via Redis queue, receives jobs, and streams logs back in real-time.
