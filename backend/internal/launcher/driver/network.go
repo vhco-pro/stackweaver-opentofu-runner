@@ -255,12 +255,12 @@ func (d *Container) programFirewall(ctx context.Context, fw *jobsFirewall, keepC
 	if len(subnets) == 0 {
 		return fmt.Errorf("the jobs network %s has no subnet", pol.Name)
 	}
+	nets, listErr := e.networks(ctx)
 	if pol.DenyOtherNetworks {
-		others, err := e.subnetsExcept(ctx, pol.Name)
-		if err != nil {
-			return fmt.Errorf("listing the engine's networks: %w", err)
+		if listErr != nil {
+			return fmt.Errorf("listing the engine's networks: %w", listErr)
 		}
-		pol.Deny = slices.Concat(pol.Deny, others)
+		pol.Deny = slices.Concat(pol.Deny, subnetsExcept(nets, pol.Name))
 	}
 	var script string
 	if fw.backend == firewallIPTables {
@@ -271,7 +271,34 @@ func (d *Container) programFirewall(ctx context.Context, fw *jobsFirewall, keepC
 	if err != nil {
 		return err
 	}
-	return d.runFirewall(ctx, pol.FirewallImage, script)
+	return d.runFirewall(ctx, pol.FirewallImage, freeNetworksScript(nets)+script)
+}
+
+// freeNetworksScript removes the rules a jobs network that is gone left on the subnet of any of the
+// engine's networks. Left there, they cut that network off, also one that is not a jobs network. Rules
+// on a subnet none of nets has stay: they may isolate the jobs of another engine on the host. A
+// removal that fails does not stop the script that follows.
+func freeNetworksScript(nets []networkState) string {
+	var b strings.Builder
+	b.WriteString(staleRulesFunctions + "(\n")
+	for _, n := range nets {
+		chain, table := chainName(n.Name), nftTableName(n.Name)
+		for _, c := range n.IPAM.Config {
+			p, err := netip.ParsePrefix(c.Subnet)
+			if err != nil {
+				continue
+			}
+			tool, subnet := "iptables", p.Masked()
+			if subnet.Addr().Is6() {
+				tool = "ip6tables"
+			}
+			fmt.Fprintf(&b, "sw_drop_stale_jumps %s DOCKER-USER %s %s\n", tool, subnet, chain)
+			fmt.Fprintf(&b, "sw_drop_stale_jumps %s INPUT %s %s-IN\n", tool, subnet, chain)
+			fmt.Fprintf(&b, "sw_drop_stale_tables %s %s\n", subnet, table)
+		}
+	}
+	b.WriteString(":\n) || true\n")
+	return b.String()
 }
 
 func gateways(n networkState) []string {
@@ -788,7 +815,7 @@ func (d *Container) runFirewall(ctx context.Context, image, script string) error
 	}
 	// Pulled only when missing, whatever the job image policy says: in a shipped configuration it
 	// is the launcher's own image, whose tag must not move under the running launcher (OD28).
-	if _, err := d.ensureImage(ctx, image, PullMissing, d.Auth.For(image), false); err != nil {
+	if _, err := d.ensureImage(ctx, image, PullMissing, d.Auth.For(image), false, nil); err != nil {
 		return fmt.Errorf("preparing the firewall writer: %w", err)
 	}
 	e := d.engine()

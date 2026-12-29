@@ -3,6 +3,7 @@
 package driver
 
 import (
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -50,6 +51,7 @@ echo "iptables-restore" >>"$STUB_DIR/log"
 [ "$1" = -a ] && shift
 case "$1 $2" in
 "list tables") for f in "$STUB_DIR"/nft/inet_*_forward; do t=${f#"$STUB_DIR"/nft/inet_}; echo "table inet ${t%_forward}"; done ;;
+"-f -") cat >/dev/null ;;
 "list chain") cat "$STUB_DIR/nft/$3_$4_$5" 2>/dev/null || exit 1 ;;
 "delete rule")
   f="$STUB_DIR/nft/$3_$4_$5"
@@ -297,4 +299,84 @@ func TestFirewallScriptRestoresWhatIsMissing(t *testing.T) {
 			t.Errorf("%s: rules =\n%s\nwant\n%s", name, got, want)
 		}
 	}
+}
+
+// Every network of the engine is freed of the rules a gone jobs network left on its subnet, also one
+// that is not a jobs network, which would be cut off by them. A jobs network of the engine keeps its
+// own rules. Rules on a subnet no network of this engine has stay: they may be another engine's.
+func TestEveryNetworkIsFreedOfAGoneJobsNetworksRules(t *testing.T) {
+	idle := chainName("idle")
+	jumps := func(chain, subnet string) string {
+		return strings.Join([]string{
+			"-N " + chain, "-N " + chain + "-IN",
+			"-A DOCKER-USER -s " + subnet + " -j " + chain, "-A INPUT -s " + subnet + " -j " + chain + "-IN",
+			"-A " + chain + " -j REJECT", "-A " + chain + "-IN -j REJECT", "",
+		}, "\n")
+	}
+	const own = "-A DOCKER-USER -s 172.21.0.0/16 -j RETURN\n"
+	setup := func(t *testing.T) string {
+		t.Helper()
+		table := func(subnet string) string { return "ip saddr " + subnet + " jump jobs # handle 5\n" }
+		return staleStubs(t, "-A FORWARD -j DOCKER-USER\n-N DOCKER-USER\n"+own+
+			jumps("SW-JOBS-GONE", "172.21.0.0/16")+jumps("SW-JOBS-FOREIGN", "10.77.0.0/24")+jumps(idle, "10.78.0.0/24"),
+			map[string]string{
+				"inet_sw_jobs_gone_forward":                 table("172.21.0.0/16"),
+				"inet_sw_jobs_foreign_forward":              table("10.77.0.0/24"),
+				"inet_" + nftTableName("idle") + "_forward": table("10.78.0.0/24"),
+			})
+	}
+	f := &firewallEngine{}
+	f.set(0, "jobs=172.30.0.0/16", "idle=10.78.0.0/24", "compose=172.21.0.0/16")
+	srv := httptest.NewServer(f)
+	t.Cleanup(srv.Close)
+	d := &Container{e: tcpEngine(srv.Listener.Addr().String())}
+	script := func(t *testing.T, backend firewallBackend) string {
+		t.Helper()
+		if err := d.programFirewall(t.Context(), &jobsFirewall{pol: NetworkPolicy{Name: "jobs", FirewallImage: "tools"}, backend: backend}, true); err != nil {
+			t.Fatal(err)
+		}
+		writers := f.written()
+		return writers[len(writers)-1]
+	}
+	for _, backend := range []firewallBackend{firewallIPTables, firewallNFTables} {
+		t.Run(backend.String(), func(t *testing.T) {
+			dir := setup(t)
+			runStale(t, dir, script(t, backend))
+			b, err := os.ReadFile(filepath.Join(dir, "iptables")) //nolint:gosec // G304: the test's own temporary directory
+			if err != nil {
+				t.Fatal(err)
+			}
+			rules := string(b)
+			if strings.Contains(rules, "SW-JOBS-GONE") {
+				t.Errorf("the gone network's rules still cut off the network that has its subnet:\n%s", rules)
+			}
+			if !strings.Contains(rules, own) {
+				t.Errorf("a rule of the host's own is gone:\n%s", rules)
+			}
+			for _, chain := range []string{idle, "SW-JOBS-FOREIGN"} {
+				if got := strings.Count(rules, chain); got != 6 {
+					t.Errorf("%s is named %d times, want its 6 rules untouched:\n%s", chain, got, rules)
+				}
+			}
+			for table, want := range map[string]bool{"sw_jobs_gone": false, "sw_jobs_foreign": true, nftTableName("idle"): true} {
+				if _, err := os.Stat(filepath.Join(dir, "nft", "inet_"+table+"_forward")); (err == nil) != want {
+					t.Errorf("table %s present = %v, want %v", table, err == nil, want)
+				}
+			}
+			if changes := runStale(t, dir, script(t, backend)); len(changes) != 0 {
+				t.Errorf("a rerun changed %q", changes)
+			}
+		})
+	}
+	// Another launcher can remove the same rule first; the jobs network still gets its own rules.
+	t.Run("a removal that fails", func(t *testing.T) {
+		dir := setup(t)
+		stub := strings.Replace(stubIPTables, "-D)\n", "-D)\n  exit 1\n", 1)
+		if err := os.WriteFile(filepath.Join(dir, "bin", "iptables-nft"), []byte(stub), 0o755); err != nil { //nolint:gosec // G306: a test stub that must be executable
+			t.Fatal(err)
+		}
+		if changes := runStale(t, dir, script(t, firewallIPTables)); !slices.Contains(changes, "iptables-restore") {
+			t.Errorf("changes = %q, want the jobs network's rules written", changes)
+		}
+	})
 }

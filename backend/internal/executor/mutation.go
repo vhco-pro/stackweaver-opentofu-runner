@@ -50,7 +50,13 @@ func (c *Client) AdmitMutation(ctx context.Context, jobID string, request runner
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return receipt, &StatusError{Code: resp.StatusCode}
+		status := &StatusError{Code: resp.StatusCode}
+		if resp.StatusCode == http.StatusConflict {
+			if body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<10)); err == nil {
+				status.ErrorCode, status.Detail = runnercontract.DecodeError(body)
+			}
+		}
+		return receipt, status
 	}
 	decoder := json.NewDecoder(resp.Body)
 	var response runnercontract.MutationAdmissionResponse

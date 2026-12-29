@@ -33,15 +33,27 @@ func (f *fakeAsker) GitCredential(_ context.Context, req runnercontract.GitCrede
 	return a, true, nil
 }
 
-func startTestServer(t *testing.T, asker Asker, opts ...Option) (*Server, *bytes.Buffer) {
+type testLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *testLog) appendLine(line string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.buf.WriteString(line + "\n")
+}
+
+func (l *testLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+func startTestServer(t *testing.T, asker Asker, opts ...Option) (*Server, *testLog) {
 	t.Helper()
-	var log bytes.Buffer
-	var mu sync.Mutex
-	s, err := Start(t.Context(), t.TempDir(), asker, func(line string) {
-		mu.Lock()
-		defer mu.Unlock()
-		log.WriteString(line + "\n")
-	}, append([]Option{WithRoot(os.Getpid())}, opts...)...)
+	var log testLog
+	s, err := Start(t.Context(), t.TempDir(), asker, log.appendLine, append([]Option{WithRoot(os.Getpid())}, opts...)...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,8 +180,8 @@ func TestBrokerRefusesANonDescendant(t *testing.T) {
 	if len(asker.calls) != 0 {
 		t.Fatal("the API was asked for a non-descendant")
 	}
-	if !strings.Contains(log.String(), "refused a connection") {
-		t.Fatalf("no refusal logged:\n%s", log.String())
+	if logged := log.String(); !strings.Contains(logged, "refused a connection") {
+		t.Fatalf("no refusal logged:\n%s", logged)
 	}
 }
 
@@ -277,9 +289,8 @@ func TestBrokerRefusesUntilInitStarts(t *testing.T) {
 	asker := &fakeAsker{answers: map[string]runnercontract.GitCredentialAnswer{
 		"https://git.example.com/acme/a": {Name: "a", Username: "git", Password: "p"},
 	}}
-	var log bytes.Buffer
-	var mu sync.Mutex
-	s, err := Start(t.Context(), t.TempDir(), asker, func(l string) { mu.Lock(); defer mu.Unlock(); log.WriteString(l + "\n") })
+	var log testLog
+	s, err := Start(t.Context(), t.TempDir(), asker, log.appendLine)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -288,8 +299,8 @@ func TestBrokerRefusesUntilInitStarts(t *testing.T) {
 	if out := helperProcess(t, s, in); out != "" || len(asker.calls) != 0 {
 		t.Fatalf("before init started the helper got %q (%d calls)", out, len(asker.calls))
 	}
-	if !strings.Contains(log.String(), "init has not started") {
-		t.Fatalf("no refusal logged: %q", log.String())
+	if logged := log.String(); !strings.Contains(logged, "init has not started") {
+		t.Fatalf("no refusal logged: %q", logged)
 	}
 	s.SetRoot(os.Getpid()) // this test process plays init; its child helper now descends from it
 	if out := helperProcess(t, s, in); out != "username=git\npassword=p\n" {

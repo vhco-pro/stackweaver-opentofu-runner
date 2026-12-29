@@ -82,7 +82,7 @@ func privateRegistry(t *testing.T, e *engine, user, password string) string {
 	}
 	trustRegistry(t, e, addr, certPEM)
 	if !e.imageExists(t.Context(), "registry:2") {
-		if err := e.pullBounded(t.Context(), "registry:2", nil, 0); err != nil {
+		if err := e.pullBounded(t.Context(), "registry:2", nil, 0, nil); err != nil {
 			t.Skipf("registry:2 is not available: %v", err)
 		}
 	}

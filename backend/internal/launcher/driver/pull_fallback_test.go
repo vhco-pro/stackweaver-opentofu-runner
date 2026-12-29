@@ -9,6 +9,8 @@ import (
 	"testing"
 )
 
+const dockerPullDenied = "denied: requested access to the resource is denied"
+
 // Only a pull that failed to reach the registry may fall back to a cached job image: a dial, DNS
 // or timeout failure, a stalled pull, or a registry 5xx. A refusal (401, 403, 404, which the
 // engine often reports as its own 500) and anything not positively identified never does (OD27).
@@ -28,7 +30,7 @@ func TestTransportPullErrors(t *testing.T) {
 	refused := []error{
 		&APIError{Code: 500, Message: `Head "https://ghcr.io/v2/vhco-pro/stackweaver-opentofu-runner/manifests/latest": unauthorized`},
 		errors.New(`Head "https://registry.internal/v2/x/manifests/latest": no basic auth credentials`),
-		errors.New(`denied: requested access to the resource is denied`),
+		errors.New(dockerPullDenied),
 		&APIError{Code: 403, Message: `denied`},
 		errors.New(`manifest unknown: manifest unknown`),
 		&APIError{Code: 404, Message: `pull access denied for x, repository does not exist or may require 'docker login'`},

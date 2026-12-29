@@ -4,10 +4,12 @@ package launcher
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/michielvha/stackweaver/backend/internal/launcher/driver"
+	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 )
 
@@ -62,4 +64,57 @@ func TestTheImageDigestOfAShortJobIsReportedWhileItRuns(t *testing.T) {
 		return p != nil && p.ImageDigest == digest
 	})
 	d.end("run-short", 0)
+}
+
+type pullStatusDriver struct {
+	digestDriver
+	pulled atomic.Bool
+}
+
+func (d *pullStatusDriver) ImageStatus(context.Context, driver.Placement) (string, models.ImagePull, error) {
+	if d.pulled.Load() {
+		return d.digest, models.ImagePull{}, nil
+	}
+	return "", models.ImagePull{Image: "registry.example.test/team/runner:1", Reason: "access refused"}, nil
+}
+
+func TestSupervisionReportsImagePullAndClearsAfterRecovery(t *testing.T) {
+	api := newFakeAPI(t, runnercontract.CapabilityJobToken, runnercontract.CapabilityClaimRecovery)
+	d := &pullStatusDriver{digestDriver: digestDriver{fakeDriver: newFakeDriver("kubernetes"), digest: "sha256:recovered"}}
+	l := New(testConfig(api), d)
+	l.goos = "linux"
+	api.offer(runnercontract.PendingJob{JobID: "run-pull", JobType: "tofu_run"})
+	runLauncher(t, l)
+
+	eventually(t, "the image pull problem reported", func() bool {
+		api.mu.Lock()
+		defer api.mu.Unlock()
+		p := api.reported["run-pull"]
+		return p != nil && p.ImagePull != nil && p.ImagePull.Message(true) == "Pulling image registry.example.test/team/runner:1: access refused"
+	})
+	d.pulled.Store(true)
+	eventually(t, "the image pull report cleared", func() bool {
+		api.mu.Lock()
+		defer api.mu.Unlock()
+		p := api.reported["run-pull"]
+		return p != nil && p.ImagePull != nil && *p.ImagePull == (models.ImagePull{}) && p.ImageDigest == d.digest
+	})
+}
+
+func TestContainerPlacementClearsImagePullBeforeExecutorOutput(t *testing.T) {
+	api := newFakeAPI(t, runnercontract.CapabilityJobToken, runnercontract.CapabilityClaimRecovery)
+	api.failPullClears = 1
+	d := newFakeDriver(driver.NameContainer)
+	l := New(testConfig(api), d)
+	l.goos = "linux"
+	l.client.backoff = Backoff{Initial: 10 * time.Millisecond, Max: 50 * time.Millisecond}
+	api.offer(runnercontract.PendingJob{JobID: "run-pull-recovered", JobType: "tofu_run"})
+	runLauncher(t, l)
+
+	eventually(t, "successful container placement cleared the pull report", func() bool {
+		api.mu.Lock()
+		defer api.mu.Unlock()
+		p := api.reported["run-pull-recovered"]
+		return p != nil && p.ImagePull != nil && *p.ImagePull == (models.ImagePull{})
+	})
 }

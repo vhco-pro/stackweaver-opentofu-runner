@@ -252,8 +252,39 @@ func TestKubernetesWaitRemovesAPodStuckPulling(t *testing.T) {
 		if err != nil || exit.Code != exitCodeUnreported || exit.Confirmed || !strings.Contains(exit.Reason, "stackweaver-ansible-runner:latest") {
 			t.Fatalf("wait = %+v, %v; want an unreported failure naming the image", exit, err)
 		}
+		if want := "Pulling image " + d.JobImages["ansible"] + ": registry not reachable"; exit.ImagePull.Message(true) != want {
+			t.Errorf("public pull reason = %q, want %q", exit.ImagePull, want)
+		}
 		if f.get(path) != nil {
 			t.Error("the pod stuck pulling was left in place")
+		}
+	})
+	t.Run("a reported reason survives generic back-off", func(t *testing.T) {
+		f, d := newKubeDriver(t)
+		d.PlacementTimeout = time.Minute
+		p, err := d.Place(t.Context(), kubeRequest())
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := "/api/v1/namespaces/jobs/pods/" + p.ID
+		setStatus(f, path, time.Now(), pulling)
+		_, reason, err := d.ImageStatus(t.Context(), p)
+		want := "Pulling image " + d.JobImages["ansible"] + ": registry not reachable"
+		if err != nil || reason.Message(true) != want {
+			t.Fatalf("image status = %q, %v; want %q", reason, err, want)
+		}
+		setStatus(f, path, time.Now().Add(-2*time.Minute), map[string]any{
+			"phase": "Pending", "containerStatuses": []any{map[string]any{
+				"name": "executor", "state": map[string]any{"waiting": map[string]any{
+					"reason": "ImagePullBackOff", "message": "Back-off pulling image",
+				}},
+			}},
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		exit, err := d.Wait(ctx, p)
+		if err != nil || exit.ImagePull.Message(true) != want {
+			t.Fatalf("wait = %+v, %v; want %q", exit, err, want)
 		}
 	})
 	t.Run("the registry recovers", func(t *testing.T) {

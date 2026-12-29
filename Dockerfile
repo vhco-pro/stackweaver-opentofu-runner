@@ -56,7 +56,7 @@ FROM cgr.dev/chainguard/wolfi-base@sha256:08fde33c72c0d405d41a7176291e445d12572c
 # Other catalogued versions are downloaded (and checksum-verified) on first use at run time
 # by core/tofu; this one ships in the image so the common path needs no network.
 ARG TARGETARCH
-ARG TOFU_VERSION=1.13.12
+ARG TOFU_VERSION=1.13.14
 # Trivy scans each plan's JSON for workspaces with plan security scanning (Trivy is the default
 # scanner). The launcher copies it beside the executor for custom run images.
 ARG TRIVY_VERSION=0.77.0

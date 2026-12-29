@@ -4,6 +4,8 @@ The Linux supervisor uses a dedicated systemd service. Keep the existing launche
 
 Install the independently verified OpenTofu executable at `/usr/local/libexec/stackweaver-recovery/tofu`. Keep that file and its ancestors root-owned and writable only by root. Load the packaged AppArmor policy in enforcing mode. Use a dedicated LUKS2 filesystem at `/var/lib/stackweaver-recovery`, a root-owned traversal directory `work` with mode `0711`, and a root-owned records directory `vault` with mode `0700`. Reserve the engine UID and GID range exclusively for the supervisor. Each outstanding scope preallocates five 512 MiB regions, in addition to the job working space on the volume.
 
+Under AppArmor the engine and its providers get a temporary folder of their own in the work root, because the policy refuses `/tmp`. Providers open Unix sockets there, and the kernel limits such a path to 107 bytes. Keep the path of a custom work root within 65 bytes. Under SELinux they use the `/tmp` of their container.
+
 The root-owned configuration file and both signing seed files require mode `0600`. Store the supervisor and catalog Ed25519 seeds as separate 32-byte files. Keep the independent disposal private key outside this host. The disposal public key in the configuration is base64-encoded. The API trusts the supervisor public key for the exact organization, agent pool and driver through its runtime-authority configuration.
 
 ```json

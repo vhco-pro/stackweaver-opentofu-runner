@@ -16,6 +16,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -477,7 +478,7 @@ var errPullStalled = errors.New("the pull made no progress")
 // pullBounded fetches an image, giving up with errPullStalled once the engine has sent nothing for
 // stall (zero waits as long as ctx allows). The bound is on progress, not on the whole pull, so a
 // large image on a slow link still arrives.
-func (e *engine) pullBounded(ctx context.Context, ref string, auth *RegistryAuth, stall time.Duration) error {
+func (e *engine) pullBounded(ctx context.Context, ref string, auth *RegistryAuth, stall time.Duration, stalled func()) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	var watchdog *time.Timer
@@ -485,7 +486,24 @@ func (e *engine) pullBounded(ctx context.Context, ref string, auth *RegistryAuth
 		watchdog = time.AfterFunc(stall, func() { cancel(fmt.Errorf("%w for %s", errPullStalled, stall)) })
 		defer watchdog.Stop()
 	}
-	err := e.doPull(ctx, ref, auth, watchdog, stall)
+	var notice *time.Timer
+	if stalled != nil && (stall == 0 || stall > imagePullNoticeDelay) {
+		var report sync.Once
+		notice = time.AfterFunc(imagePullNoticeDelay, func() { report.Do(stalled) })
+		defer func() {
+			notice.Stop()
+			// Join a report already in progress before placement can send a clear.
+			report.Do(func() {})
+		}()
+	}
+	err := e.doPull(ctx, ref, auth, func() {
+		if watchdog != nil {
+			watchdog.Reset(stall)
+		}
+		if notice != nil {
+			notice.Reset(imagePullNoticeDelay)
+		}
+	})
 	if cause := context.Cause(ctx); err != nil && errors.Is(cause, errPullStalled) {
 		return fmt.Errorf("pulling %s: %w", ref, cause)
 	}
@@ -493,7 +511,7 @@ func (e *engine) pullBounded(ctx context.Context, ref string, auth *RegistryAuth
 }
 
 // doPull is one pull request, resetting watchdog to stall on every byte of progress.
-func (e *engine) doPull(ctx context.Context, ref string, auth *RegistryAuth, watchdog *time.Timer, stall time.Duration) error {
+func (e *engine) doPull(ctx context.Context, ref string, auth *RegistryAuth, progress func()) error {
 	name, tag := splitImageRef(ref)
 	q := url.Values{"fromImage": {name}, "tag": {tag}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://engine/"+engineAPIVersion+"/images/create?"+q.Encode(), nil)
@@ -517,10 +535,7 @@ func (e *engine) doPull(ctx context.Context, ref string, auth *RegistryAuth, wat
 		return fmt.Errorf("pulling %s on %s: %w", ref, e.socket, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	var body io.Reader = resp.Body
-	if watchdog != nil {
-		body = &progressReader{r: resp.Body, progress: func() { watchdog.Reset(stall) }}
-	}
+	body := &progressReader{r: resp.Body, progress: progress}
 	if resp.StatusCode >= 300 {
 		data, _ := io.ReadAll(io.LimitReader(body, 4096))
 		var msg struct {
@@ -640,13 +655,15 @@ type networkState struct {
 	Options map[string]string
 }
 
-// subnetsExcept lists the subnets of every network on the engine but the named one and the
-// host and none networks, which have none.
-func (e *engine) subnetsExcept(ctx context.Context, name string) ([]string, error) {
-	var nets []networkState
-	if err := e.do(ctx, http.MethodGet, "/networks", nil, nil, &nets); err != nil {
-		return nil, err
-	}
+func (e *engine) networks(ctx context.Context) ([]networkState, error) {
+	var out []networkState
+	err := e.do(ctx, http.MethodGet, "/networks", nil, nil, &out)
+	return out, err
+}
+
+// subnetsExcept lists the subnets of every network in nets but the named one and the host and none
+// networks, which have none.
+func subnetsExcept(nets []networkState, name string) []string {
 	var out []string
 	for _, n := range nets {
 		if n.Name == name {
@@ -658,7 +675,7 @@ func (e *engine) subnetsExcept(ctx context.Context, name string) ([]string, erro
 			}
 		}
 	}
-	return out, nil
+	return out
 }
 
 func (e *engine) network(ctx context.Context, name string) (networkState, error) {

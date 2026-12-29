@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 	k8s "github.com/michielvha/stackweaver/core/runnerdriver/kubernetes"
 )
@@ -277,7 +278,7 @@ func (d *Kubernetes) Place(ctx context.Context, req Request) (Placement, error) 
 		}
 		return Placement{}, err
 	}
-	return Placement{ID: placed.Name, Node: placed.Spec.NodeName, Labels: placementLabels(placed), Applied: podLimits(req.Resources)}, nil
+	return Placement{pull: new(pullObservation), ID: placed.Name, Node: placed.Spec.NodeName, Labels: placementLabels(placed), Applied: podLimits(req.Resources)}, nil
 }
 
 // clusterRefuses reports whether err is the cluster refusing every job of this launcher rather than
@@ -380,13 +381,13 @@ func exitOf(p k8s.Pod, pullTimeout time.Duration) (Exit, bool) {
 			}
 			return Exit{Code: cs.State.Terminated.ExitCode, Reason: reason, Confirmed: true}, true
 		}
-		if cs.Name == "executor" && cs.State.Waiting != nil && isStuck(cs.State.Waiting.Reason, pullExpired) {
-			return Exit{Code: exitCodeUnreported, Reason: cs.State.Waiting.Reason + ": " + cs.State.Waiting.Message}, true
+		if w := cs.State.Waiting; cs.Name == "executor" && w != nil && isStuck(w.Reason, pullExpired) {
+			return Exit{Code: exitCodeUnreported, Reason: w.Reason + ": " + w.Message, ImagePull: containerImagePull(p.Spec.Containers, cs)}, true
 		}
 	}
 	for _, cs := range p.Status.InitContainerStatuses {
 		if w := cs.State.Waiting; w != nil && isStuck(w.Reason, pullExpired) {
-			return Exit{Code: exitCodeUnreported, Reason: fmt.Sprintf("init container %s: %s: %s", cs.Name, w.Reason, w.Message)}, true
+			return Exit{Code: exitCodeUnreported, Reason: fmt.Sprintf("init container %s: %s: %s", cs.Name, w.Reason, w.Message), ImagePull: containerImagePull(p.Spec.InitContainers, cs)}, true
 		}
 		if t := cs.State.Terminated; t != nil && t.ExitCode != 0 {
 			reason := fmt.Sprintf("init container %s ended with exit code %d", cs.Name, t.ExitCode)
@@ -519,6 +520,10 @@ func (d *Kubernetes) Wait(ctx context.Context, p Placement) (exit Exit, err erro
 	}()
 	// unpulled is the end of a pod that never got its image, from when its deletion was asked for.
 	var unpulled *Exit
+	observed := p.pull
+	if observed == nil {
+		observed = new(pullObservation)
+	}
 	for {
 		var pod k8s.Pod
 		err := d.Client.Get(ctx, k8s.Pods, d.Namespace, p.ID, &pod)
@@ -528,12 +533,16 @@ func (d *Kubernetes) Wait(ctx context.Context, p Placement) (exit Exit, err erro
 				return Exit{Code: exitCodeStopped, Confirmed: unpulled == nil}, nil
 			}
 			if unpulled != nil {
+				unpulled.ImagePull = observed.observe(unpulled.ImagePull)
 				return *unpulled, nil
 			}
 			return Exit{}, ErrNotFound
 		}
 		if err == nil {
 			exit, done := exitOf(pod, d.placementTimeout())
+			if !done {
+				observed.observe(podImagePull(pod))
+			}
 			if done && exit.NeverRan {
 				// The job may be placed again only once this pod can no longer start. The cluster refuses
 				// the delete if the pod got a node since it was read, and it is then read again.
@@ -550,6 +559,7 @@ func (d *Kubernetes) Wait(ctx context.Context, p Placement) (exit Exit, err erro
 				// may still finish the pull and start it, so it counts as ended only when the cluster has let
 				// go of it. With no grace that comes before the node confirms, and leaves a few seconds in
 				// which the executor could start; the API serves an ended job no data.
+				exit.ImagePull = observed.observe(exit.ImagePull)
 				unpulled = &exit
 				_ = d.deletePod(ctx, p.ID, 0)
 			}
@@ -571,23 +581,104 @@ func (d *Kubernetes) wasKilled(id string) bool {
 // ImageDigest is the digest of the image the pod's executor runs, from its container status once
 // the kubelet has the image: a pulled image's repository digest, or a node-loaded image's id.
 func (d *Kubernetes) ImageDigest(ctx context.Context, p Placement) (string, error) {
+	digest, _, err := d.ImageStatus(ctx, p)
+	return digest, err
+}
+
+// ImageStatus reads the same pod status for the digest and a pending pull report.
+func (d *Kubernetes) ImageStatus(ctx context.Context, p Placement) (digest string, pull models.ImagePull, err error) {
 	var pod k8s.Pod
 	if err := d.Client.Get(ctx, k8s.Pods, d.Namespace, p.ID, &pod); err != nil {
-		return "", err
+		return "", models.ImagePull{}, err
 	}
+	pull = podImagePull(pod)
+	if pull.Reason == "" && pod.Status.Phase == "Pending" &&
+		condition(pod, "PodScheduled").Status == "True" &&
+		condition(pod, "PodReadyToStartContainers").Status == "True" &&
+		pullAge(pod) >= imagePullNoticeDelay {
+		pull = pendingPodImage(pod)
+	}
+	pull = p.pull.observe(pull)
 	for _, cs := range pod.Status.ContainerStatuses {
 		if cs.Name != "executor" {
 			continue
 		}
 		id := cs.ImageID
 		if _, digest, ok := strings.Cut(id, "@"); ok {
-			return digest, nil
+			return digest, pull, nil
 		}
 		if strings.HasPrefix(id, "sha256:") {
-			return id, nil
+			return id, pull, nil
 		}
 	}
-	return "", nil
+	return "", pull, nil
+}
+
+func podImagePull(p k8s.Pod) models.ImagePull {
+	for _, status := range p.Status.InitContainerStatuses {
+		if pull := containerImagePull(p.Spec.InitContainers, status); pull.Reason != "" {
+			return pull
+		}
+	}
+	for _, status := range p.Status.ContainerStatuses {
+		if status.Name != "executor" {
+			continue
+		}
+		if pull := containerImagePull(p.Spec.Containers, status); pull.Reason != "" {
+			return pull
+		}
+	}
+	return models.ImagePull{}
+}
+
+// pendingPodImage reports a neutral wait once the sandbox is ready and the next container has
+// no image ID. Before initialization the executor's own waiting status can just be a placeholder.
+func pendingPodImage(p k8s.Pod) models.ImagePull {
+	if len(p.Spec.InitContainers) != 0 && condition(p, "Initialized").Status != "True" {
+		for _, init := range p.Spec.InitContainers {
+			i := slices.IndexFunc(p.Status.InitContainerStatuses, func(s k8s.ContainerStatus) bool { return s.Name == init.Name })
+			if i < 0 {
+				return models.ImagePull{}
+			}
+			status := p.Status.InitContainerStatuses[i]
+			if status.State.Terminated != nil && status.State.Terminated.ExitCode == 0 {
+				continue
+			}
+			return pendingContainerImage(init.Image, status)
+		}
+		return models.ImagePull{}
+	}
+	for _, container := range p.Spec.Containers {
+		if container.Name == "executor" {
+			for _, status := range p.Status.ContainerStatuses {
+				if status.Name == container.Name {
+					return pendingContainerImage(container.Image, status)
+				}
+			}
+		}
+	}
+	return models.ImagePull{}
+}
+
+func pendingContainerImage(image string, status k8s.ContainerStatus) models.ImagePull {
+	if w := status.State.Waiting; status.ImageID == "" && w != nil &&
+		(w.Reason == "ContainerCreating" || w.Reason == "PodInitializing") {
+		return models.ImagePull{Image: reportedImage(image), Reason: "image not ready"}
+	}
+	return models.ImagePull{}
+}
+
+func containerImagePull(containers []k8s.Container, status k8s.ContainerStatus) models.ImagePull {
+	w := status.State.Waiting
+	if w == nil || (w.Reason != "ErrImagePull" && w.Reason != "ImagePullBackOff") {
+		return models.ImagePull{}
+	}
+	for _, container := range containers {
+		if container.Name == status.Name {
+			return imagePullReason(container.Image, errors.New(w.Message))
+		}
+	}
+	return imagePullReason("", errors.New(w.Message))
 }
 
 // Kill deletes the pod with grace for the executor to report.
@@ -745,7 +836,7 @@ func (d *Kubernetes) List(ctx context.Context, selector map[string]string) ([]Pl
 			continue
 		}
 		_, ended := exitOf(pod, d.placementTimeout())
-		out = append(out, Placement{ID: pod.Name, Node: pod.Spec.NodeName, Labels: placementLabels(pod), Ended: ended})
+		out = append(out, Placement{ID: pod.Name, Node: pod.Spec.NodeName, Labels: placementLabels(pod), Ended: ended, pull: new(pullObservation)})
 	}
 	return out, nil
 }

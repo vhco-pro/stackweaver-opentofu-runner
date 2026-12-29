@@ -156,10 +156,11 @@ func createJobsNetworkWithSubnet(t *testing.T, e *engine, name, subnet string, b
 // freeTestSubnets are two /24 subnets no network on the engine overlaps.
 func freeTestSubnets(t *testing.T, e *engine) (string, string) {
 	t.Helper()
-	used, err := e.subnetsExcept(t.Context(), "")
+	nets, err := e.networks(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
+	used := subnetsExcept(nets, "")
 	var taken []netip.Prefix
 	for _, s := range used {
 		if p, err := netip.ParsePrefix(s); err == nil {

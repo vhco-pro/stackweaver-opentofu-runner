@@ -302,6 +302,9 @@ func (l *Launcher) recoverPlacement(ctx context.Context, s *supervised) {
 			continue
 		}
 		s.token = token.Token
+		if token.ImagePull != nil {
+			s.placement.RestoreImagePull(*token.ImagePull)
+		}
 		if !token.ExpiresAt.IsZero() {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithDeadline(ctx, token.ExpiresAt)
@@ -312,7 +315,12 @@ func (l *Launcher) recoverPlacement(ctx context.Context, s *supervised) {
 			exit, err := l.driver.Wait(brief, s.placement)
 			cancel()
 			s.stopped = l.confirmsEnd(exit, err)
-			l.deliverFailure(ctx, s, "the job's placement ended while its launcher was down")
+			reason := "the job's placement ended while its launcher was down"
+			if err == nil && exit.ImagePull.Reason != "" {
+				s.imagePull = &exit.ImagePull
+				reason = exit.ImagePull.Message(true)
+			}
+			l.deliverFailure(ctx, s, reason)
 			return
 		}
 		watching = true

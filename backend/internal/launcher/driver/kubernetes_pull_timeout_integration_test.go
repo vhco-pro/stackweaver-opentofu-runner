@@ -126,7 +126,7 @@ func TestKubernetesPlacementTimeout_RegistryRecoversBeforeTheTimeout(t *testing.
 	// host pushes to on loopback.
 	name := "sw-test-pullreg-" + sfx
 	if !e.imageExists(t.Context(), "registry:2") {
-		if err := e.pullBounded(t.Context(), "registry:2", nil, 0); err != nil {
+		if err := e.pullBounded(t.Context(), "registry:2", nil, 0, nil); err != nil {
 			t.Skipf("registry:2 is not available: %v", err)
 		}
 	}
