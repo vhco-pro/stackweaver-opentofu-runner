@@ -620,6 +620,46 @@ func TestExecute_RegistryTokenAndMirrorReachTofu(t *testing.T) {
 	}
 }
 
+// A run variable that names a token for the platform's own host wins over the job's registry token,
+// in every spelling OpenTofu reads for that host, so a run can read another workspace's state with
+// it. A variable for another host, or an empty one, leaves the registry token in place.
+func TestExecute_RunVariableTokenWinsOverRegistryToken(t *testing.T) {
+	const registryName = "TF_TOKEN_stackweaver_example__corp_test"
+	for _, tc := range []struct {
+		name, variable, value string
+		wantRegistry          bool
+	}{
+		{name: "same name", variable: registryName, value: "tfe-own"},
+		{name: "capitals", variable: "TF_TOKEN_Stackweaver_Example__Corp_test", value: "tfe-own"},
+		{name: "another host", variable: "TF_TOKEN_registry_example_test", value: "tfe-own", wantRegistry: true},
+		{name: "empty", variable: registryName, value: "", wantRegistry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTofuHarness(t, "run-own-token")
+			h.api.artifacts.Registry = &runnercontract.RegistryBlock{Hosts: []runnercontract.RegistryHostToken{{Host: "stackweaver.example-corp.test", Token: "swj-registry"}}}
+			h.api.artifacts.EnvironmentVars = map[string]string{tc.variable: tc.value}
+			if res := h.execute(t, "plan-only"); res.Status != "completed" {
+				t.Fatalf("plan = %+v", res)
+			}
+			env := h.read(t, "init.env")
+			if got := strings.Contains(env, registryName+"=swj-registry\n"); got != tc.wantRegistry {
+				t.Errorf("tofu init has the registry token = %v, want %v", got, tc.wantRegistry)
+			}
+			if tc.value != "" && !strings.Contains(env, tc.variable+"="+tc.value+"\n") {
+				t.Errorf("tofu init lost the run variable %s", tc.variable)
+			}
+		})
+	}
+}
+
+// The fake tofu is a shell script, and sh drops a variable whose name holds a hyphen, so the spelling
+// OpenTofu also accepts is checked here.
+func TestSetsHostToken_LiteralHyphen(t *testing.T) {
+	if !setsHostToken(map[string]string{"TF_TOKEN_stackweaver_example-corp_test": "tfe-own"}, "stackweaver.example-corp.test") {
+		t.Error("a literal hyphen in the variable name was not read as the host's")
+	}
+}
+
 func TestCLIConfig(t *testing.T) {
 	got := cliConfig("https://mirror.internal/providers")
 	if !strings.Contains(got, "network_mirror") || !strings.Contains(got, `url = "https://mirror.internal/providers/"`) {
