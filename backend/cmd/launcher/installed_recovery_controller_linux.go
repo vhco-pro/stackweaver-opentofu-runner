@@ -170,6 +170,6 @@ func controllerHandler[Request any, Reply any](handle func(context.Context, Requ
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(reply)
+		_ = json.NewEncoder(w).Encode(reply) //nolint:errchkjson // the status is already sent; the caller fails to decode a short reply
 	}
 }

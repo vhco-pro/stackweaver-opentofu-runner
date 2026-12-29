@@ -102,7 +102,7 @@ func (v *PipVerifier) Verify(ctx context.Context, e runnercontract.CacheEntry, d
 	}
 	src.Fragment = ""
 	path := filepath.Join(dir, filepath.Base(pick.name))
-	got, size, err := fetchTo(ctx, client, src.String(), path, nil)
+	got, size, err := fetchTo(ctx, client, src.String(), path)
 	if err != nil {
 		return nil, err
 	}

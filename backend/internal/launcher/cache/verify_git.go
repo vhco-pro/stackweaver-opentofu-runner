@@ -19,6 +19,7 @@ import (
 	"github.com/michielvha/stackweaver/backend/internal/launcher/jobproc"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 	"github.com/michielvha/stackweaver/core/security/gitargs"
+	"github.com/michielvha/stackweaver/core/security/runenv"
 )
 
 var gitCommit = regexp.MustCompile(`^[0-9a-f]{40}$`)
@@ -51,7 +52,8 @@ func (g execGit) config() []string {
 }
 
 func gitEnv() []string {
-	return append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+	env := runenv.Inherit(os.Environ(), runenv.Allowlist{Names: []string{"GIT_SSL_CAINFO", "GIT_SSL_CAPATH"}})
+	return append(env, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
 }
 
 func (g execGit) run(ctx context.Context, dir string, args ...string) (string, error) {

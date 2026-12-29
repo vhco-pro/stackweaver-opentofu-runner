@@ -45,8 +45,10 @@ func TestInstallGalaxyRequirements_LogsNoSecretValues(t *testing.T) {
 	}
 }
 
-// ansible-galaxy runs with the deployment's proxy, whose password it can print when it fails.
+// ansible-galaxy runs with the pool's proxy, whose password it can print when it fails.
 func TestExecute_AFailedGalaxyInstallHoldsNoProxyPassword(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://me:proxy-pw-1@proxy.example:3128")
+	t.Setenv("https_proxy", "")
 	newJobStubs(t)
 	stub := newGalaxyStub(t)
 	script := "#!/bin/sh\necho \"ERROR! no route through $HTTPS_PROXY\" >&2\nexit 1\n"
@@ -57,7 +59,6 @@ func TestExecute_AFailedGalaxyInstallHoldsNoProxyPassword(t *testing.T) {
 		artifacts: map[string]any{
 			"playbook_path":   "site.yml",
 			"playbook_source": map[string]any{"mode": "cached", "commit": "abc1234", "captured_at": time.Now().UTC()},
-			"mirror":          map[string]any{"https_proxy": "http://me:proxy-pw-1@proxy.example:3128"}, //nolint:gosec // G101: a made-up value
 		},
 		snapshot: testSnapshot(t, map[string]string{"site.yml": "- hosts: all\n", "requirements.yml": "---\ncollections: []\n"}),
 	}

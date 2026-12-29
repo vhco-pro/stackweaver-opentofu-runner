@@ -58,6 +58,23 @@ func decodeVaultCACert(encoded string) []byte {
 	return []byte(encoded)
 }
 
+// ValidVaultCACert reports whether the optional registration value can be used during Vault login.
+func ValidVaultCACert(encoded string) bool {
+	if encoded == "" {
+		return true
+	}
+	_, err := vaultCACertPool(decodeVaultCACert(encoded))
+	return err == nil
+}
+
+func vaultCACertPool(caPEM []byte) (*x509.CertPool, error) {
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		return nil, errors.New("vault oidc: encoded-cacert holds no usable certificate")
+	}
+	return pool, nil
+}
+
 // vaultClient talks to one Vault on behalf of one job. It honours the registration's namespace
 // (X-Vault-Namespace header) and custom CA certificate.
 type vaultClient struct {
@@ -69,9 +86,9 @@ type vaultClient struct {
 func newVaultClient(address, namespace string, caPEM []byte) (*vaultClient, error) {
 	transport := &http.Transport{}
 	if len(caPEM) > 0 {
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(caPEM) {
-			return nil, errors.New("vault oidc: encoded-cacert holds no usable certificate")
+		pool, err := vaultCACertPool(caPEM)
+		if err != nil {
+			return nil, err
 		}
 		transport.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
 	}
@@ -258,15 +275,18 @@ func (s *VaultSession) CloseOnPanic() {
 	}
 }
 
-// keep renews the token at half of what is left of its lease, until ctx ends, Vault refuses, or the
+// keep renews the token halfway through its lease, until ctx ends, Vault refuses, or the
 // lease cannot be extended any further.
-func (s *VaultSession) keep(ctx context.Context) {
+func (s *VaultSession) keep(ctx context.Context, loginStarted time.Time) {
 	defer close(s.done)
 	if !s.auth.Renewable || s.auth.LeaseDuration <= 0 {
 		return
 	}
 	renewedOnce, failing := false, false
-	expires := time.Now().Add(time.Duration(s.auth.LeaseDuration) * time.Second)
+	// Vault starts the lease before the response reaches the executor.
+	lease := time.Duration(s.auth.LeaseDuration) * time.Second
+	expires := loginStarted.Add(lease)
+	renewAt := loginStarted.Add(lease / 2)
 	for {
 		left := time.Until(expires)
 		if left <= 0 {
@@ -276,13 +296,14 @@ func (s *VaultSession) keep(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(max(left/2, vaultMinRenewInterval)):
+		case <-time.After(max(time.Until(renewAt), vaultMinRenewInterval)):
 		}
 		if left = time.Until(expires); left <= 0 {
 			continue
 		}
-		// Half of what is left, so a request that hangs leaves time for another.
-		attempt, cancel := context.WithTimeout(ctx, left/2)
+		// Allow for a slow response while keeping some of the lease for a retry.
+		renewalStarted := time.Now()
+		attempt, cancel := context.WithTimeout(ctx, left-left/4)
 		renewed, err := s.client.post(attempt, "token renewal", "token/renew-self", s.auth.ClientToken, struct{}{})
 		cancel()
 		if ctx.Err() != nil {
@@ -301,9 +322,12 @@ func (s *VaultSession) keep(ctx context.Context) {
 				logger.Warnf("Renewing the job's Vault token failed and is tried again until it expires: %v", err)
 			}
 			failing = true
+			renewAt = time.Now().Add(time.Until(expires) / 2)
 		default:
 			renewedOnce, failing = true, false
-			expires = time.Now().Add(time.Duration(renewed.LeaseDuration) * time.Second)
+			lease = time.Duration(renewed.LeaseDuration) * time.Second
+			expires = renewalStarted.Add(lease)
+			renewAt = renewalStarted.Add(lease / 2)
 		}
 	}
 }
@@ -318,6 +342,8 @@ func vaultRunEnv(address, namespace, authPath, clientToken, role string, caPEM [
 		"TFC_VAULT_ADDR":          address,
 		"TFC_VAULT_RUN_ROLE":      role,
 	}
+	// The provider's short-lived child token would expire independently of this session.
+	env["TERRAFORM_VAULT_SKIP_CHILD_TOKEN"] = "true"
 	if authPath == "" {
 		authPath = defaultVaultAuthPath
 	}
@@ -353,24 +379,32 @@ func vaultRequired(env map[string]string) bool {
 // MaterializeVaultToken logs in to the Vault the organization registered, whose settings and signed
 // token arrive as VAULT_OIDC_* variables, and replaces them in env with VAULT_ADDR, VAULT_TOKEN and
 // their companions; a variable the job already sets keeps its value. The caller closes the session
-// when the job's processes have ended. Without a token in env there is nothing to do.
+// when the job's processes have ended.
 //
 // The registration applies to every job of the organization, and a Vault role usually admits only
 // some of them, so a login that fails leaves the job without a Vault token and the session says why.
 // It is an error for a job that needs Vault (see vaultRequired).
 func MaterializeVaultToken(ctx context.Context, env map[string]string, dir string) (*VaultSession, error) {
 	token := env["VAULT_OIDC_RAW_TOKEN"]
-	if token == "" {
-		return nil, nil //nolint:nilnil // a job without a Vault registration has no session
-	}
 	address, role, namespace, authPath := env["VAULT_OIDC_ADDRESS"], env["VAULT_OIDC_ROLE"], env["VAULT_OIDC_NAMESPACE"], env["VAULT_OIDC_AUTH_PATH"]
-	caPEM := decodeVaultCACert(env["VAULT_OIDC_ENCODED_CACERT"])
+	encodedCACert := env["VAULT_OIDC_ENCODED_CACERT"]
 	for _, name := range vaultTransportVars {
 		delete(env, name)
 	}
+	if env["VAULT_TOKEN"] != "" {
+		return nil, nil //nolint:nilnil // the job supplies its token and owns its lifetime
+	}
+	if token == "" {
+		if vaultRequired(env) {
+			return nil, errors.New("a Vault token is required by TFC_VAULT_PROVIDER_AUTH but the job has no Vault login or VAULT_TOKEN")
+		}
+		return nil, nil //nolint:nilnil // a job without a Vault registration has no session
+	}
 
+	caPEM := decodeVaultCACert(encodedCACert)
 	var auth vaultAuth
 	client, err := newVaultClient(address, namespace, caPEM)
+	loginStarted := time.Now()
 	if err == nil {
 		auth, err = client.login(ctx, authPath, role, token)
 	}
@@ -390,7 +424,7 @@ func MaterializeVaultToken(ctx context.Context, env map[string]string, dir strin
 
 	keepCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
 	session := &VaultSession{client: client, auth: auth, stop: stop, done: make(chan struct{})}
-	go session.keep(keepCtx)
+	go session.keep(keepCtx, loginStarted)
 	defer session.CloseOnPanic() //nolint:contextcheck // the revocation outlives a canceled job
 	runEnv, err := vaultRunEnv(address, namespace, authPath, auth.ClientToken, role, caPEM, dir)
 	if err != nil {

@@ -61,7 +61,8 @@ type fakeAPI struct {
 	reapRunners      []string // the heartbeat names these lost runners of the pool for reaping
 	heartbeats       int
 	// free is the capacity the last heartbeat reported.
-	free int
+	free          int
+	registrations int
 	// keepOffering offers the same work again, as the API does until it is claimed.
 	keepOffering bool
 	// onStart runs when a job is claimed (POST /start), before the claim is answered.
@@ -144,6 +145,7 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case path == "/register":
+		f.registrations++
 		w.WriteHeader(http.StatusCreated)
 		writeJSON(runnercontract.RegisterResponse{RunnerID: "runner-1", RunnerAPIKey: "swr-1", Capabilities: f.capabilities, ActiveClaims: f.activeClaims})
 	case path == "/heartbeat":

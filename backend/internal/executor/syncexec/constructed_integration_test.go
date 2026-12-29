@@ -27,9 +27,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/google/uuid"
 	"github.com/michielvha/stackweaver/backend/internal/executor"
 	"github.com/michielvha/stackweaver/core/dbtest"
@@ -38,6 +40,7 @@ import (
 	"github.com/michielvha/stackweaver/core/repository"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 	"github.com/michielvha/stackweaver/core/services/ansible"
+	"gopkg.in/yaml.v3"
 	"gorm.io/gorm"
 )
 
@@ -303,6 +306,67 @@ func TestConstructedBuild_RowsNoLongerDerivedAreRemoved(t *testing.T) {
 	}
 	if build := f.onlyBuild(t); build.Status != models.InventorySyncStatusSuccessful {
 		t.Errorf("build status = %q, want %q", build.Status, models.InventorySyncStatusSuccessful)
+	}
+}
+
+func TestConstructedCommand_NullRulesPrepareInputInventory(t *testing.T) {
+	f := setupConstructedFixture(t)
+	if err := f.db.Model(f.constructed).UpdateColumn("source_vars", "null\n").Error; err != nil {
+		t.Fatalf("saving the constructed rules: %v", err)
+	}
+
+	inventory := f.storedInventory(t)
+	cmd, err := ansible.ConstructedCommand(f.inventories, f.export, &inventory)
+	if err != nil {
+		t.Fatalf("preparing the constructed command: %v", err)
+	}
+	var rules map[string]any
+	if err := yaml.Unmarshal([]byte(cmd.Files["constructed.yml"]), &rules); err != nil {
+		t.Fatalf("parsing the prepared rules: %v", err)
+	}
+	if diff := cmp.Diff(map[string]any{"plugin": "ansible.builtin.constructed", "strict": false}, rules); diff != "" {
+		t.Errorf("prepared rules differ (-want +got):\n%s", diff)
+	}
+
+	var input struct {
+		Ungrouped struct {
+			Hosts map[string]map[string]any `json:"hosts"`
+		} `json:"ungrouped"`
+	}
+	if err := json.Unmarshal([]byte(cmd.Files["00_input.json"]), &input); err != nil {
+		t.Fatalf("parsing the prepared input inventory: %v", err)
+	}
+	if got := input.Ungrouped.Hosts[f.hostName]["env"]; got != "prod" {
+		t.Errorf("prepared input host %q has env = %v, want prod", f.hostName, got)
+	}
+	wantArgs := []string{
+		"-i", runnercontract.SecretDirPlaceholder + "/00_input.json",
+		"-i", runnercontract.SecretDirPlaceholder + "/constructed.yml",
+		"--list", "--export",
+	}
+	if !slices.Equal(cmd.Args, wantArgs) {
+		t.Errorf("constructed command args = %q, want %q", cmd.Args, wantArgs)
+	}
+}
+
+func TestConstructedBuild_NullRulesUseInputInventory(t *testing.T) {
+	needAnsibleInventory(t)
+	f := setupConstructedFixture(t)
+	if err := f.db.Model(f.constructed).UpdateColumn("source_vars", "null\n").Error; err != nil {
+		t.Fatalf("saving the constructed rules: %v", err)
+	}
+
+	f.rebuild(t)
+
+	build := f.onlyBuild(t)
+	if build.Status != models.InventorySyncStatusSuccessful {
+		t.Fatalf("build status = %q, want successful: %s", build.Status, build.Error)
+	}
+	if n := f.count(t, "ansible_inventory_hosts", f.derivedHost.ID); n != 1 {
+		t.Errorf("hosts still reported by the input = %d, want 1", n)
+	}
+	if n := f.count(t, "ansible_inventory_groups", f.derivedGroup.ID); n != 0 {
+		t.Errorf("groups derived by the old rules = %d, want 0", n)
 	}
 }
 

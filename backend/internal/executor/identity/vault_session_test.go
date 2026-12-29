@@ -23,6 +23,8 @@ const testVaultToken = "hvs.placeholder" //nolint:gosec // G101: a fixture value
 type leasingVault struct {
 	mu          sync.Mutex
 	lease       time.Duration
+	loginDelay  time.Duration
+	renewDelay  time.Duration
 	loginStatus int
 	noRenew     bool
 	expires     time.Time
@@ -43,6 +45,7 @@ func (v *leasingVault) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		v.expires = time.Now().Add(v.lease)
+		time.Sleep(v.loginDelay)
 		_, _ = io.WriteString(w, auth)
 		return
 	}
@@ -53,6 +56,7 @@ func (v *leasingVault) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch action {
 	case "renew-self":
 		v.expires = time.Now().Add(v.lease)
+		time.Sleep(v.renewDelay)
 		_, _ = io.WriteString(w, auth)
 	case "revoke-self":
 		v.expires = time.Time{}
@@ -226,6 +230,52 @@ func TestVaultSession_RenewsAOneSecondLease(t *testing.T) {
 	}
 	if !vault.live() {
 		t.Error("the token expired between renewals")
+	}
+}
+
+func TestVaultSession_RenewsAfterADelayedLogin(t *testing.T) {
+	vault := &leasingVault{lease: time.Second, loginDelay: 650 * time.Millisecond}
+	srv := httptest.NewServer(vault)
+	defer srv.Close()
+	session, err := MaterializeVaultToken(t.Context(), vaultEnv(srv.URL, nil), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for vault.count("renew-self") < 2 && time.Now().Before(deadline) {
+		select {
+		case <-session.done:
+			t.Fatal("renewal stopped after the delayed login let the one-second token expire")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if vault.count("renew-self") < 2 || !vault.live() {
+		t.Fatal("the token did not stay live past its initial lease")
+	}
+}
+
+func TestVaultSession_KeepsRenewingAfterDelayedResponses(t *testing.T) {
+	vault := &leasingVault{lease: time.Second, renewDelay: 300 * time.Millisecond}
+	srv := httptest.NewServer(vault)
+	defer srv.Close()
+	session, err := MaterializeVaultToken(t.Context(), vaultEnv(srv.URL, nil), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for vault.count("renew-self") < 4 && time.Now().Before(deadline) {
+		select {
+		case <-session.done:
+			t.Fatal("renewal stopped while Vault was extending the one-second lease")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if vault.count("renew-self") < 4 || !vault.live() {
+		t.Fatal("the token did not stay live through four delayed renewals")
 	}
 }
 

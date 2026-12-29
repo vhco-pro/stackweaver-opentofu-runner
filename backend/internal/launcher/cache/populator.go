@@ -124,7 +124,11 @@ func (p *Populator) Promote(ctx context.Context, pr runnercontract.CachePromotio
 		}
 		poisoned := errors.Is(err, ErrPoisoned)
 		p.logf("Cache entry %s %s %s not promoted: %v", e.Kind, e.Name, e.Version, err)
-		return p.Store.DropCachePromotion(ctx, pr, err.Error(), poisoned)
+		reason := "the launcher could not verify the entry at its source; see the launcher's log for the cause"
+		if _, limited := errors.AsType[promotionLimit](err); poisoned || limited {
+			reason = err.Error()
+		}
+		return p.Store.DropCachePromotion(ctx, pr, reason, poisoned)
 	}
 	if e.SHA256 != "" && a.SHA256 != e.SHA256 {
 		reason := fmt.Sprintf("the source's %s %s %s hashes to %s, the job reported %s: an attempted poisoning", e.Kind, e.Name, e.Version, a.SHA256, e.SHA256)
@@ -134,13 +138,20 @@ func (p *Populator) Promote(ctx context.Context, pr runnercontract.CachePromotio
 	return p.Store.UploadCacheEntry(ctx, pr, a)
 }
 
+// promotionLimit is produced by the launcher and describes the limit that stopped a promotion.
+type promotionLimit string
+
+func (e promotionLimit) Error() string { return string(e) }
+
 // verify runs v within the promotion's bounds.
 func (p *Populator) verify(ctx context.Context, v Verifier, e runnercontract.CacheEntry, dir string) (*Artifact, error) {
 	timeout, limit := cmp.Or(p.Timeout, DefaultPromotionTimeout), cmp.Or(p.MaxScratch, DefaultMaxScratch)
-	tooLarge := fmt.Errorf("the entry and its source are larger than %d MiB", limit>>20)
+	tooLarge := promotionLimit(fmt.Sprintf("the entry and its source are larger than %d MiB", limit>>20))
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
-	timer := time.AfterFunc(timeout, func() { stop(fmt.Errorf("fetching and verifying the entry took longer than %s", timeout)) })
+	timer := time.AfterFunc(timeout, func() {
+		stop(promotionLimit(fmt.Sprintf("fetching and verifying the entry took longer than %s", timeout)))
+	})
 	defer timer.Stop()
 	go func() {
 		t := time.NewTicker(cmp.Or(p.scratchCheck, time.Second))
@@ -188,13 +199,10 @@ func httpClient() *http.Client { return &http.Client{Timeout: 5 * time.Minute} }
 const maxArtifactBytes int64 = 1 << 30
 
 // fetchTo downloads url into path and returns its sha256 and size.
-func fetchTo(ctx context.Context, c *http.Client, url, path string, headers map[string]string) (string, int64, error) {
+func fetchTo(ctx context.Context, c *http.Client, url, path string) (string, int64, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return "", 0, err
-	}
-	for k, v := range headers {
-		req.Header.Set(k, v)
 	}
 	resp, err := c.Do(req) //nolint:gosec // G107: the mirror block's or the upstream source's URL
 	if err != nil {
@@ -220,13 +228,10 @@ func fetchTo(ctx context.Context, c *http.Client, url, path string, headers map[
 }
 
 // fetchBytes downloads a small document.
-func fetchBytes(ctx context.Context, c *http.Client, url string, headers map[string]string) ([]byte, error) {
+func fetchBytes(ctx context.Context, c *http.Client, url string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
-	}
-	for k, v := range headers {
-		req.Header.Set(k, v)
 	}
 	resp, err := c.Do(req) //nolint:gosec // G107: the mirror block's or the upstream source's URL
 	if err != nil {

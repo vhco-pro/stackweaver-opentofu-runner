@@ -4,6 +4,7 @@ package launcher
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -382,6 +383,60 @@ func TestKubernetesWarnsAboutIdentityTokens(t *testing.T) {
 	}
 }
 
+// An in-process launcher warns at start that its jobs share its host, and a hosted one that they
+// belong to every organization; the isolating drivers do not warn (#1206).
+func TestInProcessLauncherWarnsAboutIsolation(t *testing.T) {
+	stubToolchains(t, "tofu", "ansible")
+	hosted := map[string]string{EnvHosted: "1", EnvHostedSecret: "s"}
+	cases := []struct {
+		name       string
+		env        map[string]string
+		want       bool
+		wantHosted bool
+	}{
+		{name: "default driver", env: map[string]string{}, want: true},
+		{name: "in-process named explicitly", env: map[string]string{EnvDriver: driver.NameInProcess}, want: true},
+		{name: "hosted in-process", env: hosted, want: true, wantHosted: true},
+		{name: "container", env: map[string]string{EnvDriver: driver.NameContainer}},
+		{name: "kubernetes", env: map[string]string{EnvDriver: driver.NameKubernetes}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := configFrom(t, tc.env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			i := slices.IndexFunc(cfg.Warnings, func(w string) bool { return strings.Contains(w, "no filesystem or network isolation") })
+			if got := i >= 0; got != tc.want {
+				t.Fatalf("isolation warning = %v, want %v (%v)", got, tc.want, cfg.Warnings)
+			}
+			if i >= 0 && strings.Contains(cfg.Warnings[i], "every organization") != tc.wantHosted {
+				t.Errorf("warning %q names every organization, want %v", cfg.Warnings[i], tc.wantHosted)
+			}
+		})
+	}
+}
+
+// The executable's startup logs the isolation warning, not only the configuration (#1206).
+func TestStartupLogsTheIsolationWarning(t *testing.T) {
+	stubToolchains(t, "tofu", "ansible")
+	for drv, want := range map[string]bool{driver.NameInProcess: true, driver.NameKubernetes: false} {
+		var warned []string
+		warnf := func(format string, args ...any) { warned = append(warned, fmt.Sprintf(format, args...)) }
+		factory := func(context.Context, Binary, Config, func(string) string) (driver.Driver, error) {
+			return newFakeDriver(drv), nil
+		}
+		env := envOf(map[string]string{EnvServer: "https://api.test", EnvToken: "swa-agent", EnvPoolID: "pool-1", EnvHealthAddr: "off", EnvDriver: drv})
+		if _, err := buildLauncher(t.Context(), bothExecutors(), env, nil, factory, t.Logf, warnf); err != nil {
+			t.Fatal(err)
+		}
+		got := slices.ContainsFunc(warned, func(w string) bool { return strings.Contains(w, "no filesystem or network isolation") })
+		if got != want {
+			t.Errorf("%s: startup logged the isolation warning = %v, want %v (%v)", drv, got, want, warned)
+		}
+	}
+}
+
 // startedLauncher runs the executable's own startup function, buildLauncher, against api with d as
 // the driver and logf as the client's log, so a value ConfigFromEnv parses reaches the launcher the
 // way the executable's does.
@@ -528,5 +583,27 @@ func TestStartedLauncherCollectsAtTheConfiguredInventoryInterval(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestHostedLauncherNeedsAnExplicitDriver(t *testing.T) {
+	cfg := Config{Hosted: true, Engines: []string{EngineTofu}}
+	_, err := DriverFromEnv(t.Context(), bothExecutors(), cfg, envOf(nil))
+	if err == nil || !strings.Contains(err.Error(), EnvDriver) {
+		t.Errorf("DriverFromEnv without %s = %v, want an explicit-driver error", EnvDriver, err)
+	}
+}
+
+func TestConcurrentInProcessLauncherWarnsAtStartup(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	launcher := New(Config{ServerURL: "http://127.0.0.1", Capacity: 2, PoolID: "test-pool"}, &driver.InProcess{})
+	var log strings.Builder
+	launcher.client.Log = func(format string, args ...any) { fmt.Fprintf(&log, format, args...) }
+	if err := launcher.Run(ctx); err == nil {
+		t.Fatal("registration unexpectedly succeeded")
+	}
+	if !strings.Contains(log.String(), "jobs that run together can read each other's files and credentials") {
+		t.Error("the launcher did not warn about running jobs in the same process")
 	}
 }

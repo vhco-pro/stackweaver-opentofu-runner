@@ -258,6 +258,57 @@ func galaxyServer(t *testing.T, published, served []byte) *httptest.Server {
 	return srv
 }
 
+func TestCollectionVerifierOnlyAuthenticatesToGalaxyOrigin(t *testing.T) {
+	const token = "Token cache-test-value"
+	const artifact = "collection fixture"
+	for _, mode := range []string{"same origin", "direct download", "redirect"} {
+		t.Run(mode, func(t *testing.T) {
+			check := func(w http.ResponseWriter, r *http.Request, want string) {
+				if r.Header.Get("Authorization") != want {
+					http.Error(w, "unexpected Authorization header", http.StatusForbidden)
+					return
+				}
+				_, _ = fmt.Fprint(w, artifact)
+			}
+			files := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				check(w, r, "")
+			}))
+			t.Cleanup(files.Close)
+			hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/artifact":
+					check(w, r, token)
+				case "/redirect":
+					if r.Header.Get("Authorization") != token {
+						http.Error(w, "missing Authorization header", http.StatusForbidden)
+						return
+					}
+					http.Redirect(w, r, files.URL+"/artifact", http.StatusFound)
+				default:
+					if r.URL.Path != "/api/v3/collections/acme/tools/versions/1.0.0/" || r.Header.Get("Authorization") != token {
+						http.Error(w, "unexpected metadata request", http.StatusForbidden)
+						return
+					}
+					link := "/artifact"
+					switch mode {
+					case "direct download":
+						link = files.URL + "/artifact"
+					case "redirect":
+						link = "/redirect"
+					}
+					_, _ = fmt.Fprintf(w, `{"download_url":%q,"artifact":{"sha256":%q}}`, link, digest([]byte(artifact)))
+				}
+			}))
+			t.Cleanup(hub.Close)
+			v := CollectionVerifier{Servers: []GalaxyServer{{URL: hub.URL + "/api/", Token: "cache-test-value"}}}
+			entry := runnercontract.CacheEntry{Kind: runnercontract.CacheKindCollection, Name: "acme.tools", Version: "1.0.0"}
+			if _, err := v.Verify(t.Context(), entry, t.TempDir()); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestCollectionVerifier_ChecksArtifactSHA256(t *testing.T) {
 	tarball := []byte("ansible.posix 2.2.2")
 	e := runnercontract.CacheEntry{Kind: runnercontract.CacheKindCollection, Name: "ansible.posix", Version: "2.2.2"}
@@ -581,5 +632,35 @@ func TestPopulator_BoundsOnePromotion(t *testing.T) {
 				t.Errorf("Promote = %v, dropped %v; want the entry dropped because it %s", err, store.dropped, c.reason)
 			}
 		})
+	}
+}
+
+func TestPopulatorKeepsSourceErrorsInLauncherLog(t *testing.T) {
+	const cause = "source answered with fixture response text"
+	var log strings.Builder
+	store := &recordingStore{}
+	p := &Populator{
+		Store:     store,
+		Logf:      func(format string, args ...any) { fmt.Fprintf(&log, format, args...) },
+		Verifiers: map[runnercontract.CacheKind]Verifier{runnercontract.CacheKindTofu: fakeVerifier{err: errors.New(cause)}},
+	}
+	promotion := runnercontract.CachePromotion{ID: "test", Entry: runnercontract.CacheEntry{Kind: runnercontract.CacheKindTofu, Version: "1.10.6"}}
+	if err := p.Promote(t.Context(), promotion); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.dropped) != 1 || strings.Contains(store.dropped[0], cause) {
+		t.Errorf("stored reasons = %q, want a reason without the source error", store.dropped)
+	}
+	if !strings.Contains(log.String(), cause) {
+		t.Error("launcher log lacks the source error")
+	}
+}
+
+func TestCacheGitInheritsOnlyItsSettings(t *testing.T) {
+	t.Setenv("STACKWEAVER_TOKEN", "fixture-token")
+	t.Setenv("GIT_SSL_CAINFO", "/etc/fixture.pem")
+	env := gitEnv()
+	if slices.Contains(env, "STACKWEAVER_TOKEN=fixture-token") || !slices.Contains(env, "GIT_SSL_CAINFO=/etc/fixture.pem") {
+		t.Error("cache git must inherit its CA setting without the launcher token")
 	}
 }

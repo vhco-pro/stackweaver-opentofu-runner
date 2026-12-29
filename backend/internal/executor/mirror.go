@@ -30,7 +30,7 @@ var systemCABundles = []string{
 var galaxyServerName = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 
 // MirrorEnv is the environment a job's tools run with for the deployment's mirror block (#933, D2):
-// the proxy variables, pip's index, the Galaxy servers' URLs and a CA bundle of the system roots
+// the proxy defaults, pip's index, the Galaxy servers' URLs and a CA bundle of the system roots
 // plus the deployment's extra roots, written into dir. A nil or empty block yields nothing. The
 // Galaxy tokens are not set here: GalaxyTokenEnv returns them for the ansible-galaxy commands.
 // The Galaxy server list itself is not set here, because a job's own ansible.cfg may name one;
@@ -52,6 +52,15 @@ func MirrorEnv(m *runnercontract.Mirror, dir string) (map[string]string, error) 
 	set(m.HTTPProxy, "HTTP_PROXY", "http_proxy")
 	set(m.HTTPSProxy, "HTTPS_PROXY", "https_proxy")
 	set(m.NoProxy, "NO_PROXY", "no_proxy")
+	// Tools disagree on which spelling wins. Use the deployment fallback only when
+	// the pool does not supply either spelling.
+	for _, lower := range []string{"http_proxy", "https_proxy", "no_proxy"} {
+		upper := strings.ToUpper(lower)
+		if os.Getenv(lower) != "" || os.Getenv(upper) != "" {
+			delete(env, lower)
+			delete(env, upper)
+		}
+	}
 	set(m.PipIndexURL, "PIP_INDEX_URL")
 	set(m.PipTrustedHost, "PIP_TRUSTED_HOST")
 	for _, s := range m.GalaxyServers {
@@ -110,7 +119,7 @@ func writeCABundle(extra, dir string) (string, error) {
 // MirrorEnv leaves them out, because its environment reaches the play, the run or the sync, where
 // the job's own code could read the deployment's credential. Each token comes with the settings that
 // decide where it is sent: a job's ansible.cfg may have a section for the same server, and Ansible
-// takes from it whatever the environment leaves unset. MirrorEnv sets the URL the same way.
+// takes from it whatever the environment leaves unset.
 func GalaxyTokenEnv(m *runnercontract.Mirror) []string {
 	if m == nil {
 		return nil
@@ -118,8 +127,9 @@ func GalaxyTokenEnv(m *runnercontract.Mirror) []string {
 	var env []string
 	for _, s := range m.GalaxyServers {
 		if galaxyServerName.MatchString(s.Name) && s.URL != "" && s.Token != "" {
-			server := "ANSIBLE_GALAXY_SERVER_" + strings.ToUpper(s.Name)
-			env = append(env, server+"_TOKEN="+s.Token, server+"_AUTH_URL=", server+"_VALIDATE_CERTS=true")
+			env = append(env, StoredGalaxyServerEnv(runnercontract.GalaxyServer{
+				Name: s.Name, URL: s.URL, Token: s.Token,
+			})...)
 		}
 	}
 	return env

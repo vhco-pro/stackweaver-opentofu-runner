@@ -47,6 +47,70 @@ func TestExecute_ARejectedVaultLogin(t *testing.T) {
 	}
 }
 
+func TestExecute_RequiresAVaultTokenBeforeStarting(t *testing.T) {
+	t.Setenv("VAULT_TOKEN", "machine-placeholder")
+	for _, tt := range []struct {
+		name, token, status string
+		loginInputs         bool
+	}{
+		{name: "missing token", status: "failed"},
+		{name: "workspace token", token: "workspace-placeholder", status: "completed"},
+		{name: "workspace token with login inputs", token: "workspace-placeholder", status: "completed", loginInputs: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newTofuHarness(t, "run-vault-required")
+			h.api.artifacts.EnvironmentVars = map[string]string{"TFC_VAULT_PROVIDER_AUTH": "true"}
+			if tt.token != "" {
+				h.api.artifacts.EnvironmentVars["VAULT_TOKEN"] = tt.token
+			}
+			if tt.loginInputs {
+				h.api.artifacts.EnvironmentVars["VAULT_OIDC_RAW_TOKEN"] = "eyJ.placeholder.token"
+			}
+			if res := h.execute(t, "plan"); res.Status != tt.status {
+				t.Fatalf("status = %q (%v), want %q", res.Status, res.Err, tt.status)
+			}
+			env := h.read(t, "plan.env")
+			if tt.token == "" {
+				if env != "" || !strings.Contains(h.api.completed.ErrorMessage, "Vault token is required") {
+					t.Fatal("the run must report the missing Vault token before starting the engine")
+				}
+			} else if !strings.Contains(env, "VAULT_TOKEN="+tt.token+"\n") ||
+				strings.Contains(env, "TERRAFORM_VAULT_SKIP_CHILD_TOKEN=") || strings.Contains(env, "VAULT_OIDC_RAW_TOKEN=") {
+				t.Error("the workspace's token or its provider defaults changed")
+			}
+		})
+	}
+}
+
+func TestExecute_VaultProviderUsesTheManagedTokenByDefault(t *testing.T) {
+	vault := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/auth/token/revoke-self" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		_, _ = w.Write([]byte(`{"auth":{"client_token":"placeholder","lease_duration":3600,"renewable":true}}`))
+	}))
+	defer vault.Close()
+	for _, tt := range []struct{ name, override, want string }{
+		{"default", "", "true"},
+		{"explicit override", "false", "false"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newTofuHarness(t, "run-vault-provider")
+			h.api.artifacts.EnvironmentVars = map[string]string{ //nolint:gosec // G101: fixture values, not credentials
+				"VAULT_OIDC_RAW_TOKEN": "eyJ.placeholder.token", "VAULT_OIDC_ADDRESS": vault.URL, "VAULT_OIDC_ROLE": "r",
+				"TERRAFORM_VAULT_SKIP_CHILD_TOKEN": tt.override,
+			}
+			if res := h.execute(t, "plan"); res.Status != "completed" {
+				t.Fatalf("plan = %+v", res)
+			}
+			if env := h.read(t, "plan.env"); !strings.Contains(env, "TERRAFORM_VAULT_SKIP_CHILD_TOKEN="+tt.want+"\n") {
+				t.Errorf("the engine did not get TERRAFORM_VAULT_SKIP_CHILD_TOKEN=%s", tt.want)
+			}
+		})
+	}
+}
+
 // The run's Vault token is revoked once, after the engine has finished with it.
 func TestExecute_RevokesTheVaultTokenAfterTheRun(t *testing.T) {
 	h := newTofuHarness(t, "run-revoke")

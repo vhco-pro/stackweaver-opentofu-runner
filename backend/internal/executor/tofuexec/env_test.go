@@ -33,7 +33,13 @@ var agentSecrets = map[string]string{
 }
 
 func TestRun_UserCodeCannotReadExecutorSecrets(t *testing.T) {
-	const version = "0.0.0-envtest" // never installed in /usr/local/bin, so the HOME fallback is used
+	const version = "0.0.0-envtest"                                           // never installed in /usr/local/bin, so the HOME fallback is used
+	const poolProxy = "http://pool-user:pool-password@pool.example.test:3128" //nolint:gosec // G101: a placeholder credential
+	const fallback = "http://deployment.example.test:3128"
+	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("http_proxy", "")
+	t.Setenv("HTTPS_PROXY", poolProxy)
+	t.Setenv("https_proxy", "")
 	home, record := t.TempDir(), t.TempDir()
 	t.Setenv("HOME", home)
 	for name, value := range agentSecrets {
@@ -60,7 +66,7 @@ exit 0
 	t.Cleanup(srv.Close)
 	c := executor.NewClient(srv.URL, "placeholder-job-token", "runner-1")
 	res, _ := run(t.Context(), c, Job{ID: "envtest", RunType: "plan"},
-		&runnercontract.TofuArtifacts{TofuVersion: version, EnvironmentVars: map[string]string{"TF_VAR_region": "eu-west-1", "HOME": home}}, Options{Console: io.Discard})
+		&runnercontract.TofuArtifacts{TofuVersion: version, Mirror: &runnercontract.Mirror{HTTPProxy: fallback, HTTPSProxy: fallback}, EnvironmentVars: map[string]string{"TF_VAR_region": "eu-west-1", "HOME": home}}, Options{Console: io.Discard})
 	exitCode, output, err := res.ExitCode, res.Output, res.Err
 	if err != nil || exitCode != 0 {
 		t.Fatalf("run = %d, %v (output %q)", exitCode, err, output)
@@ -81,6 +87,11 @@ exit 0
 			t.Fatalf("tofu %s recorded no environment: %v", sub, err)
 		}
 		check("tofu "+sub+" environment", string(data))
+		if !strings.Contains(string(data), "HTTPS_PROXY="+poolProxy+"\n") ||
+			strings.Contains(string(data), "https_proxy="+fallback+"\n") ||
+			!strings.Contains(string(data), "HTTP_PROXY="+fallback+"\n") {
+			t.Errorf("tofu %s did not prefer the pool HTTPS proxy and fall back for HTTP", sub)
+		}
 		if !strings.Contains(string(data), "TF_VAR_region=eu-west-1\n") {
 			t.Errorf("tofu %s was not handed the run's own TF_VAR_region", sub)
 		}

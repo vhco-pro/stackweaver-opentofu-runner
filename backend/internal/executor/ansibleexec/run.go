@@ -142,7 +142,6 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	events := apiSink{client: c, jobID: job.ID, mask: mask}
 
 	// The deployment's mirrors, proxy and CA, for the clone, the Galaxy install and the play alike.
-	// Its Galaxy tokens are given to the ansible-galaxy commands alone.
 	mirrorEnv, err := executor.MirrorEnv(arts.Mirror, secrets.Dir())
 	if err != nil {
 		return failed("Failed to apply the deployment's mirror settings: " + err.Error())
@@ -292,17 +291,24 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	if arts.Cache != nil {
 		galaxyCache.Entries = arts.Cache.Entries
 	}
-	mask.AddEnv(stages.tool)
+	galaxyEnv := stages.with()
+	mask.AddEnv(galaxyEnv)
+	passed, withheld := passedGalaxyServers(galaxyEnv, servers.authEnv)
+	// The deployment's and stored servers come last, so that theirs hold.
+	servers.authEnv = append(passed, servers.authEnv...)
 	mask.AddEnv(servers.authEnv)
 	var serversNote string
 	if len(servers.stored) > 0 {
 		serversNote = "Galaxy servers from the " + cfg.level + "'s stored file: " + strings.Join(servers.stored, ", ") + "\n"
 	}
+	for _, name := range withheld {
+		serversNote += "The launcher's credential for the Galaxy server " + name + " is not used: pass ANSIBLE_GALAXY_SERVER_" + name + "_URL through the launcher too\n"
+	}
 	galaxyCollections, galaxyRoles, galaxyErr := InstallGalaxyRequirements(jobCtx, events, GalaxyInstall{
 		JobDir:      workDir,
 		RepoDir:     repoDir,
 		PlaybookDir: playbookDir,
-		Env:         stages.with(),
+		Env:         galaxyEnv,
 		AuthEnv:     servers.authEnv,
 		Refused:     servers.conflict,
 		ServersNote: serversNote,

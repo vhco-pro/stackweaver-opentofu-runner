@@ -216,7 +216,7 @@ func serveRecoverySocket(ctx context.Context, config linuxRecoveryConfig, superv
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(result)
+			_ = json.NewEncoder(w).Encode(result) //nolint:errchkjson // the status is already sent; the caller fails to decode a short reply
 		})
 	}
 	mount("/execute", func(_ context.Context, in recoveryCall) (recoveryReply, error) {

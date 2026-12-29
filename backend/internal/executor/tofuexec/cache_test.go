@@ -183,10 +183,15 @@ provider "registry.opentofu.org/hashicorp/random" {
 // SHA256SUMS lists, for the populator to verify and promote.
 func TestExecute_ReportsADownloadedRelease(t *testing.T) {
 	const version = "0.0.2-cachetest"
+	const user, password = "mirror-fixture-user", "mirror-fixture-password"
 	release := tofuZip(t)
 	osName, arch, _ := strings.Cut(platform(), "_")
 	zipName := "tofu_" + version + "_" + osName + "_" + arch + ".zip"
 	rel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if u, p, ok := r.BasicAuth(); !ok || u != user || p != password {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		switch {
 		case strings.HasSuffix(r.URL.Path, "_SHA256SUMS"):
 			_, _ = fmt.Fprintf(w, "%s  %s\n", sum(release), zipName)
@@ -199,7 +204,7 @@ func TestExecute_ReportsADownloadedRelease(t *testing.T) {
 	t.Cleanup(rel.Close)
 	h, _ := cacheHarness(t, "run-cache-dl", nil)
 	h.api.artifacts.TofuVersion = version
-	h.api.artifacts.Mirror = &runnercontract.Mirror{TofuReleasesURL: rel.URL}
+	h.api.artifacts.Mirror = &runnercontract.Mirror{TofuReleasesURL: strings.Replace(rel.URL, "://", "://"+user+":"+password+"@", 1)}
 	if err := os.MkdirAll(filepath.Join(os.Getenv("HOME"), ".tofu-versions"), 0o750); err != nil { //nolint:gosec // G703: the test's own HOME
 		t.Fatal(err)
 	}
@@ -288,6 +293,7 @@ func TestExecute_PrefersTheCacheToAnEarlierDownload(t *testing.T) {
 // tried in order, the release base and the reason, never fork/exec (#1069, D1, AC1).
 func TestExecute_FailsWithTheResolutionReason(t *testing.T) {
 	const version = "0.0.9-failtest"
+	const userinfo = "mirror-fixture-user:mirror-fixture-password@"
 	osName, arch, _ := strings.Cut(platform(), "_")
 	zipName := "tofu_" + version + "_" + osName + "_" + arch + ".zip"
 	release := tofuZip(t)
@@ -296,6 +302,11 @@ func TestExecute_FailsWithTheResolutionReason(t *testing.T) {
 		w.WriteHeader(http.StatusGatewayTimeout)
 	}))
 	t.Cleanup(gateway.Close)
+	badRedirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "https://mirror.example.test/%zz?signature=redirect-fixture-signature")
+		w.WriteHeader(http.StatusFound)
+	}))
+	t.Cleanup(badRedirect.Close)
 	tampered := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "_SHA256SUMS") {
 			_, _ = fmt.Fprintf(w, "%s  %s\n", strings.Repeat("a", 64), zipName)
@@ -328,17 +339,22 @@ func TestExecute_FailsWithTheResolutionReason(t *testing.T) {
 		wantWhy   []string
 	}{
 		{
-			name: "the release host answers 504", releases: gateway.URL,
+			name: "the authenticated release host answers 504", releases: strings.Replace(gateway.URL, "://", "://"+userinfo, 1),
 			wantTried: "not in the image, ",
 			wantWhy:   []string{gateway.URL + " returned status 504 for " + zipName + " (3 attempts)"},
 		},
 		{
-			name: "nothing listens and the cache entry is unusable", releases: "http://127.0.0.1:1", cached: true,
+			name: "nothing listens and the cache entry is unusable", releases: "http://" + userinfo + "127.0.0.1:1", cached: true,
 			wantTried: "not in the image, not in the organization's cache, ",
 			wantWhy:   []string{"http://127.0.0.1:1 could not be reached for " + zipName, "connection refused", "(3 attempts)"},
 		},
 		{
-			name: "the release fails its checksum", releases: tampered.URL,
+			name: "the release redirects to an invalid signed address", releases: badRedirect.URL,
+			wantTried: "not in the image, ",
+			wantWhy:   []string{badRedirect.URL, "request failed"},
+		},
+		{
+			name: "the release fails its checksum", releases: strings.Replace(tampered.URL, "://", "://"+userinfo, 1),
 			wantTried: "not in the image, ",
 			wantWhy:   []string{tampered.URL, "checksum mismatch"},
 		},
@@ -358,6 +374,10 @@ func TestExecute_FailsWithTheResolutionReason(t *testing.T) {
 				t.Fatalf("plan = %+v, want failed", res)
 			}
 			log := runLog(h)
+			if strings.Contains(log, "mirror-fixture-user") || strings.Contains(log, "mirror-fixture-password") ||
+				strings.Contains(log, "redirect-fixture-signature") {
+				t.Error("engine resolution log contains mirror credentials")
+			}
 			want := "could not get OpenTofu " + version + ": " + tc.wantTried
 			if !strings.Contains(log, want) {
 				t.Errorf("run log %q does not hold %q", log, want)
@@ -371,7 +391,11 @@ func TestExecute_FailsWithTheResolutionReason(t *testing.T) {
 				t.Errorf("run log %q holds the message other than once", log)
 			}
 			if c := h.api.completed; c == nil || !strings.Contains(c.ErrorMessage, want) || strings.Contains(c.ErrorMessage, "fork/exec") {
-				t.Errorf("completion = %+v, want the message and no fork/exec", c)
+				t.Fatalf("completion = %+v, want the message and no fork/exec", c)
+			}
+			if strings.Contains(h.api.completed.ErrorMessage, "mirror-fixture-user") || strings.Contains(h.api.completed.ErrorMessage, "mirror-fixture-password") ||
+				strings.Contains(h.api.completed.ErrorMessage, "redirect-fixture-signature") {
+				t.Error("completion message contains mirror credentials")
 			}
 			if strings.Contains(log, "fork/exec") {
 				t.Errorf("run log %q describes the missing engine with fork/exec", log)
