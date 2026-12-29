@@ -83,13 +83,18 @@ func enginePlan(t *testing.T, h *tofuHarness, phase string) {
 		a.StateInput.SHA256 = sum(h.api.state)
 		a.StateInput.SizeBytes = int64(len(h.api.state))
 	}
-	h.api.plan = nil
+	h.api.plan, h.api.planModules = nil, nil
 	h.api.outputs = nil
 	h.api.checkpointKey = nil
 	if res := executeEngine(t, h, phase); res.Status != "completed" || len(h.api.plan) == 0 {
 		t.Fatalf("%s: %+v %s", phase, res, runLog(h))
 	}
 	a.Plan = &runnercontract.PlanDescriptor{Path: "/api/v2/runner/jobs/run-engine/plan", SizeBytes: int64(len(h.api.plan)), SHA256: sum(h.api.plan), StateInput: a.StateInput, InvocationSHA256: h.api.planInvocation, EngineSHA256: h.api.planEngine}
+	if modules := h.api.planModules; len(modules) != 0 {
+		a.Plan.Modules = &runnercontract.BlobRef{
+			Path: "/api/v2/runner/jobs/run-engine/plan-modules", SizeBytes: int64(len(modules)), SHA256: sum(modules),
+		}
+	}
 }
 
 func checkEngineState(t *testing.T, raw []byte, present bool) {

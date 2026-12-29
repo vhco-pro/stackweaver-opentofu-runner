@@ -214,6 +214,9 @@ type Exit struct {
 	Reason string
 	// NeverRan is a placement the cluster never started and that is gone: its job can be placed again.
 	NeverRan bool
+	// Confirmed says that nothing of the placement runs any more. An end without it is the driver's best
+	// answer, as when a pod's node was lost.
+	Confirmed bool
 }
 
 // ErrNotFound is returned for a placement that no longer exists.
@@ -273,6 +276,12 @@ type ImageDigester interface {
 // running wait to be stopped (#1426).
 type AcceptGate interface {
 	Accepting() bool
+}
+
+// StopProver is implemented by a driver whose Kill returns without an error, and whose Wait returns
+// ErrNotFound, only once nothing of the placement runs any more. Kubernetes answers a stop when it has accepted it, so its driver does not.
+type StopProver interface {
+	KillProvesEnd()
 }
 
 // Driver places executors.

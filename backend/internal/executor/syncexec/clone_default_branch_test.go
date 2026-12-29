@@ -30,23 +30,25 @@ func TestExecute_ConfigurationSnapshotFollowsRemoteHEAD(t *testing.T) {
 	require.NoError(t, err)
 
 	for _, tc := range []struct {
-		name, remoteHEAD, commit, fetchRef, wantCommit, wantContent string
+		name, remoteHEAD, branch, commit, fetchRef, wantCommit, wantBranch, wantContent string
 	}{
-		{"manual before default moves", "trunk", "", "", trunk, "- hosts: trunk\n"},
-		{"push before default moves", "trunk", pushed, "refs/heads/trunk", pushed, "- hosts: pushed\n"},
-		{"push after default moves", "develop", pushed, "refs/heads/trunk", pushed, "- hosts: pushed\n"},
-		{"manual after default moves", "develop", "", "", develop, "- hosts: develop\n"},
+		{"manual before default moves", "trunk", "", "", "", trunk, "trunk", "- hosts: trunk\n"},
+		{"push before default moves", "trunk", "", pushed, "refs/heads/trunk", pushed, "", "- hosts: pushed\n"},
+		{"push after default moves", "develop", "", pushed, "refs/heads/trunk", pushed, "", "- hosts: pushed\n"},
+		{"manual after default moves", "develop", "", "", "", develop, "develop", "- hosts: develop\n"},
+		{"manual tracking an explicit branch", "develop", "trunk", "", "", trunk, "trunk", "- hosts: trunk\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gitIn(t, bare, "symbolic-ref", "HEAD", "refs/heads/"+tc.remoteHEAD)
 			api := &fakeAPI{arts: runnercontract.WorkItemArtifacts{
 				ContractVersion: runnercontract.Version, JobID: "wi-default", Kind: "configuration_snapshot",
-				Clone:  &runnercontract.CloneSource{URL: url, Commit: tc.commit, FetchRef: tc.fetchRef, Username: "oauth2", Token: token},
+				Clone:  &runnercontract.CloneSource{URL: url, Branch: tc.branch, Commit: tc.commit, FetchRef: tc.fetchRef, Username: "oauth2", Token: token},
 				Mirror: &runnercontract.Mirror{CACertificates: string(caPEM)},
 			}}
 			result := Execute(t.Context(), executor.NewClient(api.serve(t).URL, "job-token", "runner"), "wi-default", Options{WorkRoot: t.TempDir()})
 			require.Equal(t, "completed", result.Status, result.ErrorMessage)
 			require.Equal(t, tc.wantCommit, api.commit)
+			require.Equal(t, tc.wantBranch, api.branch)
 			dir := t.TempDir()
 			require.NoError(t, executor.ExtractTarGz(bytes.NewReader(api.snapshot), dir))
 			data, err := os.ReadFile(filepath.Join(dir, "site.yml")) //nolint:gosec // G304: a file in the test's own directory

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/michielvha/stackweaver/backend/internal/launcher/driver"
@@ -387,7 +388,7 @@ func TestKubernetesWarnsAboutIdentityTokens(t *testing.T) {
 func startedLauncher(t *testing.T, api *fakeAPI, d driver.Driver, env map[string]string, logf func(string, ...any)) *Launcher {
 	t.Helper()
 	full := map[string]string{
-		EnvServer: api.srv.URL, EnvToken: "swa-agent", EnvPoolID: "pool-1", EnvHealthAddr: "off", EnvDriver: driver.NameKubernetes,
+		EnvServer: api.url(), EnvToken: "swa-agent", EnvPoolID: "pool-1", EnvHealthAddr: "off", EnvDriver: driver.NameKubernetes,
 	}
 	maps.Copy(full, env)
 	factory := func(context.Context, Binary, Config, func(string) string) (driver.Driver, error) { return d, nil }
@@ -402,28 +403,30 @@ func startedLauncher(t *testing.T, api *fakeAPI, d driver.Driver, env map[string
 	return l
 }
 
-// runUntilStopped runs l and returns a function that stops it and waits for Run to return.
+// runUntilStopped runs l and registers cleanup. The returned function also stops and joins it.
 func runUntilStopped(t *testing.T, l *Launcher) func() {
 	t.Helper()
-	ctx, stop := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		_ = l.Run(ctx)
 	}()
-	return func() {
-		stop()
+	stop := func() {
+		cancel()
 		select {
 		case <-done:
 		case <-time.After(15 * time.Second):
 			t.Fatal("Run did not return within fifteen seconds")
 		}
 	}
+	t.Cleanup(stop)
+	return stop
 }
 
 // A launcher started from its environment sweeps at the RUNNER_REAP_INTERVAL it was given. The
-// bounds are loose, so a delayed process still passes, and do not overlap, so a fixed interval
-// fails at one of the two settings: no cadence gives at least 15 periodic sweeps in two seconds at
+// counts use the synctest clock. The ranges do not overlap, so a fixed interval fails at one of
+// the two settings: no cadence gives at least 15 periodic sweeps in two seconds at
 // 40ms and at most 12 at 200ms.
 func TestStartedLauncherSweepsAtTheConfiguredReapInterval(t *testing.T) {
 	for _, c := range []struct {
@@ -432,29 +435,32 @@ func TestStartedLauncherSweepsAtTheConfiguredReapInterval(t *testing.T) {
 	}{{"40ms", 15, 1 << 30}, {"200ms", 1, 12}} {
 		t.Run(c.interval, func(t *testing.T) {
 			t.Parallel()
-			api := newFakeAPI(t, runnercontract.CapabilityJobToken, runnercontract.CapabilityClaimRecovery)
-			d := newFakeDriver("kubernetes")
-			l := startedLauncher(t, api, d, map[string]string{EnvReapInterval: c.interval}, nil)
-			own := func() int {
-				d.mu.Lock()
-				defer d.mu.Unlock()
-				n := 0
-				for _, sel := range d.reaped {
-					if sel[driver.LabelRunner] == "runner-1" {
-						n++
+			synctest.Test(t, func(t *testing.T) {
+				api := newFakeAPIHandler(runnercontract.CapabilityJobToken, runnercontract.CapabilityClaimRecovery)
+				d := newFakeDriver("kubernetes")
+				l := startedLauncher(t, api, d, map[string]string{EnvReapInterval: c.interval}, nil)
+				own := func() int {
+					d.mu.Lock()
+					defer d.mu.Unlock()
+					n := 0
+					for _, sel := range d.reaped {
+						if sel[driver.LabelRunner] == "runner-1" {
+							n++
+						}
 					}
+					return n
 				}
-				return n
-			}
-			stop := runUntilStopped(t, l)
-			eventually(t, "the startup sweep", func() bool { return own() >= 1 })
-			first := own()
-			time.Sleep(2 * time.Second)
-			periodic := own() - first
-			stop()
-			if periodic < c.min || periodic > c.max {
-				t.Errorf("RUNNER_REAP_INTERVAL=%s: %d periodic sweeps in 2s after the startup sweep, want %d to %d", c.interval, periodic, c.min, c.max)
-			}
+				l.client.http.Transport = claimRecoveryRoundTrip(api.roundTrip)
+				stop := runUntilStopped(t, l)
+				eventually(t, "the startup sweep", func() bool { return own() >= 1 })
+				first := own()
+				time.Sleep(2 * time.Second)
+				periodic := own() - first
+				stop()
+				if periodic < c.min || periodic > c.max {
+					t.Errorf("RUNNER_REAP_INTERVAL=%s: %d periodic sweeps in 2s after the startup sweep, want %d to %d", c.interval, periodic, c.min, c.max)
+				}
+			})
 		})
 	}
 }
@@ -490,34 +496,37 @@ func TestStartedLauncherCollectsAtTheConfiguredInventoryInterval(t *testing.T) {
 	}{{time.Second, 15 * time.Second, 3}, {4 * time.Second, 12 * time.Second, 1}} {
 		t.Run(c.interval.String(), func(t *testing.T) {
 			t.Parallel()
-			api := newFakeAPI(t, runnercontract.CapabilityJobToken, runnercontract.CapabilityClaimRecovery)
-			d := &slowReadDriver{fakeDriver: newFakeDriver("kubernetes")}
-			l := startedLauncher(t, api, d, map[string]string{EnvInventoryInterval: c.interval.String()}, nil)
-			stop := runUntilStopped(t, l)
-			eventually(t, "the first collection", func() bool {
+			synctest.Test(t, func(t *testing.T) {
+				api := newFakeAPIHandler(runnercontract.CapabilityJobToken, runnercontract.CapabilityClaimRecovery)
+				d := &slowReadDriver{fakeDriver: newFakeDriver("kubernetes")}
+				l := startedLauncher(t, api, d, map[string]string{EnvInventoryInterval: c.interval.String()}, nil)
+				l.client.http.Transport = claimRecoveryRoundTrip(api.roundTrip)
+				stop := runUntilStopped(t, l)
+				eventually(t, "the first collection", func() bool {
+					d.mu.Lock()
+					defer d.mu.Unlock()
+					return len(d.ends) >= 1
+				})
+				time.Sleep(c.window)
+				stop()
 				d.mu.Lock()
-				defer d.mu.Unlock()
-				return len(d.ends) >= 1
+				starts, ends := slices.Clone(d.starts), slices.Clone(d.ends)
+				d.mu.Unlock()
+				more := 0
+				for _, s := range starts[1:] {
+					if s.Sub(ends[0]) <= c.window {
+						more++
+					}
+				}
+				if more < c.minMore {
+					t.Errorf("RUNNER_INVENTORY_INTERVAL=%s: %d more collections within %s of the first, want at least %d", c.interval, more, c.window, c.minMore)
+				}
+				for i := 1; i < len(starts); i++ {
+					if gap := starts[i].Sub(ends[i-1]); gap < c.interval {
+						t.Errorf("RUNNER_INVENTORY_INTERVAL=%s: collection %d began %s after the previous one ended, want at least %s", c.interval, i, gap, c.interval)
+					}
+				}
 			})
-			time.Sleep(c.window)
-			stop()
-			d.mu.Lock()
-			starts, ends := slices.Clone(d.starts), slices.Clone(d.ends)
-			d.mu.Unlock()
-			more := 0
-			for _, s := range starts[1:] {
-				if s.Sub(ends[0]) <= c.window {
-					more++
-				}
-			}
-			if more < c.minMore {
-				t.Errorf("RUNNER_INVENTORY_INTERVAL=%s: %d more collections within %s of the first, want at least %d", c.interval, more, c.window, c.minMore)
-			}
-			for i := 1; i < len(starts); i++ {
-				if gap := starts[i].Sub(ends[i-1]); gap < c.interval {
-					t.Errorf("RUNNER_INVENTORY_INTERVAL=%s: collection %d began %s after the previous one ended, want at least %s", c.interval, i, gap, c.interval)
-				}
-			}
 		})
 	}
 }

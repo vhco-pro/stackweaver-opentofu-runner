@@ -18,11 +18,15 @@ package syncexec
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/michielvha/stackweaver/core/jsonexact"
+	"github.com/michielvha/stackweaver/core/runnercontract"
 )
 
 // fakeEnginePluginFailure behaves like ansible-core 2.21 when the plugin a source names raises:
@@ -214,4 +218,86 @@ func TestRunAnsibleInventory_MissingEngineIsAnError(t *testing.T) {
 	if inventory != nil {
 		t.Errorf("inventory = %v, want nil", inventory)
 	}
+}
+
+// fakeEngineExactNumbers prints a host whose variables a float decode would change (#1274, AC-01):
+// an integer above 2^53, a float written 1.0, an exponent, a decimal past float precision and the
+// same values nested.
+const fakeEngineExactNumbers = `#!/bin/sh
+printf '%s' '{"_meta": {"hostvars": {"h1": {"big": 9007199254740993, "ratio": 1.0, "small": 1.230e-5, "precise": 0.1234567890123456789, "nested": {"ids": [9007199254740993, 1.0]}}}}, "all": {"children": ["ungrouped"]}, "ungrouped": {"hosts": ["h1"]}}'
+`
+
+// exactNumberPaths are the AC-01 values at their paths under h1's host variables.
+var exactNumberPaths = []struct {
+	path []any
+	want json.Number
+}{
+	{[]any{"big"}, "9007199254740993"},
+	{[]any{"ratio"}, "1.0"},
+	{[]any{"small"}, "1.230e-5"},
+	{[]any{"precise"}, "0.1234567890123456789"},
+	{[]any{"nested", "ids", 0}, "9007199254740993"},
+	{[]any{"nested", "ids", 1}, "1.0"},
+}
+
+// assertExactHostVars checks the AC-01 values under _meta.hostvars.h1 of a decoded inventory.
+func assertExactHostVars(t *testing.T, inventory map[string]any) {
+	t.Helper()
+	meta, _ := inventory["_meta"].(map[string]any)
+	hostvars, _ := meta["hostvars"].(map[string]any)
+	h1, ok := hostvars["h1"].(map[string]any)
+	if !ok {
+		t.Fatalf("no host variables for h1 in %v", inventory)
+	}
+	for _, tc := range exactNumberPaths {
+		var cur any = h1
+		for _, step := range tc.path {
+			switch s := step.(type) {
+			case string:
+				m, _ := cur.(map[string]any)
+				cur = m[s]
+			case int:
+				a, _ := cur.([]any)
+				if s >= len(a) {
+					t.Fatalf("%v: array too short in %v", tc.path, h1)
+				}
+				cur = a[s]
+			}
+		}
+		n, ok := cur.(json.Number)
+		if !ok {
+			t.Errorf("%v: got %T (%v), want json.Number %s", tc.path, cur, cur, tc.want)
+			continue
+		}
+		if n != tc.want {
+			t.Errorf("%v: got %s, want %s", tc.path, n, tc.want)
+		}
+	}
+}
+
+func TestRunAnsibleInventory_KeepsExactNumbers(t *testing.T) {
+	fakeAnsibleInventory(t, fakeEngineExactNumbers)
+
+	inventory, _, err := RunAnsibleInventory(
+		t.Context(), []string{"-i", "/tmp/source.yml", "--list"}, InventoryCommandEnv(os.Environ(), nil), &bytes.Buffer{},
+	)
+	if err != nil {
+		t.Fatalf("RunAnsibleInventory: %v", err)
+	}
+	assertExactHostVars(t, inventory)
+}
+
+func TestInventory_TransportKeepsExactNumbers(t *testing.T) {
+	fakeAnsibleInventory(t, fakeEngineExactNumbers)
+
+	var result runnercontract.WorkResult
+	if err := inventory(t.Context(), []string{"-i", "/tmp/source.yml", "--list"},
+		InventoryCommandEnv(os.Environ(), nil), &bytes.Buffer{}, &result); err != nil {
+		t.Fatalf("inventory: %v", err)
+	}
+	var decoded map[string]any
+	if err := jsonexact.Unmarshal(result.Inventory, &decoded); err != nil {
+		t.Fatalf("decoding result.Inventory: %v\n%s", err, result.Inventory)
+	}
+	assertExactHostVars(t, decoded)
 }

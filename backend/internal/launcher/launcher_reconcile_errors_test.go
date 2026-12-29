@@ -595,7 +595,7 @@ func TestReconcileRecovery_ReportsTheStopOfAnEndedJob(t *testing.T) {
 				if len(reports) != tt.want || launcher.running() != 0 {
 					t.Fatalf("the launcher reported %+v and still runs %d, want %d reports and none", reports, launcher.running(), tt.want)
 				}
-				if tt.want == 1 && (reports[0].Attempt != 2 || reports[0].Status != "failed" || keys[0] != "Bearer runner-token" || !stopped) {
+				if tt.want == 1 && (reports[0].Attempt != 2 || reports[0].Status != "failed" || keys[0] != "Bearer runner-token" || !reports[0].Stopped || !stopped) {
 					t.Errorf("the launcher reported %+v with %q, after the stop %t; want attempt 2 with its own key", reports[0], keys[0], stopped)
 				}
 			})

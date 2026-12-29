@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/michielvha/stackweaver/backend/internal/executor/outputmask"
+	"github.com/michielvha/stackweaver/core/jsonexact"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 )
 
@@ -61,7 +62,7 @@ func newJobMask(arts *runnercontract.AnsibleArtifacts) *outputmask.Mask {
 	m.AddURLs(arts.AnsibleCfg)
 	// The passwords an inventory names itself.
 	var inventory any
-	if json.Unmarshal([]byte(arts.InventoryContent), &inventory) == nil {
+	if jsonexact.Unmarshal([]byte(arts.InventoryContent), &inventory) == nil {
 		m.AddVariables(inventory)
 	}
 	for name, value := range arts.EnvironmentVars {

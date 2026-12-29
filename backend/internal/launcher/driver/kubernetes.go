@@ -378,7 +378,7 @@ func exitOf(p k8s.Pod, pullTimeout time.Duration) (Exit, bool) {
 			if p.Status.Phase == "Failed" && p.Status.Reason != "" {
 				reason = strings.TrimSuffix(p.Status.Reason+": "+p.Status.Message, ": ")
 			}
-			return Exit{Code: cs.State.Terminated.ExitCode, Reason: reason}, true
+			return Exit{Code: cs.State.Terminated.ExitCode, Reason: reason, Confirmed: true}, true
 		}
 		if cs.Name == "executor" && cs.State.Waiting != nil && isStuck(cs.State.Waiting.Reason, pullExpired) {
 			return Exit{Code: exitCodeUnreported, Reason: cs.State.Waiting.Reason + ": " + cs.State.Waiting.Message}, true
@@ -398,7 +398,7 @@ func exitOf(p k8s.Pod, pullTimeout time.Duration) (Exit, bool) {
 	}
 	switch p.Status.Phase {
 	case "Succeeded":
-		return Exit{Code: 0}, true
+		return Exit{Code: 0, Confirmed: true}, true
 	case "Failed":
 		// The executor did not end on its own: it never reported.
 		reason := strings.TrimSpace(strings.Trim(p.Status.Reason+": "+p.Status.Message, ": "))
@@ -524,7 +524,8 @@ func (d *Kubernetes) Wait(ctx context.Context, p Placement) (exit Exit, err erro
 		err := d.Client.Get(ctx, k8s.Pods, d.Namespace, p.ID, &pod)
 		if errors.Is(err, k8s.ErrNotFound) {
 			if d.wasKilled(p.ID) {
-				return Exit{Code: exitCodeStopped}, nil
+				// The node confirmed the stop, unless the pod was deleted without a grace for its image.
+				return Exit{Code: exitCodeStopped, Confirmed: unpulled == nil}, nil
 			}
 			if unpulled != nil {
 				return *unpulled, nil

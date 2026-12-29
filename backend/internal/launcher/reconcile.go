@@ -207,16 +207,21 @@ func (l *Launcher) recoverPlacement(ctx context.Context, s *supervised) {
 	if known && s.jobID != "" && l.recoverMutation(ctx, s, expected) {
 		return
 	}
-	watching := false
+	watching, over := false, false
 	recovery := ctx
 	defer func() {
 		if watching {
 			return
 		}
-		if l.removeRecovered(recovery, s.placement) && s.placement.Canceled && known && s.ansibleJob() {
+		confirmed, proven := l.removeRecovered(recovery, s.placement)
+		canceled := confirmed && s.placement.Canceled && (s.ansibleJob() || s.tofuRun())
+		// An apply past its time limit is over for the API, which keeps its workspace locked until this report.
+		apply := proven && over && s.tofuRun() && expected.Phase == "apply"
+		if known && (canceled || apply) {
 			// The executor may have been killed before it could report the stop. The API gives out no
-			// token for a job that is over, so the launcher reports it with its own key.
-			s.expected = expected
+			// token for a job that is over, so the launcher reports it with its own key. When the
+			// executor did report, the API answers that the job is over, which ends the delivery.
+			s.expected, s.stopped = expected, proven
 			l.deliverFailure(recovery, s, "the job's placement was stopped after its launcher restarted")
 		}
 	}()
@@ -272,6 +277,7 @@ func (l *Launcher) recoverPlacement(ctx context.Context, s *supervised) {
 		request.Placed = true
 		token, err := l.client.JobToken(ctx, s.jobID, request)
 		if terminalRefusal(err) {
+			over = true
 			if errors.As(err, &response) && response.ErrorCode == runnercontract.ErrorCodeJobDeleted {
 				s.placement.Canceled = true
 			}
@@ -302,12 +308,17 @@ func (l *Launcher) recoverPlacement(ctx context.Context, s *supervised) {
 			defer cancel()
 		}
 		if s.placement.Ended {
+			brief, cancel := context.WithTimeout(ctx, 5*time.Second)
+			exit, err := l.driver.Wait(brief, s.placement)
+			cancel()
+			s.stopped = l.confirmsEnd(exit, err)
 			l.deliverFailure(ctx, s, "the job's placement ended while its launcher was down")
 			return
 		}
 		watching = true
 		l.client.logf("Re-attaching to job %s (%s)", s.jobID, s.placement.ID)
 		l.watch(ctx, s, time.Duration(token.TimeoutSeconds)*time.Second)
+		l.reportStop(recovery, s)
 		return
 	}
 }
@@ -334,12 +345,12 @@ func (l *Launcher) refusedAndEnded(ctx context.Context, s *supervised, err error
 // confirms that the placement has ended or is gone, so its caller holds the slot until then, and it
 // tries a failed stop again. When ctx ends, at a hard drain, it stops the placement once more and
 // leaves the rest to its grace period. It reports whether the end was confirmed, which that of a pod on
-// a lost node is not.
-func (l *Launcher) removeRecovered(ctx context.Context, placement driver.Placement) (confirmed bool) {
+// a lost node is not, and whether it was proven (confirmsEnd).
+func (l *Launcher) removeRecovered(ctx context.Context, placement driver.Placement) (confirmed, proven bool) {
 	job := placement.Labels[driver.LabelJob]
 	for {
 		var over bool
-		if over, confirmed = l.stopRecovered(ctx, placement); over {
+		if over, confirmed, proven = l.stopRecovered(ctx, placement); over {
 			break
 		}
 		if !l.waitRecovery(ctx) {
@@ -350,7 +361,7 @@ func (l *Launcher) removeRecovered(ctx context.Context, placement driver.Placeme
 	if err := l.remove(ctx, placement); err != nil {
 		l.client.logf("Removing %s of job %s: %v", placement.ID, job, err)
 	}
-	return confirmed
+	return confirmed, proven
 }
 
 // driverAnswerTime is how long an engine or cluster gets to answer, beyond a stop's grace period.
@@ -371,24 +382,25 @@ func (l *Launcher) kill(ctx context.Context, placement driver.Placement) error {
 }
 
 // stopRecovered stops a placement and reports whether the wait for its end is over, because the driver
-// says that it ended or ctx ended after a stop that was accepted, and whether the end is confirmed.
-func (l *Launcher) stopRecovered(ctx context.Context, placement driver.Placement) (over, confirmed bool) {
+// says that it ended or ctx ended after a stop that was accepted, and whether the end is confirmed
+// and proven.
+func (l *Launcher) stopRecovered(ctx context.Context, placement driver.Placement) (over, confirmed, proven bool) {
 	var exit driver.Exit
 	err := l.kill(ctx, placement)
 	if err == nil || errors.Is(err, driver.ErrStopUnconfirmed) {
 		if exit, err = l.driver.Wait(ctx, placement); ctx.Err() != nil {
-			return true, false
+			return true, false, false
 		}
 	}
 	if err == nil || errors.Is(err, driver.ErrNotFound) {
-		return true, exit.Reason != driver.LostNodeReason
+		return true, exit.Reason != driver.LostNodeReason, l.confirmsEnd(exit, err)
 	}
 	// It may have ended although its stop failed.
 	brief, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if exit, ended := l.driver.Wait(brief, placement); ended == nil || errors.Is(ended, driver.ErrNotFound) {
-		return true, exit.Reason != driver.LostNodeReason
+		return true, exit.Reason != driver.LostNodeReason, l.confirmsEnd(exit, ended)
 	}
 	l.client.logf("Stopping %s of job %s failed, trying again: %v", placement.ID, placement.Labels[driver.LabelJob], err)
-	return false, false
+	return false, false, false
 }

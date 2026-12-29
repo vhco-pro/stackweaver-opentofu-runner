@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -30,6 +31,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -70,6 +72,27 @@ init)
   [ -f .terraform.lock.hcl ] && cp .terraform.lock.hcl "$rec/init_lock"
   echo "OpenTofu has been successfully initialized!" ;;
 plan)
+  if [ -f "$rec/quiet-output" ]; then
+    printf 'Waiting for a resource\nUnterminated output'
+    touch "$rec/printed"
+    exec sleep 60
+  fi
+  if [ -f "$rec/killed-output" ]; then
+    printf 'Creating a resource\nInterrupted resource output'
+    kill -KILL "$$"
+  fi
+  if [ -f "$rec/burst-output" ]; then
+    i=0
+    while [ "$i" -lt 4096 ]; do
+      printf 'Engine output while the log API is stalled, line %04d\n' "$i"
+      i=$((i + 1))
+      if [ "$i" -eq 100 ]; then
+        while [ ! -f "$rec/sending" ]; do sleep 0.01; done
+      fi
+    done
+    touch "$rec/printed"
+    exit 1
+  fi
   [ -f "$rec/hang" ] && { touch "$rec/hanging"; exec sleep 60; }
   [ -f "$rec/leave" ] && sleep "$(cat "$rec/leave")" >/dev/null 2>&1 &
   for a in "$@"; do case "$a" in -out=*) out="${a#-out=}" ;; -var-file=*) cp "${a#-var-file=}" "$rec/varfile" ;; esac; done
@@ -110,6 +133,7 @@ type fakeTofuAPI struct {
 	plan                  []byte // stored by POST /plan, served by GET /plan
 	planInvocation        string
 	planEngine            string
+	planModules           []byte
 	outputs               []runnercontract.JobOutputRequest
 	state                 []byte
 	completed             *runnercontract.JobCompleteRequest
@@ -137,7 +161,10 @@ func (f *fakeTofuAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_, _ = w.Write(f.plan)
 	case strings.HasSuffix(r.URL.Path, "/plan-modules") && r.Method == http.MethodPost:
+		f.planModules, _ = io.ReadAll(r.Body)
 		_, _ = w.Write([]byte(`{"status":"stored"}`))
+	case strings.HasSuffix(r.URL.Path, "/plan-modules"):
+		_, _ = w.Write(f.planModules)
 	case strings.HasSuffix(r.URL.Path, "/admit-mutation"):
 		var request runnercontract.MutationAdmissionRequest
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
@@ -145,7 +172,7 @@ func (f *fakeTofuAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		proof, ok := request.Verify(f.checkpointKey)
-		if !ok || !slices.Equal(proof.EphemeralVariables, []string{"credential"}) {
+		if !ok || (f.admissionInputs == nil && !slices.Equal(proof.EphemeralVariables, []string{"credential"})) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
@@ -589,6 +616,92 @@ func TestExecute_StreamsPhaseState(t *testing.T) {
 	}
 }
 
+func TestExecute_ApplyPublishesStateWhileLogRequestWaits(t *testing.T) {
+	const runID = "run-state-before-log"
+	h := newTofuHarness(t, runID)
+	h.prepare(t)
+	h.api.plan = []byte("saved-plan-for-" + runID + "\n")
+	h.api.artifacts.Plan = &runnercontract.PlanDescriptor{
+		Path: "/api/v2/runner/jobs/" + runID + "/plan", SizeBytes: int64(len(h.api.plan)),
+	}
+
+	release := make(chan struct{})
+	stateStored := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/output") {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			if bytes.Contains(body, []byte("Apply complete!")) {
+				<-release
+			}
+		}
+		h.api.ServeHTTP(w, r)
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/state") {
+			close(stateStored)
+		}
+	}))
+	defer srv.Close()
+	client := executor.NewClient(srv.URL, "placeholder-job-token", "runner-1")
+	done := make(chan Result, 1)
+	go func() {
+		done <- Execute(t.Context(), client, Job{ID: runID, RunType: "apply"}, Options{Console: io.Discard})
+	}()
+
+	select {
+	case <-stateStored:
+	case <-time.After(2 * time.Second):
+		t.Error("workspace state upload waited for the apply log request")
+	}
+	close(release)
+	if res := <-done; res.Status != "completed" {
+		t.Fatalf("apply = %+v, want completed", res)
+	}
+}
+
+func TestExecute_ApplyCompletesWhenStoppedDuringStateUpload(t *testing.T) {
+	const runID = "run-stop-during-state"
+	h := newTofuHarness(t, runID)
+	h.prepare(t)
+	h.api.plan = []byte("saved-plan-for-" + runID + "\n")
+	h.api.artifacts.Plan = &runnercontract.PlanDescriptor{
+		Path: "/api/v2/runner/jobs/" + runID + "/plan", SizeBytes: int64(len(h.api.plan)),
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	stopped := make(chan time.Time, 1)
+	stopPlacement := sync.OnceFunc(func() {
+		stopped <- time.Now()
+		stop()
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/state") {
+			// Receiving the state body means the engine has already returned.
+			defer stopPlacement()
+		}
+		h.api.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	client := executor.NewClient(srv.URL, "placeholder-job-token", "runner-1")
+
+	res := Execute(ctx, client, Job{ID: runID, RunType: "apply"}, Options{Console: io.Discard})
+	h.api.mu.Lock()
+	defer h.api.mu.Unlock()
+	if ctx.Err() == nil || !bytes.Contains(h.api.state, []byte(`"serial":2`)) {
+		t.Fatal("the test did not stop the executor during the new state's upload")
+	}
+	if elapsed := time.Since(<-stopped); elapsed >= 60*time.Second {
+		t.Errorf("placement stopped after %s, want it to end within the 60-second kill grace", elapsed)
+	}
+	if res.Status != "completed" || h.api.completed == nil || h.api.completed.Status != "completed" {
+		t.Fatalf("apply status = %q, reported %+v, want completed", res.Status, h.api.completed)
+	}
+}
+
 // The job's registry token reaches tofu as TF_TOKEN_<host>, and the deployment's provider mirror
 // as a CLI configuration file tofu is pointed at.
 func TestExecute_RegistryTokenAndMirrorReachTofu(t *testing.T) {
@@ -748,4 +861,172 @@ func TestExecute_AnInterruptedPlanIsNotCanceled(t *testing.T) {
 	if res.Status != "failed" || h.api.completed == nil || h.api.completed.Status != "failed" || !strings.Contains(h.api.completed.ErrorMessage, "interrupted") {
 		t.Errorf("result %q, completion %+v; want a failure that says it was interrupted", res.Status, h.api.completed)
 	}
+}
+
+func TestExecute_StreamsOutputWhileEngineIsSilent(t *testing.T) {
+	h := newTofuHarness(t, "run-quiet")
+	h.prepare(t)
+	if err := os.WriteFile(filepath.Join(h.record, "quiet-output"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		Execute(ctx, h.client, Job{ID: "run-quiet", RunType: "plan-only"}, Options{Console: io.Discard})
+	}()
+	defer func() {
+		stop()
+		<-done
+	}()
+
+	if !waitForOutputTest(t, func() bool {
+		_, err := os.Stat(filepath.Join(h.record, "printed"))
+		return err == nil
+	}) {
+		t.Fatal("the fake engine did not print its line")
+	}
+	if !waitForOutputTest(t, func() bool {
+		return strings.Contains(h.api.planOutput(), "Waiting for a resource\n")
+	}) {
+		t.Fatal("the API did not receive the line within two seconds of the engine going silent")
+	}
+	select {
+	case <-done:
+		t.Fatal("the engine ended before its live output was checked")
+	default:
+	}
+	if got := h.api.planOutput(); strings.Contains(got, "Unterminated output") {
+		t.Errorf("the API received an unfinished line while the engine was running")
+	}
+	stop()
+	<-done
+	if got := h.api.planOutput(); !strings.HasSuffix(got, "Waiting for a resource\nUnterminated output") {
+		t.Errorf("the API did not receive the remainder on cancellation. Got %q", got)
+	}
+}
+
+func TestExecute_FlushesOutputFromKilledEngine(t *testing.T) {
+	h := newTofuHarness(t, "run-killed")
+	if err := os.WriteFile(filepath.Join(h.record, "killed-output"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if res := h.execute(t, "plan-only"); res.Status != "failed" {
+		t.Fatalf("the killed engine returned %q, want failed", res.Status)
+	}
+	const want = "Creating a resource\nInterrupted resource output"
+	if got := h.api.planOutput(); !strings.HasSuffix(got, want) {
+		t.Fatalf("API received %q, want it to end with %q", got, want)
+	}
+}
+
+func TestExecute_EngineDoesNotWaitForLogAPI(t *testing.T) {
+	h := newTofuHarness(t, "run-stalled-output")
+	h.prepare(t)
+	if err := os.WriteFile(filepath.Join(h.record, "burst-output"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const prefix = "Engine output while the log API is stalled, line "
+	var stalled atomic.Bool
+	printedAll := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/output") && !stalled.Load() {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			if bytes.Contains(body, []byte(prefix)) && stalled.CompareAndSwap(false, true) {
+				if err := os.WriteFile(filepath.Join(h.record, "sending"), nil, 0o600); err != nil {
+					t.Error(err)
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				// Model an API that takes two seconds to accept the first batch.
+				timer := time.NewTimer(2 * time.Second)
+				defer timer.Stop()
+				select {
+				case <-r.Context().Done():
+					return
+				case <-printedAll:
+				}
+				select {
+				case <-r.Context().Done():
+					return
+				case <-timer.C:
+				}
+			}
+		}
+		h.api.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	client := executor.NewClient(srv.URL, "placeholder-job-token", "runner-1")
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	done := make(chan Result, 1)
+	go func() {
+		done <- Execute(ctx, client, Job{ID: "run-stalled-output", RunType: "plan-only"}, Options{Console: io.Discard})
+	}()
+	if !waitForOutputTest(t, func() bool {
+		_, err := os.Stat(filepath.Join(h.record, "sending"))
+		return err == nil
+	}) {
+		close(printedAll)
+		stop()
+		<-done
+		t.Fatal("the log API did not receive the first engine batch")
+	}
+	printed := waitForOutputTest(t, func() bool {
+		_, err := os.Stat(filepath.Join(h.record, "printed"))
+		return err == nil
+	})
+	close(printedAll)
+	if !printed {
+		stop()
+	}
+	if res := <-done; res.Status != "failed" {
+		t.Errorf("the fake engine returned %q, want failed", res.Status)
+	}
+	if !printed {
+		t.Fatal("the fake engine could not finish writing while the log API withheld its response")
+	}
+	var want strings.Builder
+	for i := range 4096 {
+		fmt.Fprintf(&want, "%s%04d\n", prefix, i)
+	}
+	got := h.api.planOutput()
+	_, engineOutput, _ := strings.Cut(got, prefix)
+	if prefix+engineOutput != want.String() {
+		t.Errorf("the API received %d engine lines, want all 4096 exactly once and in order", strings.Count(got, prefix))
+	}
+}
+
+func (f *fakeTofuAPI) planOutput() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var output strings.Builder
+	for _, req := range f.outputs {
+		if req.Stream == "plan" {
+			output.WriteString(req.Output)
+		}
+	}
+	return output.String()
+}
+
+func waitForOutputTest(t *testing.T, ready func() bool) bool {
+	t.Helper()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	for !ready() {
+		select {
+		case <-timer.C:
+			return false
+		case <-ticker.C:
+		}
+	}
+	return true
 }

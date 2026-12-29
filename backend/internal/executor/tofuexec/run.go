@@ -69,7 +69,9 @@ type Result struct {
 	Manifest           *runnercontract.CacheManifest
 	privateDiagnostics []byte
 	mutationProgress   *runnercontract.SignedMutationProgress
-	warning            string // a line for the job's log, from a supervisor that has no client
+	// stateLost says that a state the apply left was neither stored nor kept.
+	stateLost bool
+	warning   string // a line for the job's log, from a supervisor that has no client
 }
 
 // Execute runs one phase of an OpenTofu run end to end: it fetches the artifacts, runs the engine
@@ -90,7 +92,7 @@ func Execute(ctx context.Context, c *executor.Client, job Job, opts Options) Res
 			c.ReportRefusal(ctx, job.ID, phase, err)
 		}
 		res := Result{Status: "failed", ExitCode: 1, Err: err, Output: fmt.Sprintf("Failed to download artifacts: %v", err)}
-		complete(ctx, c, job, res, "", false)
+		complete(ctx, c, job, res, "", false, nil)
 		return res
 	}
 	job.lock = &providerLockCheck{assignment: arts.ProviderLock, log: func(line string) {
@@ -109,17 +111,24 @@ func Execute(ctx context.Context, c *executor.Client, job Job, opts Options) Res
 			job.cache = newCacheUse(c, opts.CacheDir, arts.Cache, "", opts.CacheRemoteExhausted)
 		}
 		res := runPreparedMutation(ctx, c, job, &arts, opts.MutationSupervisor)
-		complete(ctx, c, job, res, "", false)
+		complete(ctx, c, job, res, "", false, nil)
 		return res
 	}
 	res, planJSON := run(ctx, c, job, &arts, opts)
-	complete(ctx, c, job, res, planJSON, arts.PlanOptions != nil && arts.PlanOptions.RefreshOnly)
+	var generated *map[string]string
+	if isPlan && job.RunType != "plan-only" && res.Status == "completed" {
+		if arts.GeneratedTFCEnvironment == nil {
+			arts.GeneratedTFCEnvironment = map[string]string{}
+		}
+		generated = &arts.GeneratedTFCEnvironment
+	}
+	complete(ctx, c, job, res, planJSON, arts.PlanOptions != nil && arts.PlanOptions.RefreshOnly, generated)
 	return res
 }
 
 // complete reports a phase's result, with the plan's resource counts after a successful plan.
-func complete(ctx context.Context, c *executor.Client, job Job, res Result, planJSON string, refreshOnly bool) {
-	req := runnercontract.JobCompleteRequest{Status: res.Status, ExitCode: res.ExitCode, Output: res.Output}
+func complete(ctx context.Context, c *executor.Client, job Job, res Result, planJSON string, refreshOnly bool, generated *map[string]string) {
+	req := runnercontract.JobCompleteRequest{Status: res.Status, ExitCode: res.ExitCode, Output: res.Output, StateLost: res.stateLost, GeneratedTFCEnvironment: generated}
 	if job.lock != nil {
 		req.ProviderLock = job.lock.observation
 	}
@@ -152,7 +161,7 @@ func complete(ctx context.Context, c *executor.Client, job Job, res Result, plan
 
 // run executes the phase. It watches the job's status and stops the engine when the API says the
 // job is over for this executor.
-func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.TofuArtifacts, opts Options) (Result, string) {
+func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.TofuArtifacts, opts Options) (res Result, plan string) {
 	if job.lock == nil {
 		job.lock = &providerLockCheck{assignment: arts.ProviderLock}
 	}
@@ -221,13 +230,38 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		vars["HOME"] = home
 	}
 
-	// The saved plan holds ordinary inputs. Apply needs fresh values for ephemeral inputs only.
+	runEnv := tofu.RunEnv
+	if job.lock.readonly() {
+		runEnv = tofu.ReadonlyRunEnv
+	}
+	engineEnv := func() []string {
+		return append(runEnv(vars), "TF_DATA_DIR="+dataDir, "TF_WORKSPACE=default", "TF_IN_AUTOMATION=1")
+	}
+	// Init resolves module sources from the configuration before apply reads the saved plan.
+	initEnv := engineEnv()
+	tfEnv := initEnv
+
+	// Only ephemeral inputs get a fresh variable file during saved-plan apply.
 	_, isPlan, _ := phaseArgs(job.RunType, "", "", nil)
 	inputs := arts
-	if !isPlan && len(arts.Variables) != 0 {
+	if !isPlan && (len(arts.Variables) != 0 || len(arts.GeneratedTFCEnvironment) != 0) {
 		names, err := ephemeralVariables(terraformDir)
 		if err != nil {
 			return failed("", err)
+		}
+		if len(arts.GeneratedTFCEnvironment) != 0 {
+			generated, err := applyTFCEnvironment(terraformDir, arts.GeneratedTFCEnvironment, names)
+			if err != nil {
+				return failed("", err)
+			}
+			for key := range arts.GeneratedTFCEnvironment {
+				_, keep := generated[key]
+				_, configured := arts.EnvironmentVars[key]
+				if !keep && !configured {
+					delete(vars, key)
+				}
+			}
+			tfEnv = engineEnv()
 		}
 		inputs = &runnercontract.TofuArtifacts{
 			Variables: map[string]string{}, VariablesHCL: arts.VariablesHCL, RunVariableKeys: arts.RunVariableKeys,
@@ -286,13 +320,6 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	if err != nil {
 		return failed("", errors.New(strings.TrimSuffix(engine, "\n")))
 	}
-	runEnv := tofu.RunEnv
-	if job.lock.readonly() {
-		runEnv = tofu.ReadonlyRunEnv
-	}
-	tfEnv := runEnv(vars)
-	tfEnv = append(tfEnv, "TF_DATA_DIR="+dataDir, "TF_WORKSPACE=default", "TF_IN_AUTOMATION=1")
-
 	// The apply phase applies the plan phase's saved plan as it is (AC6): never a second plan,
 	// which would apply something nobody reviewed. OpenTofu refuses a saved plan the state moved
 	// past, and that refusal is the run's failure. The plan is fetched before init so init installs
@@ -335,7 +362,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	// init fetches the module sources; private git:: modules get the credential the organization
 	// granted the workspace, through the broker, which closes before plan or apply starts (#1384).
 	logLine := func(line string) { writeLogLine(ctx, c, job.ID, logPhase, line+"\n", stdout) }
-	out, err := initWithGitCredentials(ctx, jobGitCredentials{c: c, jobID: job.ID}, secrets.Dir(), self, tfEnv, logLine,
+	out, err := initWithGitCredentials(ctx, jobGitCredentials{c: c, jobID: job.ID}, secrets.Dir(), self, initEnv, logLine,
 		func(env []string, started func(pid int)) ([]byte, error) {
 			initArgs := []string{"init", "-no-color", "-input=false", "-reconfigure"}
 			if job.lock.readonly() {
@@ -411,7 +438,8 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	cmd.WaitDelay = 60 * time.Second
 
 	fullOutput := executor.NewTail(executor.MaxReportedOutput)
-	streamer := &streamWriter{ctx: runCtx, client: c, jobID: job.ID, phase: logPhase, buffer: &bytes.Buffer{}, lastSend: time.Now(), planned: planned}
+	// API cancellation stops the engine. Log delivery uses the placement's grace.
+	streamer := newStreamWriter(ctx, c, job.ID, logPhase, planned)
 	cmd.Stdout, cmd.Stderr = jobOutputWriters(streamer, fullOutput, stdout, stderr)
 	// The log opens with what the organization's cache supplied (AC33).
 	if line := cache.summary(); line != "" {
@@ -423,24 +451,38 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		restored = readRestoredState(terraformDir)
 	}
 	runErr := executor.Run(runCtx, cmd)
-	streamer.final = true
-	streamer.flush() //nolint:contextcheck // the writer carries the run's context
 
-	// Stopped by the API (canceled, revoked) or by the driver stopping the placement (SIGTERM).
-	stopped := errors.Is(context.Cause(runCtx), executor.ErrJobStopped) || ctx.Err() != nil
+	// Fix the command's outcome before delivering state and logs. A stop during that delivery
+	// cannot interrupt an apply that already succeeded.
+	cause := context.Cause(runCtx)
+	stopped := runErr != nil && (errors.Is(cause, executor.ErrJobStopped) || ctx.Err() != nil)
+	var interrupted chan bool
+	if stopped {
+		// Check the reason while state and logs are being delivered, within the same kill grace.
+		interrupted = make(chan bool, 1)
+		go func() { interrupted <- c.Interrupted(ctx, job.ID, cause) }()
+	}
 
 	// However an apply ended, the state it left is the only record of what it changed: a failed or
 	// stopped one has often created resources already. It is stored before the outcome is decided: an
-	// apply without a stored state never completed.
+	// apply without a stored state never completed. Start the upload while the log sender is running
+	// so it can use the time left before a forced stop.
 	var stateErr error
 	if !isPlan {
-		if stateErr = saveState(ctx, c, job.ID, terraformDir, restored, runErr == nil && !stopped, stdout); stateErr != nil {
-			writeLogLine(ctx, c, job.ID, logPhase, "Stackweaver: "+stateErr.Error()+"\n", stdout)
+		logState := func(line string) {
+			_, _ = io.WriteString(stdout, line)
+			streamer.writeDiagnostic(line)
 		}
+		var lost bool
+		if lost, stateErr = saveState(ctx, c, job.ID, terraformDir, restored, runErr == nil, logState); stateErr != nil {
+			logState("Stackweaver: " + stateErr.Error() + "\n")
+		}
+		defer func() { res.stateLost = lost }()
 	}
+	streamer.close()
 
 	if stopped {
-		if c.Interrupted(ctx, job.ID, context.Cause(runCtx)) {
+		if <-interrupted {
 			return failed(fullOutput.String(), executor.ErrInterrupted)
 		}
 		return Result{Status: "canceled", ExitCode: 1, Output: fullOutput.String(), Err: runErr}, ""
@@ -683,50 +725,118 @@ func extractPlanJSON(ctx context.Context, tfBinary, dir string, env []string, pl
 	return string(out), nil
 }
 
-// maxStateBytes bounds a state the executor reads; the API refuses larger uploads.
-const maxStateBytes = 512 << 20
+// maxStateBytes bounds a state the executor reads; the API refuses larger uploads. maxKeptBytes bounds
+// a state file it has kept instead, which it never reads into memory: the API's limit for those.
+// Variables so that a test can lower them.
+var (
+	maxStateBytes int64 = 512 << 20
+	maxKeptBytes  int64 = 1 << 30
+)
 
-// readStateFile reads a state file in a run's directory, or returns nil when it is missing or empty.
-// OpenTofu creates the file empty when it locks the state, before it writes any.
+// errStateTooLarge is a state file over maxStateBytes.
+var errStateTooLarge = errors.New("the state is too large")
+
+// openStateFile opens a state file in a run's directory and returns its size, or no file when it is
+// missing or empty. OpenTofu creates the file empty when it locks the state, before it writes any.
 //
 // What ran there may have left anything under the name. The normal state may be a relative link inside
 // the directory; a link out of it, or one with an absolute target, is refused. The emergency file is
 // OpenTofu's own and never a link, so one is refused: it could name an older state. Only a regular file
-// is read, because a pipe could block forever, and its size is checked before it is read into memory.
-func readStateFile(dir, name string) ([]byte, error) {
+// is opened for reading, because a pipe could block forever.
+func openStateFile(dir, name string) (file *os.File, size int64, err error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer func() { _ = root.Close() }()
 	if named, err := root.Lstat(name); err == nil && name == managedEmergencyFile && !named.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", name)
+		return nil, 0, fmt.Errorf("%s is not a regular file", name)
 	}
-	file, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	file, err = root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, 0, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	defer func() { _ = file.Close() }()
 	info, err := file.Stat()
 	switch {
 	case err != nil:
-		return nil, fmt.Errorf("examining %s: %w", name, err)
+		err = fmt.Errorf("examining %s: %w", name, err)
 	case !info.Mode().IsRegular():
-		return nil, fmt.Errorf("%s is not a regular file", name)
-	case info.Size() > maxStateBytes:
-		return nil, fmt.Errorf("%s is larger than %d bytes", name, maxStateBytes)
+		err = fmt.Errorf("%s is not a regular file", name)
+	case info.Size() > 0:
+		return file, info.Size(), nil
+	}
+	_ = file.Close()
+	return nil, 0, err
+}
+
+// readStateFile reads a state file in a run's directory, or returns nil when it is missing or empty. Its
+// size is checked before it is read into memory.
+func readStateFile(dir, name string) ([]byte, error) {
+	file, size, err := openStateFile(dir, name)
+	if file == nil {
+		return nil, err
+	}
+	defer func() { _ = file.Close() }()
+	tooLarge := fmt.Errorf("%w: %s is larger than %d bytes", errStateTooLarge, name, maxStateBytes)
+	if size > maxStateBytes {
+		return nil, tooLarge
 	}
 	data, err := io.ReadAll(io.LimitReader(file, maxStateBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("reading %s: %w", name, err)
 	}
-	if len(data) > maxStateBytes {
-		return nil, fmt.Errorf("%s is larger than %d bytes", name, maxStateBytes)
+	if int64(len(data)) > maxStateBytes {
+		return nil, tooLarge
 	}
 	return data, nil
+}
+
+// otherStateFiles opens what an apply left beside candidate, the state it can store, or beside nothing:
+// files that are too large to become current, cut off, or do not continue the state the apply started
+// from. They too can be the only record of what the apply did. A file that holds the restored state or
+// candidate is left out. unusable says what is wrong with them. all is false when one cannot be kept: it is
+// no regular file, cannot be read or is too large. The caller closes the files.
+func otherStateFiles(dir string, restored restoredState, candidate []byte, unusable error) (files []executor.StateFile, all bool) {
+	all = true
+	for _, name := range []string{managedStateFile, managedEmergencyFile} {
+		file, size, err := openStateFile(dir, name)
+		if file == nil {
+			all = all && err == nil // what is no regular file is not opened
+			continue
+		}
+		f := executor.StateFile{File: file, Size: size, Err: unusable}
+		sum := sha256.New()
+		if size > maxKeptBytes { // before it is read: a sparse file can be of any size
+			err = errStateTooLarge
+		} else {
+			_, err = io.Copy(sum, io.NewSectionReader(file, 0, size))
+		}
+		sum.Sum(f.SHA256[:0])
+		unchanged := name == managedStateFile && restored.known && restored.stateHeader != nil && restored.digest == hex.EncodeToString(f.SHA256[:])
+		if err != nil || unchanged || candidate != nil && f.SHA256 == sha256.Sum256(candidate) {
+			_ = file.Close()
+			all = all && err == nil
+			continue
+		}
+		f.Reason = keptFileReason(dir, name)
+		files = append(files, f)
+	}
+	return files, all
+}
+
+// keptFileReason is the code a state file is kept with, by what keeps it from becoming current.
+func keptFileReason(dir, name string) string {
+	data, err := readStateFile(dir, name)
+	if errors.Is(err, errStateTooLarge) {
+		return runnercontract.ErrorCodeStatePublicationSize
+	}
+	if _, incomplete := describeState(data, name); err != nil || incomplete != nil {
+		return runnercontract.ErrorCodeStateInvalid
+	}
+	return runnercontract.ErrorCodeStateSuperseded
 }
 
 // stateHeader is what tells one state from another. serial is -1 when the state names none that can be
@@ -851,76 +961,76 @@ func leftState(dir string, restored restoredState, succeeded bool) ([]byte, erro
 	return data, err
 }
 
-// saveState stores the state an apply left, and holds on to it until the API has it, refuses it or
-// the job is stopped. Its error is written for the person reading the run.
-func saveState(ctx context.Context, c *executor.Client, jobID, dir string, restored restoredState, succeeded bool, console io.Writer) error {
-	data, err := leftState(dir, restored, succeeded)
+// saveState delivers everything an apply left as its state, and holds on to it until the API has stored
+// it, has kept it, refuses both or the job is stopped. The state that can become current goes first. The
+// last delivery is marked final only when nothing the engine left is missing, because the API then takes
+// no other state of this apply. lost reports that something is. The error is written for the person
+// reading the run.
+func saveState(ctx context.Context, c *executor.Client, jobID, dir string, restored restoredState, succeeded bool, logLine func(string)) (lost bool, err error) {
+	data, unusable := leftState(dir, restored, succeeded)
+	if data == nil && unusable == nil {
+		return false, nil
+	}
+	all := true
+	var kept *executor.StateKeptError
 	if data != nil {
-		if err != nil {
-			logger.Warnf("Job %s left a state file that could not be used: %v", jobID, err)
-		}
-		err = c.SaveState(ctx, jobID, data, func(err error) {
-			writeLogLine(ctx, c, jobID, "apply", fmt.Sprintf("Stackweaver: storing the state failed and is being retried until this run is stopped: %v\n", err), console)
+		err = c.SaveState(ctx, jobID, data, unusable == nil, func(err error) {
+			logLine(fmt.Sprintf("Stackweaver: storing the state failed and is being retried until this run is stopped: %v\n", err))
 		})
-	}
-	if err != nil {
-		return fmt.Errorf("the state could not be stored, so the workspace can still have the state from before this apply. "+
-			"Compare this log with your infrastructure before the next run: %w", err)
-	}
-	return nil
-}
-
-// streamWriter streams engine output to the API, at most once a second or every 4 KiB, with the
-// phase's per-resource state parsed from everything so far (AC8): at most every phaseStateEvery and
-// on the final flush, which the API stores as the run's RunPhaseState.
-type streamWriter struct {
-	ctx      context.Context //nolint:containedctx // the writer lives exactly as long as the phase it streams
-	client   *executor.Client
-	jobID    string
-	phase    string
-	buffer   *bytes.Buffer
-	lastSend time.Time
-	// planned are the saved plan's resource changes, which an apply's state starts from.
-	planned []logparser.PlannedResource
-	// final is set before the last flush, which always carries the phase state.
-	final     bool
-	log       phaseLog
-	nextState time.Time
-}
-
-// phaseStateEvery bounds how often a phase's log is parsed for its state. A long log takes a while to
-// parse, so the next parse also waits ten times as long as the last one took.
-const phaseStateEvery = 2 * time.Second
-
-func (w *streamWriter) Write(p []byte) (int, error) {
-	_, _ = w.log.Write(p)
-	n, err := w.buffer.Write(p)
-	if time.Since(w.lastSend) > time.Second || w.buffer.Len() > 4096 {
-		w.flush()
-	}
-	return n, err
-}
-
-// flush sends what is buffered. AUD-028: synchronously, so one executor is the sole, ordered writer
-// of its run's log.
-func (w *streamWriter) flush() {
-	if w.buffer.Len() == 0 && !w.final {
-		return
-	}
-	req := runnercontract.JobOutputRequest{Output: w.buffer.String(), Stream: w.phase}
-	w.buffer.Reset()
-	w.lastSend = time.Now()
-	if began := time.Now(); w.final || began.After(w.nextState) {
-		if parsed, err := logparser.ParseApplyLogs(w.log.String(), w.planned); err == nil {
-			req.PhaseState = &runnercontract.PhaseState{Phase: w.phase, Resources: parsed.Resources, Summary: parsed.Summary}
+		switch {
+		case errors.As(err, &kept):
+			err = keptStateError(kept)
+		case err != nil:
+			all = false
+			err = fmt.Errorf("the state could not be stored or kept, so the workspace can still have the state from before this apply. "+
+				"The only copy was %s or %s in the executor's work directory %s, which goes when the executor exits. "+
+				"Compare this log with your infrastructure before the next run: %w", managedStateFile, managedEmergencyFile, dir, err)
 		}
-		w.nextState = time.Now().Add(max(phaseStateEvery, 10*time.Since(began)))
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(w.ctx), 10*time.Second)
-	defer cancel()
-	if err := w.client.Output(ctx, w.jobID, req); err != nil {
-		logger.Warnf("Failed to send job output: %v", err)
+	if unusable == nil {
+		return !all, err
 	}
+	// Only now, because reading a large file takes time that the state above must not wait for.
+	files, opened := otherStateFiles(dir, restored, data, unusable)
+	defer func() {
+		for _, f := range files {
+			_ = f.File.Close()
+		}
+	}()
+	if data != nil && opened && len(files) == 0 {
+		return !all, err
+	}
+	all = all && opened
+
+	keepErr := c.KeepStateFiles(ctx, jobID, files, all)
+	allKept := all && (keepErr == nil || errors.As(keepErr, &kept))
+	if keepErr == nil || allKept {
+		keepErr = unusable
+	}
+	if data != nil {
+		logger.Warnf("Job %s left a state file that could not be used: %v", jobID, unusable)
+		other := fmt.Errorf("the engine also left a state file that could not be used and could not be kept. "+
+			"Compare this log with your infrastructure before the next run: %w", keepErr)
+		if allKept {
+			other = fmt.Errorf("the engine also left a state file that could not be used (%w). Stackweaver kept it: someone with full access to the workspace's state "+
+				"can download it from the workspace's States tab. Compare this log with your infrastructure before the next run", unusable)
+		}
+		return !allKept, errors.Join(err, other)
+	}
+	switch {
+	case allKept && kept != nil:
+		return false, keptStateError(kept)
+	case allKept && len(files) > 0:
+		return false, nil // the API had stored it already
+	}
+	return true, fmt.Errorf("the state could not be stored, so the workspace can still have the state from before this apply. "+
+		"Compare this log with your infrastructure before the next run: %w", keepErr)
+}
+
+func keptStateError(kept *executor.StateKeptError) error {
+	return fmt.Errorf("the state this apply left was not made the workspace's current state (%s), so the workspace does not show what this apply did. "+
+		"Stackweaver kept the state: someone with full access to the workspace's state can download it from the workspace's States tab and bring it back. "+
+		"Compare this log with your infrastructure before the next run", kept.Reason)
 }
 
 // writeLogLine copies executor output to the console and the run's phase log.
@@ -1041,6 +1151,7 @@ func runVars(ctx context.Context, arts *runnercontract.TofuArtifacts, secrets *e
 		}
 		vars["TF_CLI_CONFIG_FILE"] = path
 	}
+	maps.Copy(vars, arts.GeneratedTFCEnvironment)
 	maps.Copy(vars, arts.EnvironmentVars)
 	if err := identity.MaterializeAWSWebIdentityToken(vars, secrets.Dir()); err != nil {
 		return nil, nil, fmt.Errorf("writing the AWS web identity token: %w", err)

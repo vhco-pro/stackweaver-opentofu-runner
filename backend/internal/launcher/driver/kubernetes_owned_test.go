@@ -252,6 +252,10 @@ func TestKubernetesExitOfReadsInitContainersAndUnreportedFailures(t *testing.T) 
 			if exit.Code == exitCodeCompleted || exit.Code == exitCodeFailed || exit.Code == exitCodeStopped {
 				t.Errorf("exit code %d is one the executor reports itself, so the launcher would never report this failure", exit.Code)
 			}
+			// The kubelet did not say that the executor ended: it may still start, or run on a node that is cut off.
+			if exit.Confirmed {
+				t.Error("the end counts as confirmed, want only what the cluster says of the executor itself to confirm it")
+			}
 			if !strings.Contains(exit.Reason, c.reason) {
 				t.Errorf("reason %q does not name %q", exit.Reason, c.reason)
 			}

@@ -563,7 +563,8 @@ func playEnv(ctx context.Context, arts *runnercontract.AnsibleArtifacts, stages 
 	}
 	env = append(env, "KRB5CCNAME=DIR:"+kerberosCache)
 	env = append(env, noPrompts...)
-	return append(env, inventoryReader), vault, ""
+	// Last, so no inherited, tool or credential variable can change it.
+	return append(env, inventoryReading...), vault, ""
 }
 
 // resolvePlaybook is the absolute path of the job's playbook inside repoDir, or a message saying why

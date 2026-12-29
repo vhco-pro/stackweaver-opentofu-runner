@@ -831,7 +831,9 @@ func (d *Container) Wait(ctx context.Context, p Placement) (Exit, error) {
 	for pause := cmp.Or(d.waitBackoff, time.Second); ; pause = min(2*pause, maxWaitBackoff) {
 		code, err := d.engine().wait(ctx, p.ID)
 		if err == nil {
-			if exit, ended := d.exitOf(ctx, p.ID, code); ended {
+			var exit Exit
+			var ended bool
+			if exit, ended, err = d.exitOf(ctx, p.ID, code); ended {
 				return exit, nil
 			}
 		}
@@ -851,30 +853,38 @@ func (d *Container) Wait(ctx context.Context, p Placement) (Exit, error) {
 }
 
 // exitOf is how a container ended that the engine says is not running, or false when it only had not
-// started yet. A container stays unstarted when its launcher stopped between creating and starting it,
+// started yet. Its error is that of a look at the container that failed, without which the engine's answer
+// does not say whether the container ever ran. A container stays unstarted when its launcher stopped between creating and starting it,
 // and the engine answers 0 for it. Its job may be placed again once the engine has removed it as one
 // that does not run: that request is refused when a late start came first.
-func (d *Container) exitOf(ctx context.Context, id string, code int) (Exit, bool) {
+func (d *Container) exitOf(ctx context.Context, id string, code int) (Exit, bool, error) {
 	exit := Exit{Code: code}
 	st, err := d.engine().inspect(ctx, id)
 	switch {
+	case isNotFound(err):
+		exit.Confirmed = true // removed since it ended
+		return exit, true, nil
 	case err != nil:
+		return Exit{}, false, err
+	}
+	exit.Confirmed = st.State.Status == "exited" || st.State.Status == "dead"
+	switch {
 	case st.State.OOMKilled:
 		exit.Reason = "OOMKilled"
 	case st.State.Status == "created":
 		exit = Exit{Code: exitCodeUnreported, Reason: "NotStarted: the launcher stopped before it started the job's container"}
 		if st.Config.Labels[LabelRecoveryPlacement] != "" {
-			return exit, true // the recovery controller decides about its removal
+			return exit, true, nil // the recovery controller decides about its removal
 		}
 		if d.engine().removeStopped(ctx, id) != nil {
-			return Exit{}, false
+			return Exit{}, false, nil
 		}
-		exit.NeverRan = true
+		exit.NeverRan, exit.Confirmed = true, true
 		if vol := st.Config.Labels[labelExecutorVolume]; vol != "" {
 			_ = d.engine().removeVolume(ctx, vol)
 		}
 	}
-	return exit, true
+	return exit, true, nil
 }
 
 // Kill stops the container: SIGTERM, which the executor turns into a cancellation it reports, then
@@ -890,6 +900,9 @@ func (d *Container) Kill(ctx context.Context, p Placement, grace time.Duration) 
 	}
 	return err
 }
+
+// KillProvesEnd implements StopProver: the engine answers a stop once the container has stopped or is gone.
+func (d *Container) KillProvesEnd() {}
 
 // Remove deletes an ended container and its executor volume, except a failed one kept for
 // inspection on a pool with keep_failed_jobs_for, which Reap removes later (AC25).

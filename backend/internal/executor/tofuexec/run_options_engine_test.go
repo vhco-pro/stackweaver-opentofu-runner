@@ -5,6 +5,7 @@
 package tofuexec
 
 import (
+	"archive/tar"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -122,6 +123,260 @@ resource "terraform_data" "item" { input = var.payload }
 			}
 			checkEngineState(t, h.api.state, true)
 		})
+	}
+}
+
+func TestTFCRunEnvironmentEngine(t *testing.T) {
+	const key = "TFC_RUN_ID"
+	const config = `
+variable "TFC_RUN_ID" {}
+
+output "run_id" {
+  value = var.TFC_RUN_ID
+}
+
+resource "terraform_data" "run" {
+  provisioner "local-exec" {
+    command = %q
+  }
+}
+`
+	for _, tt := range []struct {
+		name, input string
+		guarded     bool
+	}{
+		{name: "declared input"},
+		{name: "configured Terraform input", input: "configured-value"},
+		{name: "guarded apply", guarded: true},
+		{name: "guarded apply with configured Terraform input", input: "configured-value", guarded: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			command := `test "$TFC_RUN_ID" = run-engine`
+			source := fmt.Sprintf(config, command)
+			if tt.guarded {
+				// The guarded test harness requests this ephemeral input.
+				source += `
+variable "credential" {
+  ephemeral = true
+}
+`
+			}
+			h := engineHarness(t, source)
+			id := h.api.artifacts.JobID
+			env := map[string]string{key: id}
+			inputs := make(map[string]string)
+			h.api.artifacts.GeneratedTFCEnvironment = env
+			h.api.artifacts.Variables = inputs
+			want := id
+			if tt.input == "" {
+				env["TF_VAR_"+key] = id
+			} else {
+				inputs[key] = tt.input
+				want = tt.input
+			}
+			if tt.guarded {
+				inputs["credential"] = "planned"
+			}
+			enginePlan(t, h, "plan")
+			if tt.guarded {
+				h.api.admissionInputs = &runnercontract.MutationAdmissionReceipt{
+					Variables: map[string]string{"credential": "current"},
+				}
+				guardedEngineApply(t, h, "apply")
+			} else {
+				applyRunOptionsPlan(t, h)
+			}
+			var state struct {
+				Outputs map[string]struct{ Value string }
+			}
+			if err := json.Unmarshal(h.api.state, &state); err != nil {
+				t.Fatal(err)
+			}
+			if got := state.Outputs["run_id"].Value; got != want {
+				t.Errorf("run_id output = %q, want %q", got, want)
+			}
+		})
+	}
+
+	t.Run("undeclared input plans without warnings", func(t *testing.T) {
+		h := engineHarness(t, `resource "terraform_data" "run" {}`)
+		h.api.artifacts.EnvironmentVars = make(map[string]string)
+		for _, name := range []string{
+			"TFC_RUN_ID", "TFC_WORKSPACE_ID", "TFC_WORKSPACE_NAME", "TFC_WORKSPACE_SLUG",
+			"TFC_PROJECT_ID", "TFC_PROJECT_NAME", "TFC_CONFIGURATION_VERSION_GIT_BRANCH",
+			"TFC_CONFIGURATION_VERSION_GIT_COMMIT_SHA", "TFC_CONFIGURATION_VERSION_GIT_TAG",
+		} {
+			h.api.artifacts.EnvironmentVars[name] = "metadata"
+			h.api.artifacts.EnvironmentVars["TF_VAR_"+name] = "metadata"
+		}
+		enginePlan(t, h, "plan")
+		if log := runLog(h); strings.Contains(strings.ToLower(log), "warning") {
+			t.Errorf("planning with an undeclared TFC input emitted a warning:\n%s", log)
+		}
+	})
+}
+
+func TestTFCRunEnvironmentModuleSource(t *testing.T) {
+	const module = `
+module "env" {
+  source = "./envs/${var.TFC_WORKSPACE_NAME}"
+}
+`
+	for _, tc := range []struct {
+		name, attribute, module string
+	}{
+		{name: "module source", module: module},
+		{name: "constant input in module source", attribute: "const = true", module: module},
+		{name: "constant input", attribute: "const = true"},
+		{name: "constant input with a convertible value", attribute: `const = "true"`},
+	} {
+		for _, path := range []string{"ordinary", "guarded"} {
+			for _, current := range []string{"original", "renamed"} {
+				t.Run(tc.name+"/"+path+"/"+current, func(t *testing.T) {
+					testTFCRunEnvironmentApply(t, tc.attribute, tc.module, path, "original", current)
+				})
+			}
+		}
+	}
+}
+
+func TestTFCRunEnvironmentEncryption(t *testing.T) {
+	const encryption = `
+terraform {
+  encryption {
+    key_provider "pbkdf2" "test" {
+      passphrase = var.TFC_WORKSPACE_NAME
+    }
+    method "aes_gcm" "test" {
+      keys = key_provider.pbkdf2.test
+    }
+    plan {
+      method = method.aes_gcm.test
+    }
+  }
+}
+`
+	for _, path := range []string{"ordinary", "guarded"} {
+		t.Run(path, func(t *testing.T) {
+			testTFCRunEnvironmentApply(t, "", encryption, path, "original-workspace", "renamed-workspace")
+		})
+	}
+}
+
+func testTFCRunEnvironmentApply(t *testing.T, attribute, extra, path, planned, current string) {
+	t.Helper()
+	const config = `
+variable "TFC_WORKSPACE_NAME" {
+  type = string
+  %s
+}
+
+output "workspace" {
+  value = var.TFC_WORKSPACE_NAME
+}
+
+resource "terraform_data" "run" {}
+`
+	source := fmt.Sprintf(config, attribute) + extra
+	if path == "guarded" {
+		source += "variable \"credential\" { ephemeral = true }\n"
+	}
+	h := engineHarness(t, source)
+	art := &h.api.artifacts
+	art.ConfigTarball = configFileTarball(t, "main.tf", source, tar.Header{
+		Name: "envs/" + planned + "/", Mode: 0o755, Typeflag: tar.TypeDir,
+	})
+	art.GeneratedTFCEnvironment = map[string]string{
+		"TFC_WORKSPACE_NAME": planned, "TF_VAR_TFC_WORKSPACE_NAME": planned,
+	}
+	if path == "guarded" {
+		art.Variables = map[string]string{"credential": "planned"}
+	}
+	enginePlan(t, h, "plan")
+	// Simulate a rename after the plan report. The API returns the metadata saved
+	// with that report, as it does when handing out either form of apply artifacts.
+	art.EnvironmentVars = map[string]string{"TF_WORKSPACE_NAME": current}
+	art.GeneratedTFCEnvironment = *h.api.completed.GeneratedTFCEnvironment
+	if path == "guarded" {
+		guardedEngineApply(t, h, "apply")
+	} else {
+		applyRunOptionsPlan(t, h)
+	}
+	var state struct {
+		Outputs map[string]struct{ Value string }
+	}
+	if err := json.Unmarshal(h.api.state, &state); err != nil {
+		t.Fatal(err)
+	}
+	if got := state.Outputs["workspace"].Value; got != planned {
+		t.Errorf("workspace output = %q, want %q", got, planned)
+	}
+}
+
+func TestTFCRunEnvironmentSavedPlan(t *testing.T) {
+	const config = `
+variable "TFC_WORKSPACE_NAME" {}
+variable "TFC_PROJECT_NAME" {
+  ephemeral = true
+}
+
+output "workspace" {
+  value = var.TFC_WORKSPACE_NAME
+}
+
+resource "terraform_data" "run" {
+  provisioner "local-exec" {
+    command = "test \"$TFC_WORKSPACE_NAME\" = original && test \"$TF_VAR_TFC_RUN_ID\" = configured && test \"$PROJECT\" = planned"
+    environment = {
+      PROJECT = var.TFC_PROJECT_NAME
+    }
+  }
+}
+`
+	for _, path := range []string{"ordinary", "guarded"} {
+		for _, overridden := range []bool{false, true} {
+			name := "generated ephemeral input"
+			if overridden {
+				name = "Terraform input removed"
+			}
+			t.Run(path+"/"+name, func(t *testing.T) {
+				h := engineHarness(t, config)
+				art := &h.api.artifacts
+				art.EnvironmentVars = map[string]string{"TF_VAR_TFC_RUN_ID": "configured"}
+				art.GeneratedTFCEnvironment = map[string]string{
+					"TFC_WORKSPACE_NAME": "original", "TF_VAR_TFC_WORKSPACE_NAME": "original",
+					"TF_VAR_TFC_PROJECT_NAME": "planned",
+				}
+				want := "original"
+				if overridden {
+					want = "overridden"
+					art.Variables = map[string]string{"TFC_WORKSPACE_NAME": want}
+					delete(art.GeneratedTFCEnvironment, "TF_VAR_TFC_WORKSPACE_NAME")
+				}
+				if path == "guarded" {
+					h.api.admissionInputs = &runnercontract.MutationAdmissionReceipt{EnvironmentVars: art.EnvironmentVars}
+				}
+				enginePlan(t, h, "plan")
+
+				art.Variables = nil
+				art.GeneratedTFCEnvironment = *h.api.completed.GeneratedTFCEnvironment
+				if path == "guarded" {
+					guardedEngineApply(t, h, "apply")
+				} else {
+					applyRunOptionsPlan(t, h)
+				}
+
+				var state struct {
+					Outputs map[string]struct{ Value string }
+				}
+				if err := json.Unmarshal(h.api.state, &state); err != nil {
+					t.Fatal(err)
+				}
+				if got := state.Outputs["workspace"].Value; got != want {
+					t.Errorf("workspace output = %q, want %q", got, want)
+				}
+			})
+		}
 	}
 }
 
