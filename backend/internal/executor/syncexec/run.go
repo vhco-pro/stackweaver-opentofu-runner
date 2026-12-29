@@ -285,6 +285,9 @@ func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runner
 		if err != nil {
 			return err
 		}
+		if arts.Inventory.AzureIdentity != "" {
+			_, _ = fmt.Fprintf(out, "Signing in to Azure as %s.\n", arts.Inventory.AzureIdentity)
+		}
 		_, _ = fmt.Fprintf(out, "$ ansible-inventory %s\n\n", strings.ReplaceAll(strings.Join(args, " "), secrets.Dir(), "<secrets>"))
 		return inventory(ctx, args, InventoryCommandEnv(env, credentials), out, result)
 	}

@@ -393,6 +393,9 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	if msg != "" {
 		return failed(msg)
 	}
+	if arts.AzureIdentity != "" {
+		EmitEvent(jobCtx, events, Event{Event: "workload_identity", Task: "Azure identity", Stdout: "The job signs in to Azure as " + arts.AzureIdentity + ".\n"})
+	}
 	if warning := vault.Warning(); warning != "" {
 		EmitEvent(jobCtx, events, Event{Event: "workload_identity", Task: "Workload identity", Stdout: warning + "\n"})
 	}
@@ -413,7 +416,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	if err != nil {
 		return failed("Failed to prepare the job's credentials: " + err.Error())
 	}
-	env = append(env, custom.env...)
+	env = append(ansible.WithoutPodAzureToken(env, custom.env), custom.env...)
 	// Before the playbook, and after the job's own variables: a credential's value wins over one typed at launch.
 	args = slices.Insert(args, len(args)-1, custom.args...)
 
