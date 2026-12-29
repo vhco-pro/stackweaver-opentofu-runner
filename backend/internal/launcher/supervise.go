@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/michielvha/stackweaver/backend/internal/launcher/driver"
+	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 )
 
@@ -38,7 +39,8 @@ type supervised struct {
 	// its capacity but can never report how it ended, so the sweep still removes it.
 	unreportable bool
 	// unplaced marks the failure to report as the launcher's own: the job never ran.
-	unplaced bool
+	unplaced  bool
+	imagePull *models.ImagePull
 	// timedOut marks the failure to report as the end of the job's time limit.
 	timedOut bool
 	// owesStop marks an apply past its time limit. The API ends the run when the launcher reports the limit
@@ -100,10 +102,12 @@ func (l *Launcher) watch(ctx context.Context, s *supervised, timeout time.Durati
 	deleted := false
 	reported := make(chan struct{}) // closed once the report of the time limit is delivered or given up
 	// A driver whose kubelet pulls the image learns its digest once the placement runs: it is
-	// reported once, then left alone. It is read on its own, shorter interval, so a job of a few
+	// reported once, then left alone. While it waits, report what held the pull up. The image
+	// status is read on its own, shorter interval, so a job of a few
 	// seconds, which ends before the first status read, still reports the image it ran in.
 	digester, digestPending := l.driver.(driver.ImageDigester)
 	var digestTick <-chan time.Time
+	var lastPull models.ImagePull
 	if digestPending {
 		t := time.NewTicker(min(digestPollInterval, l.cfg.statusInterval()))
 		defer t.Stop()
@@ -167,7 +171,7 @@ func (l *Launcher) watch(ctx context.Context, s *supervised, timeout time.Durati
 			}
 			l.stopRunning(ctx, s)
 		case <-digestTick:
-			if digestPending = !l.reportImageDigest(ctx, s, digester); !digestPending {
+			if digestPending = !l.reportImageStatus(ctx, s, digester, &lastPull); !digestPending {
 				digestTick = nil
 			}
 		case <-ticker.C:
@@ -304,10 +308,47 @@ func (l *Launcher) endsWithin(ctx context.Context, p driver.Placement, d time.Du
 // digestPollInterval is how often a placement's image digest is read until it is reported.
 const digestPollInterval = 500 * time.Millisecond
 
-// reportImageDigest reports the placement's image digest once the driver knows it, and answers
-// whether there is nothing more to do: reported, or refused by the API (an API from before
-// placement-only reports answers 400), which is not retried.
-func (l *Launcher) reportImageDigest(ctx context.Context, s *supervised, d driver.ImageDigester) bool {
+// reportPull sends a placement notice independently of the executor's output.
+func (l *Launcher) reportPull(ctx context.Context, jobID, token string, pull models.ImagePull) error {
+	bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	err := l.client.ReportPlacement(bounded, jobID, token, runnercontract.Placement{ImagePull: &pull})
+	if err != nil && ctx.Err() == nil && !terminalRefusal(err) {
+		l.client.logf("Reporting the image status of job %s: %v", jobID, err)
+	}
+	return err
+}
+
+func (l *Launcher) clearImagePull(ctx context.Context, jobID, token string) {
+	_ = l.client.retry(ctx, func() error {
+		err := l.reportPull(ctx, jobID, token, models.ImagePull{})
+		if terminalRefusal(err) {
+			return nil
+		}
+		return err
+	}, nil)
+}
+
+// reportImageStatus reports a pull failure while waiting for the digest, then reports the digest
+// and clears the wait once the image is available.
+func (l *Launcher) reportImageStatus(ctx context.Context, s *supervised, d driver.ImageDigester, lastPull *models.ImagePull) bool {
+	if status, ok := d.(interface {
+		ImageStatus(context.Context, driver.Placement) (string, models.ImagePull, error)
+	}); ok {
+		bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		digest, pull, err := status.ImageStatus(bounded, s.placement)
+		if err != nil || (digest == "" && pull == *lastPull) {
+			return false
+		}
+		report := runnercontract.Placement{ImageDigest: digest, ImagePull: &pull}
+		if err := l.client.ReportPlacement(bounded, s.jobID, s.token, report); err != nil {
+			l.client.logf("Reporting the image status of job %s: %v", s.jobID, err)
+			return terminalRefusal(err)
+		}
+		*lastPull = pull
+		return digest != "" && pull.Reason == ""
+	}
 	digest, err := d.ImageDigest(ctx, s.placement)
 	if err != nil || digest == "" {
 		return false
@@ -328,6 +369,9 @@ func (l *Launcher) ended(ctx context.Context, s *supervised, exit driver.Exit, e
 	case err != nil:
 		reason = l.failureReason(s.jobID, "the launcher lost the job's placement", err)
 	case exit.Code == exitCompleted || exit.Code == exitFailed || exit.Code == exitStopped:
+	case exit.ImagePull.Reason != "":
+		s.imagePull = &exit.ImagePull
+		reason = exit.ImagePull.Message(true)
 	default:
 		reason = fmt.Sprintf("the job's process ended with exit code %d without reporting", exit.Code)
 		if exit.NeverRan {
@@ -393,6 +437,10 @@ var exitWord = regexp.MustCompile(`\A[A-Za-z]{1,40}\z`)
 // hosted isolation the engine's or cluster's own words, which name the operator's objects, stay in
 // the launcher's log under a reference. A failure the job's settings caused says which.
 func (l *Launcher) failureReason(jobID, what string, err error) string {
+	var pull interface{ ImagePullError() models.ImagePull }
+	if errors.As(err, &pull) {
+		return pull.ImagePullError().Message(true)
+	}
 	var own *driver.JobError
 	if !l.cfg.Strict {
 		// The engine's words, and ahead of them what the driver says to the job about a failure its
@@ -426,7 +474,7 @@ func (l *Launcher) deliverFailure(ctx context.Context, s *supervised, reason str
 			token = ""
 		}
 		report := runnercontract.JobCompleteRequest{
-			Attempt: s.expected.Attempt, Phase: s.expected.Phase, ErrorMessage: reason, Unplaced: s.unplaced, TimedOut: s.timedOut, Stopped: s.stopped, NeverStarted: s.neverStarted,
+			Attempt: s.expected.Attempt, Phase: s.expected.Phase, ErrorMessage: reason, ImagePull: s.imagePull, Unplaced: s.unplaced, TimedOut: s.timedOut, Stopped: s.stopped, NeverStarted: s.neverStarted,
 		}
 		if s.timedOut {
 			report.TimeoutPhase = runnercontract.TimeoutPhaseJob

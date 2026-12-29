@@ -491,7 +491,11 @@ func (f *firewallEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/networks"):
 		var nets []string
 		for _, s := range f.networks {
-			nets = append(nets, fmt.Sprintf(`{"Name":"net-%[1]s","IPAM":{"Config":[{"Subnet":"%[1]s"}]}}`, s))
+			name, subnet, named := strings.Cut(s, "=")
+			if !named {
+				name, subnet = "net-"+s, s
+			}
+			nets = append(nets, fmt.Sprintf(`{"Name":%q,"IPAM":{"Config":[{"Subnet":%q}]}}`, name, subnet))
 		}
 		_, _ = fmt.Fprintf(w, "[%s]", strings.Join(nets, ","))
 	case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/networks/jobs"):

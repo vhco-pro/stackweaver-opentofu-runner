@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/michielvha/stackweaver/core/models"
 )
 
 // ExecutorMountPath is where an injected executor is mounted in a custom image (D4).
@@ -167,9 +169,9 @@ func (d *Container) Place(ctx context.Context, req Request) (Placement, error) {
 	}
 	var warning string
 	if ownImage {
-		warning, err = d.ensureImage(ctx, image, d.JobImagePull, auth, true)
+		warning, err = d.ensureImage(ctx, image, d.JobImagePull, auth, true, req.ReportImagePull)
 	} else {
-		warning, err = d.ensureRunImage(ctx, image, auth, image == jobImage)
+		warning, err = d.ensureRunImage(ctx, image, auth, image == jobImage, req.ReportImagePull)
 	}
 	if err != nil {
 		// Without its engine's job image the launcher places no job of that engine. A run image, its
@@ -182,7 +184,7 @@ func (d *Container) Place(ctx context.Context, req Request) (Placement, error) {
 	}
 	warnings = appendNonEmpty(warnings, warning)
 	if image != jobImage {
-		warning, err := d.ensureImage(ctx, jobImage, d.JobImagePull, d.Auth.For(jobImage), true)
+		warning, err := d.ensureImage(ctx, jobImage, d.JobImagePull, d.Auth.For(jobImage), true, req.ReportImagePull)
 		if err != nil {
 			return Placement{}, &UnavailableError{Err: err}
 		}
@@ -434,7 +436,7 @@ const DefaultPullStallTimeout = 60 * time.Second
 // absent one, and missing (or no policy) pulls only an absent one. With fallback, a pull that
 // could not reach the registry runs the copy the engine already holds and returns a warning for
 // the job (OD21); a refusal never falls back (OD27).
-func (d *Container) ensureImage(ctx context.Context, image string, policy PullPolicy, auth *RegistryAuth, fallback bool) (warning string, err error) {
+func (d *Container) ensureImage(ctx context.Context, image string, policy PullPolicy, auth *RegistryAuth, fallback bool, report func(models.ImagePull)) (warning string, err error) {
 	e := d.engine()
 	switch policy {
 	case PullAlways:
@@ -452,22 +454,34 @@ func (d *Container) ensureImage(ctx context.Context, image string, policy PullPo
 			return "", nil
 		}
 	}
-	err = e.pullBounded(ctx, image, auth, cmp.Or(d.PullStallTimeout, DefaultPullStallTimeout))
-	if err == nil {
-		return "", nil
+	var stalled func()
+	reported := false
+	if report != nil {
+		stalled = func() {
+			reported = true
+			report(models.ImagePull{Image: reportedImage(image), Reason: "no pull progress"})
+		}
 	}
-	if fallback && isTransportPullError(err) && e.imageExists(ctx, image) {
-		return fmt.Sprintf("the registry could not be reached to pull %s (%v); the job runs the copy cached on this host", image, err), nil
+	err = e.pullBounded(ctx, image, auth, cmp.Or(d.PullStallTimeout, DefaultPullStallTimeout), stalled)
+	if err != nil {
+		if !fallback || !isTransportPullError(err) || !e.imageExists(ctx, image) {
+			return "", pullingImageError(image, err)
+		}
+		warning = fmt.Sprintf("the registry could not be reached to pull %s; the job runs the copy cached on this host", image)
 	}
-	return "", fmt.Errorf("pulling the job image %s: %w", image, err)
+	// pullBounded joins its notice before returning. Clear it before starting the next pull.
+	if reported {
+		report(models.ImagePull{})
+	}
+	return warning, nil
 }
 
 // ensureRunImage is ensureImage for a job's run image: with the policy RunImagePull gives, and with
 // the copy cached on the host as a fallback only where the launcher's own policy still applies. A
 // run image that a hosted launcher must pull never runs from a copy the engine holds.
-func (d *Container) ensureRunImage(ctx context.Context, image string, auth *RegistryAuth, isJobImage bool) (warning string, err error) {
+func (d *Container) ensureRunImage(ctx context.Context, image string, auth *RegistryAuth, isJobImage bool, report func(models.ImagePull)) (warning string, err error) {
 	policy := RunImagePull(d.JobImagePull, d.Hosted)
-	return d.ensureImage(ctx, image, policy, auth, isJobImage && policy == d.JobImagePull)
+	return d.ensureImage(ctx, image, policy, auth, isJobImage && policy == d.JobImagePull, report)
 }
 
 // engineFailed reports whether err is the engine's failure: no answer, or a 5xx.

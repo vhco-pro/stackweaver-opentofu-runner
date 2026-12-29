@@ -175,22 +175,25 @@ func (s *LinuxSupervisor) Dispose(ctx context.Context, request retention.SignedD
 		exact = identity
 		return s.verifyOriginalScope(res, identity)
 	}
-	cleanup := func(res retention.Reservation) error {
-		if err := s.store.VerifyBacking(ctx, res, s.config.WorkRoot); err != nil {
-			return err
-		}
-		root, err := os.OpenRoot(s.config.WorkRoot)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = root.Close() }()
-		return root.RemoveAll(res.ID.String())
-	}
+	cleanup := func(res retention.Reservation) error { return s.removeWork(ctx, res) }
 	result, err := s.store.Dispose(ctx, request, s.config.DisposalKey, verify, cleanup)
 	if err == nil && exact.ScopeID != "" && s.config.OCI == nil {
 		_ = os.Remove(filepath.Join(s.config.DelegatedCgroup, exact.ScopeID))
 	}
 	return result, err
+}
+
+// removeWork removes everything a guarded apply left below the work root.
+func (s *LinuxSupervisor) removeWork(ctx context.Context, res retention.Reservation) error {
+	if err := s.store.VerifyBacking(ctx, res, s.config.WorkRoot); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(s.config.WorkRoot)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	return errors.Join(root.RemoveAll(res.ID.String()), root.RemoveAll(engineTempName(res.ID)))
 }
 
 type mutationScope interface {
@@ -210,6 +213,7 @@ type linuxMutation struct {
 	dir        string
 	work       *os.Root
 	data       string
+	temp       string // the engine's TMPDIR, empty where it uses /tmp
 	plan       string
 	artifacts  runnercontract.TofuArtifacts
 	applyTFC   map[string]string
@@ -454,6 +458,9 @@ func (p *linuxMutation) prepareFiles(ctx context.Context, job Job, fetch FetchMu
 	if err := giveEngineScope(working, uid, gid); err != nil {
 		return err
 	}
+	if err := p.prepareTemp(holdID, uid, gid); err != nil {
+		return err
+	}
 	// Init uses the original registry settings under the same kernel boundary.
 	// Provider mutation variables only arrive in the first-start receipt.
 	environment, secrets, vault, err := p.engineEnvironment(ctx, artifacts.GeneratedTFCEnvironment, uid, gid)
@@ -475,6 +482,31 @@ func (p *linuxMutation) prepareFiles(ctx context.Context, job Job, fetch FetchMu
 	if plan.InvocationSHA256 != managedInvocationFingerprint(artifacts.TofuVersion) || job.ID != artifacts.MutationClaim.RunID {
 		return retention.ErrScopeUnavailable
 	}
+	return nil
+}
+
+// engineTempName names the temporary folder of a hold below the work root. It is short, because a
+// provider opens a Unix socket there and the kernel limits such a path to 107 bytes.
+func engineTempName(holdID uuid.UUID) string {
+	return "t-" + base64.RawURLEncoding.EncodeToString(holdID[:])
+}
+
+// prepareTemp makes the engine's own temporary folder. The AppArmor profiles refuse /tmp to the engine
+// and its providers. It lies beside the configuration, not in it, so that a run that packs its own
+// folder does not meet provider sockets. The SELinux policy lets a provider only read the work root:
+// there the engine keeps the /tmp of its container.
+func (p *linuxMutation) prepareTemp(holdID uuid.UUID, uid, gid uint32) error {
+	if oci := p.supervisor.config.OCI; oci != nil && oci.Scope.Policy.SELinuxContext != "" {
+		return nil
+	}
+	temp := filepath.Join(p.supervisor.config.WorkRoot, engineTempName(holdID))
+	if err := os.Mkdir(temp, 0o700); err != nil {
+		return fmt.Errorf("creating the engine's temporary folder: %w", err)
+	}
+	if err := os.Chown(temp, int(uid), int(gid)); err != nil {
+		return fmt.Errorf("granting the engine access to its temporary folder: %w", err)
+	}
+	p.temp = temp
 	return nil
 }
 
@@ -540,6 +572,9 @@ func (p *linuxMutation) engineEnvironment(ctx context.Context, variables map[str
 	}
 	env["PATH"] = "/usr/local/bin:/usr/bin:/bin"
 	env["HOME"] = p.dir
+	if p.temp != "" {
+		env["TMPDIR"] = p.temp
+	}
 	env["TF_DATA_DIR"], env["TF_WORKSPACE"] = p.data, "default"
 	built := make([]string, 0, len(env))
 	for _, name := range slices.Sorted(maps.Keys(env)) {

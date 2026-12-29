@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 )
 
@@ -179,6 +180,8 @@ type Request struct {
 	CacheRemoteExhausted bool
 	// PullAuth is the registry credential the job's image is pulled with, nil for none (#933, D6).
 	PullAuth *RegistryAuth
+	// ReportImagePull receives pull progress notices while Place waits on the engine.
+	ReportImagePull func(models.ImagePull)
 	// PullSecret is the pool's long-lived pull Secret for the image's registry (#933, D8): a pod
 	// names it instead of a per-job Secret. A driver that cannot use one pulls with PullAuth.
 	PullSecret string
@@ -191,6 +194,7 @@ type Request struct {
 
 // Placement is a placed executor.
 type Placement struct {
+	pull *pullObservation
 	// ID is the container id or pod name; empty in-process.
 	ID     string
 	Node   string
@@ -206,12 +210,21 @@ type Placement struct {
 	Canceled bool
 }
 
+// RestoreImagePull restores the last reason for a recovered pod before its status is read.
+func (p *Placement) RestoreImagePull(pull models.ImagePull) {
+	if pull.Image != "" {
+		p.pull.observe(pull)
+	}
+}
+
 // Exit is how a placement ended.
 type Exit struct {
 	// Code is the executor's exit code: 0 completed, 1 failed, 2 unreported, 3 stopped (executor.ExitCode).
 	Code int
 	// Reason is the driver's word for an abnormal end (OOMKilled, Evicted), empty otherwise.
 	Reason string
+	// ImagePull is the safe reason when a registry error kept the job from starting.
+	ImagePull models.ImagePull
 	// NeverRan is a placement the cluster never started and that is gone: its job can be placed again.
 	NeverRan bool
 	// Confirmed says that nothing of the placement runs any more. An end without it is the driver's best

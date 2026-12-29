@@ -17,6 +17,7 @@ import (
 
 	"github.com/michielvha/stackweaver/backend/internal/launcher/cache"
 	"github.com/michielvha/stackweaver/backend/internal/launcher/driver"
+	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 )
 
@@ -752,6 +753,9 @@ func (l *Launcher) acquire(ctx context.Context, offer runnercontract.PendingJob,
 	if ctx.Err() != nil {
 		return
 	}
+	if l.driver.Name() == driver.NameContainer {
+		req.ReportImagePull = func(pull models.ImagePull) { _ = l.reportPull(ctx, s.jobID, s.token, pull) }
+	}
 	p, err := l.driver.Place(ctx, req)
 	var unavailable *driver.UnavailableError
 	cannotPlace := errors.As(err, &unavailable)
@@ -766,6 +770,11 @@ func (l *Launcher) acquire(ctx context.Context, offer runnercontract.PendingJob,
 	left()
 	if err != nil {
 		l.client.logf("Placing job %s failed: %v", offer.JobID, err)
+		var pull interface{ ImagePullError() models.ImagePull }
+		if errors.As(err, &pull) {
+			reason := pull.ImagePullError()
+			s.imagePull = &reason
+		}
 		l.deliverFailure(ctx, s, l.failureReason(offer.JobID, "the job could not be placed", err))
 		return
 	}
@@ -775,6 +784,19 @@ func (l *Launcher) acquire(ctx context.Context, offer runnercontract.PendingJob,
 		return
 	}
 	l.singlePlaced.Store(true)
+	if l.driver.Name() == driver.NameContainer {
+		// Send the clear without delaying supervision or going beyond the worker's lifetime.
+		reportCtx, cancelReport := context.WithCancel(ctx)
+		reportDone := make(chan struct{})
+		go func() {
+			defer close(reportDone)
+			l.clearImagePull(reportCtx, offer.JobID, tok.Token)
+		}()
+		defer func() {
+			cancelReport()
+			<-reportDone
+		}()
+	}
 	l.watch(ctx, s, time.Duration(tok.TimeoutSeconds)*time.Second)
 	l.reportStop(worker, s)
 }

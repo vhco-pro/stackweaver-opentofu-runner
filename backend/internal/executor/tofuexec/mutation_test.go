@@ -59,6 +59,7 @@ func TestGuardedMutationStartsOnlyAfterExactAcknowledgement(t *testing.T) {
 			guard := &admissionSupervisor{request: runnercontract.MutationAdmissionRequest{Preparation: raw}}
 			var attempts atomic.Int32
 			var headers atomic.Int32
+			const refusal = `Variable "CLOUD_TOKEN" cannot be opened. Ask your administrator to check ENCRYPTION_KEY.`
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case strings.HasSuffix(r.URL.Path, "/artifacts"):
@@ -85,6 +86,7 @@ func TestGuardedMutationStartsOnlyAfterExactAcknowledgement(t *testing.T) {
 					switch mode {
 					case "refused":
 						w.WriteHeader(http.StatusConflict)
+						_ = json.NewEncoder(w).Encode(map[string]any{"errors": []map[string]string{{"status": "409", "title": "Conflict", "detail": refusal}}})
 					case "truncated":
 						_, _ = w.Write([]byte(`{"hold_id":`))
 					default:
@@ -104,6 +106,12 @@ func TestGuardedMutationStartsOnlyAfterExactAcknowledgement(t *testing.T) {
 						_ = json.NewEncoder(w).Encode(runnercontract.MutationAdmissionResponse{Meta: receipt})
 					}
 				case strings.HasSuffix(r.URL.Path, "/complete"):
+					if mode == "refused" {
+						var report runnercontract.JobCompleteRequest
+						if err := json.NewDecoder(r.Body).Decode(&report); err != nil || report.Status != "failed" || !strings.Contains(report.ErrorMessage, refusal) {
+							t.Errorf("guarded refusal report = %+v (%v), want failure with %q", report, err, refusal)
+						}
+					}
 					w.WriteHeader(http.StatusOK)
 				case strings.HasSuffix(r.URL.Path, "/output"):
 					var req runnercontract.JobOutputRequest

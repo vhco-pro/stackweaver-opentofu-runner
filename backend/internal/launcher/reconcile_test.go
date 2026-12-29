@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/michielvha/stackweaver/backend/internal/launcher/driver"
+	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 )
 
@@ -70,4 +71,36 @@ func TestReconcileAfterARestart(t *testing.T) {
 	d.end("run-a", exitCompleted)
 	d.end("job-b", exitCompleted)
 	eventually(t, "the re-attached jobs finished", func() bool { return l.running() == 0 })
+}
+
+func TestReconcileReportsTheEndedPodsImagePullReason(t *testing.T) {
+	const job = "run-pull-timeout"
+	pull := models.ImagePull{Image: "registry.example.test/team/runner:1", Reason: "access refused"}
+	api := newFakeAPI(t, runnercontract.CapabilityJobToken, runnercontract.CapabilityClaimRecovery)
+	api.statuses[job] = "planning"
+	api.activeClaims = []runnercontract.ActiveClaim{{JobID: job, JobType: "tofu_run", Attempt: 1, Phase: "plan", RunType: "plan"}}
+	api.claims = map[string]runnercontract.PendingJob{job: {JobID: job, JobType: "tofu_run", Attempt: 1, Phase: "plan", RunType: "plan"}}
+	d := newFakeDriver(driver.NameKubernetes)
+	d.reattach = true
+	p := driver.Placement{ID: "pod", Ended: true, Labels: map[string]string{
+		driver.LabelJob: job, driver.LabelRunner: "runner-1", driver.LabelManaged: "true",
+		driver.LabelAttempt: "1", driver.LabelKind: "tofu", driver.LabelRunType: "plan",
+	}}
+	d.listed = []driver.Placement{p}
+	d.exitCh(p) <- driver.Exit{Code: 125, ImagePull: pull}
+
+	l := New(testConfig(api), d)
+	l.goos = "linux"
+	runLauncher(t, l)
+	eventually(t, "the ended placement reported", func() bool {
+		api.mu.Lock()
+		defer api.mu.Unlock()
+		return len(api.completions[job]) > 0
+	})
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	got := api.completions[job][0]
+	if got.ImagePull == nil || *got.ImagePull != pull || got.ErrorMessage != pull.Message(true) {
+		t.Errorf("recovered completion = %+v, want structured reason %+v", got, pull)
+	}
 }

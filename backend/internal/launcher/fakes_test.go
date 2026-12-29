@@ -34,6 +34,7 @@ type fakeAPI struct {
 	statuses         map[string]string
 	started          []string
 	placements       map[string]*runnercontract.Placement
+	failPullClears   int                                  // the next n pull clears answered with a transient failure
 	reported         map[string]*runnercontract.Placement // POST /output with a placement alone
 	timeouts         map[string]int                       // a job's TimeoutSeconds in its token
 	pools            map[string]*runnercontract.PoolSettings
@@ -258,6 +259,11 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		var req runnercontract.JobOutputRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Placement != nil && req.Placement.ImagePull != nil && req.Placement.ImagePull.Reason == "" && f.failPullClears > 0 {
+			f.failPullClears--
+			http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		if f.reported == nil {
 			f.reported = map[string]*runnercontract.Placement{}
 		}

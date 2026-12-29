@@ -19,12 +19,13 @@ import (
 // scriptedEngine is an engine API that creates containers c1, c2, ... and records what it is asked.
 // inspect answers per container, and refuse names the calls ("DELETE c1", "START c1") it fails.
 type scriptedEngine struct {
-	mu      sync.Mutex
-	created []containerConfig // the body of every create, in order
-	names   []string          // and its name
-	calls   []string          // "CREATE c1", "START c1", "DELETE c1", ...
-	inspect map[string]string // container ID -> the JSON of its inspect
-	refuse  map[string]bool
+	mu        sync.Mutex
+	created   []containerConfig // the body of every create, in order
+	names     []string          // and its name
+	calls     []string          // "CREATE c1", "START c1", "DELETE c1", ...
+	inspect   map[string]string // container ID -> the JSON of its inspect
+	refuse    map[string]bool
+	pullError string
 }
 
 func (s *scriptedEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -33,6 +34,10 @@ func (s *scriptedEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 	// /vX/containers/create, /vX/containers/{id}[/start|/wait|/json], /vX/images/{ref}/json
 	if len(parts) < 3 || parts[1] != "containers" {
+		if len(parts) > 3 && parts[1] == "images" && s.pullError != "" {
+			http.NotFound(w, r)
+			return
+		}
 		// A pull, with whether it carried a registry credential. Every image is on the engine.
 		if len(parts) == 3 && parts[1] == "images" && parts[2] == "create" {
 			pull := "PULL " + r.URL.Query().Get("fromImage") + ":" + r.URL.Query().Get("tag")
@@ -40,6 +45,10 @@ func (s *scriptedEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				pull += " with a credential"
 			}
 			s.calls = append(s.calls, pull)
+			if s.pullError != "" {
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": s.pullError}) //nolint:errchkjson // a test fake's answer
+				return
+			}
 			if s.refuse[pull] {
 				http.Error(w, `{"message":"pull access denied"}`, http.StatusNotFound)
 				return
@@ -140,11 +149,12 @@ func TestHelperStepsRunNothingOfTheImage(t *testing.T) {
 func TestCreateWithUserEntry(t *testing.T) {
 	cfg := containerConfig{Image: "example/run:1"}
 	for name, tc := range map[string]struct {
-		inspect map[string]string
-		refuse  map[string]bool
-		wantID  string
-		mounted bool
-		failed  bool
+		inspect   map[string]string
+		refuse    map[string]bool
+		pullError string
+		wantID    string
+		mounted   bool
+		failed    bool
 	}{
 		"the engine honours the mount":          {inspect: map[string]string{"c1": honoured("sha256:run")}, wantID: "c1", mounted: true},
 		"the engine ignores the subpath":        {inspect: map[string]string{"c1": `{"Image":"sha256:run","HostConfig":{"Mounts":[{"Type":"volume","Source":"vol","Target":"/etc/passwd","ReadOnly":true}]}}`}, wantID: "c2"},
