@@ -119,7 +119,7 @@ func newStageEnv(tool []string, secretDir string) (stageEnv, error) {
 // executor's environment, never the whole of it, because a play runs code its author controls; then
 // tool, own, and last what the platform decides.
 func (e stageEnv) with(own ...string) []string {
-	env := slices.Concat(inheritedEnv(), e.tool, own)
+	env := slices.Concat(ansible.WithoutPodAzureToken(inheritedEnv(), own), e.tool, own)
 	// The job's own home, when it has one, wins over a variable of the job.
 	for _, name := range []string{"HOME", "ANSIBLE_HOME"} {
 		if v := envLookup(e.tool, name); v != "" {

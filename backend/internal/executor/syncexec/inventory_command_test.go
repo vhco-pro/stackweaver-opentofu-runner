@@ -94,6 +94,34 @@ func TestInventoryCommandEnv(t *testing.T) {
 	}
 }
 
+// A sync that signs in to Azure with a client secret gets no workload identity token of the pod, which
+// azure.azcollection would use in place of the secret; a token the sync itself brings stays.
+func TestInventoryCommandEnvAzureIdentity(t *testing.T) {
+	pod := []string{"PATH=/usr/bin", "AZURE_FEDERATED_TOKEN_FILE=/pod/token", "AZURE_AUTHORITY_HOST=https://login.microsoftonline.com/"}
+	secret := []string{"AZURE_CLIENT_ID=c", "AZURE_SECRET=s"}
+	for name, tt := range map[string]struct {
+		credentials []string
+		token       string
+	}{
+		"a client secret":       {credentials: secret},
+		"no credential":         {credentials: []string{"AZURE_SUBSCRIPTION_ID=s"}, token: "/pod/token"},
+		"a token of the sync's": {credentials: []string{"AZURE_CLIENT_ID=c", "AZURE_FEDERATED_TOKEN_FILE=/sync/token"}, token: "/sync/token"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, authority := "", false
+			for _, kv := range InventoryCommandEnv(pod, tt.credentials) {
+				if v, ok := strings.CutPrefix(kv, "AZURE_FEDERATED_TOKEN_FILE="); ok {
+					got = v
+				}
+				authority = authority || strings.HasPrefix(kv, "AZURE_AUTHORITY_HOST=")
+			}
+			if got != tt.token || authority != (tt.token != "") {
+				t.Errorf("token file %q, authority %v; want %q", got, authority, tt.token)
+			}
+		})
+	}
+}
+
 func TestInventoryCommandEnvKeepsVerboseOutputOffStdout(t *testing.T) {
 	const disabled = "ANSIBLE_VERBOSE_TO_STDERR=false"
 	env := InventoryCommandEnv(nil, []string{disabled})

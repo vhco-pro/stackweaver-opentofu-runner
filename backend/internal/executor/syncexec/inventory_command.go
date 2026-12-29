@@ -11,6 +11,7 @@ import (
 	"slices"
 
 	"github.com/michielvha/stackweaver/backend/internal/executor"
+	"github.com/michielvha/stackweaver/core/services/ansible"
 )
 
 // failOnUnparsedSource is ansible-core's INVENTORY_ANY_UNPARSED_IS_FAILED setting, switched on.
@@ -37,10 +38,11 @@ const verboseToStderr = "ANSIBLE_VERBOSE_TO_STDERR=true"
 
 // InventoryCommandEnv is the environment for an ansible-inventory run whose output will be
 // reconciled into the database: base (ansible.InheritedEnv, never the launcher's whole
-// environment), then the source credentials, then the executor's settings. os/exec keeps the
+// environment) without a pod identity that would replace the credentials' own (ansible.WithoutPodAzureToken),
+// then the source credentials, then the executor's settings. os/exec keeps the
 // last value of a duplicated key, so neither the launcher nor a credential can override them.
 func InventoryCommandEnv(base, credentials []string) []string {
-	return slices.Concat(base, credentials, []string{enabledInventoryPlugins, verboseToStderr, failOnUnparsedSource})
+	return slices.Concat(ansible.WithoutPodAzureToken(base, credentials), credentials, []string{enabledInventoryPlugins, verboseToStderr, failOnUnparsedSource})
 }
 
 // RunAnsibleInventory runs ansible-inventory with args and returns the inventory it printed. The
