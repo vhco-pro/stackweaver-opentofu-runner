@@ -114,6 +114,18 @@ func TestExecute_DeploymentGalaxyServerSettingsHold(t *testing.T) {
 		}
 		t.Skip("needs ansible-galaxy on PATH; run this test binary in the Ansible job image")
 	}
+	// An older installer pages and fails differently from the one in the job image.
+	version, err := exec.CommandContext(t.Context(), "ansible-galaxy", "--version").Output()
+	if err != nil {
+		t.Fatalf("reading the version of ansible-galaxy: %v", err)
+	}
+	var minor int
+	if _, err := fmt.Sscanf(string(version), "ansible-galaxy [core 2.%d", &minor); err != nil || minor < 21 {
+		if os.Getenv("REQUIRE_ANSIBLE_GALAXY") != "" {
+			t.Fatalf("needs ansible-core 2.21 or newer, as in the Ansible job image; got %q", version)
+		}
+		t.Skipf("needs ansible-core 2.21 or newer, as in the Ansible job image; got 2.%d", minor)
+	}
 	const token = "deployment-token-0123456789" //nolint:gosec // G101: a test value
 	for _, tt := range []struct {
 		name string
