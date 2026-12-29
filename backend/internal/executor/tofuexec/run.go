@@ -1004,8 +1004,9 @@ func plannedResources(ctx context.Context, tfBinary, dir string, env []string, p
 // runVars is the environment the run's tofu processes get beyond what tofu.RunEnv inherits: the
 // run's own variables, its per-run identities materialised into files in the working directory,
 // the deployment's mirror block and the job's registry tokens. A run variable wins over the mirror
-// block; the job's token for the platform's own registry wins over a run variable, which could only
-// be a stale long-lived token. An identity that cannot be materialised fails the run, because a run
+// block and over the job's token for the platform's own registry: that token reads the registry only,
+// and OpenTofu has one credential per host, so a run that reads another workspace's state from the
+// platform names its own. An identity that cannot be materialised fails the run, because a run
 // without it would act as whatever identity the machine has. The caller closes the Vault session once
 // the run's processes have ended.
 func runVars(ctx context.Context, arts *runnercontract.TofuArtifacts, secrets *executor.SecretDir, cache *cacheUse) (map[string]string, *identity.VaultSession, error) {
@@ -1057,12 +1058,26 @@ func runVars(ctx context.Context, arts *runnercontract.TofuArtifacts, secrets *e
 	defer vault.CloseOnPanic() //nolint:contextcheck // the revocation outlives a canceled run
 	if arts.Registry != nil {
 		for _, h := range arts.Registry.Hosts {
-			if h.Host != "" && h.Token != "" {
+			if h.Host != "" && h.Token != "" && !setsHostToken(arts.EnvironmentVars, h.Host) {
 				vars[runnercontract.TofuTokenEnvName(h.Host)] = h.Token
 			}
 		}
 	}
 	return vars, vault, nil
+}
+
+// setsHostToken reports whether vars holds a token for host under any variable name OpenTofu reads as
+// that host's: after TF_TOKEN_, a double underscore or a hyphen is a hyphen, a single underscore is a
+// period, and case does not count.
+func setsHostToken(vars map[string]string, host string) bool {
+	decode := strings.NewReplacer("__", "-", "_", ".")
+	for name, value := range vars {
+		encoded, ok := strings.CutPrefix(name, "TF_TOKEN_")
+		if ok && value != "" && strings.EqualFold(decode.Replace(encoded), host) {
+			return true
+		}
+	}
+	return false
 }
 
 // vaultWarningLine is the log line of a run that goes on without a Vault token.
