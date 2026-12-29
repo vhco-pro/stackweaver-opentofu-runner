@@ -87,9 +87,11 @@ func Execute(ctx context.Context, c *executor.Client, job Job, opts Options) Res
 		err = c.Artifacts(ctx, job.ID, &arts, func() int { return arts.ContractVersion })
 	}
 	if err != nil {
+		_, _, phase := phaseArgs(job.RunType, "", "", nil)
 		if errors.Is(err, runnercontract.ErrUnknownVersion) {
-			_, _, phase := phaseArgs(job.RunType, "", "", nil)
 			c.ReportRefusal(ctx, job.ID, phase, err)
+		} else {
+			writeLogLine(ctx, c, job.ID, phase, failureLog(c, phase, "", fmt.Errorf("downloading the run's inputs: %w", err)), io.Discard)
 		}
 		res := Result{Status: "failed", ExitCode: 1, Err: err, Output: fmt.Sprintf("Failed to download artifacts: %v", err)}
 		complete(ctx, c, job, res, "", false, nil)
@@ -165,8 +167,19 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	if job.lock == nil {
 		job.lock = &providerLockCheck{assignment: arts.ProviderLock}
 	}
-	failed := func(output string, err error) (Result, string) {
+	stdout, stderr := io.Writer(os.Stdout), io.Writer(os.Stderr)
+	if opts.Console != nil {
+		stdout, stderr = opts.Console, opts.Console
+	}
+	_, _, logPhase := phaseArgs(job.RunType, "", "", nil)
+	// reported is for a failure the phase log already shows; failed also writes it there, because the
+	// log is all a command line shows of a remote run.
+	reported := func(output string, err error) (Result, string) {
 		return Result{Status: "failed", ExitCode: 1, Output: output, Err: err}, ""
+	}
+	failed := func(output string, err error) (Result, string) {
+		writeLogLine(ctx, c, job.ID, logPhase, failureLog(c, logPhase, "", job.lock.unreported(err)), stdout)
+		return reported(output, err)
 	}
 	workDir, err := os.MkdirTemp("", "terraform-job-"+job.ID)
 	if err != nil {
@@ -292,10 +305,6 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		}
 	}
 	args, isPlan, logPhase := phaseArgs(job.RunType, planPath, varFile, arts.PlanOptions)
-	stdout, stderr := io.Writer(os.Stdout), io.Writer(os.Stderr)
-	if opts.Console != nil {
-		stdout, stderr = opts.Console, opts.Console
-	}
 
 	// Report the engine source or the reason resolution failed before init.
 	tfBinary, source, err := cache.tofuBinary(ctx, arts.TofuVersion, releases)
@@ -318,7 +327,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		writeLogLine(ctx, c, job.ID, logPhase, vaultWarningLine(warning), stdout)
 	}
 	if err != nil {
-		return failed("", errors.New(strings.TrimSuffix(engine, "\n")))
+		return reported("", errors.New(strings.TrimSuffix(engine, "\n")))
 	}
 	// The apply phase applies the plan phase's saved plan as it is (AC6): never a second plan,
 	// which would apply something nobody reviewed. OpenTofu refuses a saved plan the state moved
@@ -378,7 +387,8 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 			return executor.CombinedOutputStarted(ctx, initCmd, started)
 		})
 	if err := job.lock.after(terraformDir, dataDir, cache, err); err != nil {
-		return failed(string(out), fmt.Errorf("initializing OpenTofu: %w", err))
+		writeLogLine(ctx, c, job.ID, logPhase, failureLog(c, logPhase, string(out), job.lock.unreported(err)), stdout)
+		return reported(string(out), fmt.Errorf("initializing OpenTofu: %w", err))
 	}
 	if err := verifyInitializedBackend(dataDir); err != nil {
 		return failed("", err)
@@ -483,7 +493,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 
 	if stopped {
 		if <-interrupted {
-			return failed(fullOutput.String(), executor.ErrInterrupted)
+			return reported(fullOutput.String(), executor.ErrInterrupted)
 		}
 		return Result{Status: "canceled", ExitCode: 1, Output: fullOutput.String(), Err: runErr}, ""
 	}
@@ -521,7 +531,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		}
 	}
 	if stateErr != nil {
-		return failed(fullOutput.String(), stateErr)
+		return reported(fullOutput.String(), stateErr)
 	}
 	status := "completed"
 	if exitCode != 0 {
@@ -1041,6 +1051,23 @@ func writeLogLine(ctx context.Context, c *executor.Client, jobID, phase, line st
 	if err := c.Output(sendCtx, jobID, runnercontract.JobOutputRequest{Output: line, Stream: phase}); err != nil {
 		logger.Warnf("Failed to send job output: %v", err)
 	}
+}
+
+// failureLog is what the phase log says of a failure: the command's output, then err, unless err is
+// only the exit status of a command whose output says why.
+func failureLog(c *executor.Client, phase, output string, err error) string {
+	log := ""
+	if phase == "apply" {
+		log = c.ApplyLogHeader("")
+	}
+	if output != "" {
+		log += strings.TrimSuffix(output, "\n") + "\n"
+	}
+	var exit *exec.ExitError
+	if output == "" || !errors.As(err, &exit) {
+		log += fmt.Sprintf("\nError: %v\n", err)
+	}
+	return log
 }
 
 // savedPlanFile is the saved plan's name in the run's secret directory.

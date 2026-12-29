@@ -667,8 +667,9 @@ func validOffer(offer runnercontract.PendingJob) bool {
 func (l *Launcher) acquire(ctx context.Context, offer runnercontract.PendingJob, s *supervised) {
 	left := sync.OnceFunc(l.gate.leave)
 	defer left()
-	s.stopped = true // until something is placed
-	worker := ctx    // the job token's expiry bounds ctx below
+	s.stopped, s.neverStarted = true, true // until something is placed
+	// The job token's expiry bounds ctx below.
+	worker := ctx
 	kind := l.engineOf(offer.JobType)
 	image := l.cfg.JobImages[kind]
 	// Every job runs its engine's job image, the platform default, until run images resolve a job's
@@ -755,7 +756,10 @@ func (l *Launcher) acquire(ctx context.Context, offer runnercontract.PendingJob,
 	var unavailable *driver.UnavailableError
 	cannotPlace := errors.As(err, &unavailable)
 	s.unplaced = cannotPlace && !unavailable.MayRun
-	s.stopped = s.unplaced
+	// The driver refuses a job for its own settings before it makes anything of it.
+	var refused *driver.JobError
+	s.neverStarted = s.unplaced || errors.As(err, &refused)
+	s.stopped = s.neverStarted
 	if pause := l.gate.record(err == nil, cannotPlace, l.cfg.idleBeat()); pause > 0 {
 		l.client.logf("The %s driver cannot place jobs: asking for no work for %s", l.driver.Name(), pause)
 	}

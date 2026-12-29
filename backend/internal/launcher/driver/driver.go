@@ -236,7 +236,9 @@ type UnavailableError struct {
 func (e *UnavailableError) Error() string { return e.Err.Error() }
 func (e *UnavailableError) Unwrap() error { return e.Err }
 
-// JobError is a placement failure the job's own settings cause, such as its run image. Public is
+// JobError is a placement failure the job's own settings cause, such as its run image. A driver returns it
+// only before it made anything that could run, because its launcher reports such a job as never started.
+// Public is
 // what its organization may read anywhere; Err can carry the engine's own words.
 type JobError struct {
 	Public string
