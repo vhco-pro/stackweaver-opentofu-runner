@@ -10,3 +10,10 @@ dependencies = [
     # Renovate proposes newer releases through the lock.
     "checkov>=3.4.15",
 ]
+
+[tool.uv]
+# Checkov pins asteval==1.0.6, which has published advisories. 1.0.9 is the first release with the
+# fixes. Drop this once Checkov pins 1.0.9 or newer itself.
+# orjson has no release without advisories. 3.13.0 has a critical out-of-bounds write (from 3.10.6)
+# and a heap overflow (from 3.12.0); 3.10.5 has neither. Drop this once a release fixes them.
+override-dependencies = ["asteval>=1.0.9,<1.1", "orjson==3.10.5"]
