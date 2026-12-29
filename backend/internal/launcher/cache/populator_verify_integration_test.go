@@ -18,12 +18,16 @@ import (
 	"net/http"
 	"net/url"
 	"os/exec"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/michielvha/stackweaver/core/runnercontract"
 )
+
+// serverError matches the status fetchTo and fetchBytes put in their errors.
+var serverError = regexp.MustCompile(`: 5\d\d `)
 
 func reachable(t *testing.T, url string) {
 	t.Helper()
@@ -92,6 +96,10 @@ func TestRealSource_GalaxyCollection(t *testing.T) {
 		// The download can redirect to a host that closes the connection before responding.
 		if errors.As(err, &requestErr) && (errors.As(requestErr.Err, &networkErr) || errors.Is(requestErr.Err, io.EOF)) {
 			t.Skipf("Galaxy request unavailable: %v", requestErr.Err)
+		}
+		// Galaxy answering 5xx says nothing about the verifier.
+		if serverError.MatchString(err.Error()) {
+			t.Skipf("Galaxy is failing: %v", err)
 		}
 		t.Fatal(err)
 	}
