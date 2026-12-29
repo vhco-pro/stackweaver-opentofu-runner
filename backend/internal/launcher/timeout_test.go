@@ -163,13 +163,14 @@ func TestWatch_ReportsTheStopAfterATimeout(t *testing.T) {
 	}
 }
 
-// A placement of a deleted job whose end nobody confirmed is not reported as stopped.
+// A placement of a deleted job whose end nobody confirmed is neither reported as stopped nor removed,
+// which would kill a job that is still stopping. Both follow once the engine says that it ended.
 func TestWatch_ReportsNoStopItCannotConfirm(t *testing.T) {
 	const job = "job-lost"
 	api := newFakeAPI(t, runnercontract.CapabilityJobToken, runnercontract.CapabilityClaimRecovery)
 	d := &lostWaitDriver{fakeDriver: newFakeDriver("container"), lost: make(chan struct{})}
 	l := New(testConfig(api), d)
-	l.goos = "linux"
+	l.goos, l.waitBackoff = "linux", 10*time.Millisecond
 	api.offer(runnercontract.PendingJob{JobID: job, JobType: "ansible_job"})
 
 	runLauncher(t, l)
@@ -183,21 +184,109 @@ func TestWatch_ReportsNoStopItCannotConfirm(t *testing.T) {
 		return slices.Contains(d.killed, job)
 	})
 	close(d.lost)
+	eventually(t, "the wait asked again", func() bool { return d.refused.Load() >= 3 })
+	if _, removed := d.removal(job); removed || len(api.reports(job)) != 0 {
+		t.Errorf("a placement the launcher lost sight of: removed %t with reports %+v, want it left alone", removed, api.reports(job))
+	}
+	d.back.Store(true)
 	eventually(t, "the placement removed", func() bool { _, ok := d.removal(job); return ok })
-	if reports := api.reports(job); len(reports) != 0 {
-		t.Errorf("the launcher reported %+v for a placement it lost sight of", reports)
+}
+
+// A stop that the engine answered once the container had ended proves the end by itself. An engine that
+// then refuses every wait does not hold the slot and the run for ever.
+func TestWatch_AProvenStopEndsAWatchWhoseWaitIsRefused(t *testing.T) {
+	for name, status := range map[string]string{"canceled": "canceled", "timed out": "applying"} {
+		t.Run(name, func(t *testing.T) {
+			api := newFakeAPI(t, runnercontract.CapabilityJobToken, runnercontract.CapabilityClaimRecovery)
+			const job = "run-refused"
+			d := &provingDriver{lostWaitDriver{fakeDriver: newFakeDriver("container"), lost: make(chan struct{})}}
+			close(d.lost)
+			l := New(testConfig(api), d)
+			l.waitBackoff = 10 * time.Millisecond
+			api.mu.Lock()
+			api.statuses[job] = "applying"
+			api.mu.Unlock()
+			timeout := time.Duration(0)
+			if status != "canceled" {
+				timeout = 300 * time.Millisecond
+			}
+			s := &supervised{jobID: job, token: "swj-" + job, placement: driver.Placement{
+				ID: "c-" + job, Labels: map[string]string{driver.LabelJob: job, driver.LabelKind: "tofu"},
+			}}
+			done := make(chan struct{})
+			go func() { l.watch(t.Context(), s, timeout); close(done) }()
+			eventually(t, "the wait refused", func() bool { return d.refused.Load() >= 3 })
+			if _, removed := d.removal(job); status == "canceled" && removed {
+				t.Fatal("a job that nobody stopped was removed because its wait was refused")
+			}
+			api.mu.Lock()
+			api.statuses[job] = status
+			api.mu.Unlock()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the launcher still watches a job whose stop the engine confirmed")
+			}
+			if _, removed := d.removal(job); !removed {
+				t.Error("the stopped placement was not removed")
+			}
+			reports := api.reports(job)
+			if len(reports) == 0 || reports[len(reports)-1].TimedOut || !reports[len(reports)-1].Stopped {
+				t.Errorf("reports %+v, want the last one to say that the job stopped", reports)
+			}
+		})
 	}
 }
 
-// lostWaitDriver fails its waits once the test says so.
-type lostWaitDriver struct {
-	*fakeDriver
-	lost chan struct{}
+// The report of a failure says that the job stopped only when the driver proved it. An API that is told so
+// advises people to clean up after an apply.
+func TestEnded_SaysThatTheJobStoppedOnlyOnProof(t *testing.T) {
+	plain := newFakeDriver("kubernetes")
+	proving := &provingDriver{lostWaitDriver{fakeDriver: newFakeDriver("container")}}
+	for name, tc := range map[string]struct {
+		d    driver.Driver
+		exit driver.Exit
+		err  error
+		want bool
+	}{
+		"a confirmed end":                      {plain, driver.Exit{Code: 2, Confirmed: true}, nil, true},
+		"an end nobody confirmed":              {plain, driver.Exit{Code: 2}, nil, false},
+		"a pod that is gone":                   {plain, driver.Exit{}, driver.ErrNotFound, false},
+		"a container that is gone":             {proving, driver.Exit{}, driver.ErrNotFound, true},
+		"another error, also of such a driver": {proving, driver.Exit{}, errors.New("no answer"), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			api := newFakeAPI(t, runnercontract.CapabilityJobToken, runnercontract.CapabilityClaimRecovery)
+			l := New(testConfig(api), tc.d)
+			const job = "run-1"
+			l.ended(t.Context(), &supervised{jobID: job, token: "swj-" + job}, tc.exit, tc.err)
+			if reports := api.reports(job); len(reports) != 1 || reports[0].Stopped != tc.want {
+				t.Errorf("reports %+v, want one with Stopped %t", reports, tc.want)
+			}
+		})
+	}
 }
 
-func (d *lostWaitDriver) Wait(ctx context.Context, _ driver.Placement) (driver.Exit, error) {
+// provingDriver is a lostWaitDriver whose Kill proves the end.
+type provingDriver struct{ lostWaitDriver }
+
+func (*provingDriver) KillProvesEnd() {}
+
+// lostWaitDriver fails its waits from when lost is closed until back is set.
+type lostWaitDriver struct {
+	*fakeDriver
+	lost    chan struct{}
+	back    atomic.Bool
+	refused atomic.Int32
+}
+
+func (d *lostWaitDriver) Wait(ctx context.Context, p driver.Placement) (driver.Exit, error) {
+	if d.back.Load() {
+		return d.fakeDriver.Wait(ctx, p)
+	}
 	select {
 	case <-d.lost:
+		d.refused.Add(1)
 		return driver.Exit{}, errors.New("the engine refused the wait")
 	case <-ctx.Done():
 		return driver.Exit{}, ctx.Err()

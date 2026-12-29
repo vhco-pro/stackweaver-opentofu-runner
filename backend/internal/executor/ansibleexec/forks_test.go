@@ -89,7 +89,8 @@ func TestRunAnsiblePlaybook_ForksZeroFollowsRepositoryAnsibleCfg(t *testing.T) {
 	readForks := func(t *testing.T, forks int) string {
 		t.Helper()
 		cp := nestedPlaybookJob(t, map[string]any{
-			"job_config": map[string]any{"job_type": "run", "forks": forks},
+			"job_config":        map[string]any{"job_type": "run", "forks": forks},
+			"inventory_content": `{"all": {"hosts": {"localhost": {"ansible_connection": "local"}}}}`,
 		}, map[string]string{
 			"playbooks/x/site.yml": play,
 			"ansible.cfg":          cfg,

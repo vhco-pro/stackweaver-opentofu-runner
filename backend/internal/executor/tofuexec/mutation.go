@@ -43,7 +43,8 @@ func runPreparedMutation(ctx context.Context, client *executor.Client, job Job, 
 	claim, plan, state := artifacts.MutationClaim, artifacts.Plan, artifacts.StateInput
 	if supervisor == nil || claim == nil || plan == nil || state == nil || plan.StateInput == nil ||
 		claim.RunID != job.ID || claim.RunType != job.RunType || *state != *plan.StateInput || !claim.PublicationProfile.Valid() ||
-		len(artifacts.EnvironmentVars) > 0 || len(artifacts.Variables) > 0 || artifacts.VCS != nil {
+		len(artifacts.EnvironmentVars) > 0 || len(artifacts.Variables) > 0 || artifacts.VCS != nil ||
+		!runnercontract.ValidGeneratedTFCEnvironment(artifacts.GeneratedTFCEnvironment) {
 		return fail(errors.New("guarded execution requires matching credential-free preparation inputs"))
 	}
 	prepared, err := supervisor.Prepare(ctx, job, artifacts, client.DownloadVerified)

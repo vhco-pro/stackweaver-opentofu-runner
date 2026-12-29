@@ -70,10 +70,39 @@ type fakeAPI struct {
 
 func newFakeAPI(t *testing.T, caps ...string) *fakeAPI {
 	t.Helper()
-	f := &fakeAPI{activeClaims: []runnercontract.ActiveClaim{}, capabilities: caps, statuses: map[string]string{}, failed: map[string]string{}, failedBy: map[string]string{}, tokenRefusals: map[string]string{}}
+	f := newFakeAPIHandler(caps...)
 	f.srv = httptest.NewServer(f)
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+func newFakeAPIHandler(caps ...string) *fakeAPI {
+	return &fakeAPI{activeClaims: []runnercontract.ActiveClaim{}, capabilities: caps, statuses: map[string]string{}, failed: map[string]string{}, failedBy: map[string]string{}, tokenRefusals: map[string]string{}}
+}
+
+func (f *fakeAPI) url() string {
+	if f.srv != nil {
+		return f.srv.URL
+	}
+	return "http://control.example.test"
+}
+
+// roundTrip serves the fake API without sockets so the launcher's timers can run in synctest.
+func (f *fakeAPI) roundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		defer func() { _ = req.Body.Close() }()
+	}
+	if req.URL.Path == "/api/v2/runner/heartbeat" {
+		// Give the virtual clock room to advance while the launcher has no offers.
+		select {
+		case <-time.After(100 * time.Millisecond):
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		}
+	}
+	rec := httptest.NewRecorder()
+	f.ServeHTTP(rec, req)
+	return rec.Result(), nil
 }
 
 func (f *fakeAPI) offer(jobs ...runnercontract.PendingJob) {
@@ -412,7 +441,7 @@ func (d *fakeDriver) Kill(_ context.Context, p driver.Placement, _ time.Duration
 		onKill(p.Labels[driver.LabelJob])
 	}
 	select {
-	case d.exitCh(p) <- driver.Exit{Code: exitStopped}:
+	case d.exitCh(p) <- driver.Exit{Code: exitStopped, Confirmed: true}:
 	default:
 	}
 	return nil
@@ -467,7 +496,7 @@ func (d *fakeDriver) placements() []driver.Request {
 // testConfig is a customer launcher's configuration against f.
 func testConfig(f *fakeAPI) Config {
 	return Config{
-		ServerURL: f.srv.URL, RegistrationToken: "swa-agent", PoolID: "pool-1", Name: "launcher-test",
+		ServerURL: f.url(), RegistrationToken: "swa-agent", PoolID: "pool-1", Name: "launcher-test",
 		Engines: []string{"tofu", "ansible"}, Capacity: 2, JobImages: map[string]string{"tofu": "platform:1", "ansible": "platform:1"},
 		HeartbeatWait: time.Second, IdleBeat: 20 * time.Millisecond, StatusInterval: 20 * time.Millisecond,
 		DrainGrace: 5 * time.Second, KillGrace: 100 * time.Millisecond,

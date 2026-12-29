@@ -224,6 +224,8 @@ func TestEngine_StoredCfgWithoutARepositoryFile(t *testing.T) {
 	}
 	adhoc := artifacts("project")
 	adhoc["playbook_path"], adhoc["playbook_content"] = "adhoc.yml", inspection
+	// Every job has an inventory.
+	adhoc["inventory_content"] = `{"all":{"hosts":{"localhost":{"ansible_connection":"local"}}}}`
 	for name, cp := range map[string]*fakeControlPlane{
 		"a repository without a file": nestedPlaybookJob(t, artifacts("organization"), map[string]string{"playbooks/x/site.yml": inspection}),
 		"a command":                   {artifacts: adhoc},

@@ -171,10 +171,11 @@ func run(ctx context.Context, c *executor.Client, jobID string, arts *runnercont
 func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runnercontract.WorkItemArtifacts, cl *cloner, workDir string, secrets *executor.SecretDir, mask *outputmask.Mask, env, own []string, out io.Writer, result *runnercontract.WorkResult) error {
 	repo := filepath.Join(workDir, "repo")
 	var manifest runnercontract.CaptureManifest
+	var branch string
 	upload := func(data []byte, pointers int) error {
 		reportLFSPointers(out, pointers)
 		manifest.LFSPointerCount = pointers
-		return c.UploadSnapshot(ctx, jobID, result.Commit, manifest, data)
+		return c.UploadSnapshot(ctx, jobID, result.Commit, branch, manifest, data)
 	}
 	cloneInto := func() error {
 		if arts.Clone.Branch == "" {
@@ -235,6 +236,15 @@ func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runner
 		}
 		if err := cloneInto(); err != nil {
 			return err
+		}
+		if arts.Kind == models.WorkItemConfigurationSnapshot && arts.Clone.Commit == "" {
+			ref, err := cl.localGit(ctx, repo, "rev-parse", "--symbolic-full-name", "HEAD")
+			if err != nil {
+				return fmt.Errorf("reading the captured branch: %w", err)
+			}
+			if name, ok := strings.CutPrefix(strings.TrimSuffix(string(ref), "\n"), "refs/heads/"); ok {
+				branch = name
+			}
 		}
 		data, pointers, err := captureTree(ctx, repo, arts.Kind, out)
 		if err != nil {

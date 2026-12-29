@@ -249,7 +249,7 @@ func TestKubernetesWaitRemovesAPodStuckPulling(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		exit, err := d.Wait(ctx, p)
-		if err != nil || exit.Code != exitCodeUnreported || !strings.Contains(exit.Reason, "stackweaver-ansible-runner:latest") {
+		if err != nil || exit.Code != exitCodeUnreported || exit.Confirmed || !strings.Contains(exit.Reason, "stackweaver-ansible-runner:latest") {
 			t.Fatalf("wait = %+v, %v; want an unreported failure naming the image", exit, err)
 		}
 		if f.get(path) != nil {

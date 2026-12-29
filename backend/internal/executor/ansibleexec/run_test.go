@@ -1936,6 +1936,33 @@ func TestExecute_ArtifactLimits(t *testing.T) {
 	}
 }
 
+// A job whose inventory Ansible cannot parse fails before any task runs, with Ansible's message,
+// instead of warning and running against no hosts (#1274, D5, AC-09). The setting is the one the
+// sync executor sets for ansible-inventory, and neither the executor's environment nor a tool
+// variable can turn it back off: the last value of a duplicated key is the one os/exec keeps.
+func TestPlayEnvFailsOnAnUnparsedInventory(t *testing.T) {
+	t.Setenv("ANSIBLE_INVENTORY_ANY_UNPARSED_IS_FAILED", "false")
+	for name, toolEnv := range map[string][]string{
+		"no tool variables":            nil,
+		"a tool variable turns it off": {"ANSIBLE_INVENTORY_ANY_UNPARSED_IS_FAILED=false"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stage := testStage(t, t.TempDir())
+			stage.tool = toolEnv
+			env, _, msg := playEnv(t.Context(), &runnercontract.AnsibleArtifacts{}, stage, "", cfgSettings{})
+			if msg != "" {
+				t.Fatal(msg)
+			}
+			if got := envLookup(env, "ANSIBLE_INVENTORY_ANY_UNPARSED_IS_FAILED"); got != "true" {
+				t.Errorf("ANSIBLE_INVENTORY_ANY_UNPARSED_IS_FAILED = %q, want true", got)
+			}
+			if got := envLookup(env, "ANSIBLE_INVENTORY_ENABLED"); got != "yaml" {
+				t.Errorf("ANSIBLE_INVENTORY_ENABLED = %q, want yaml", got)
+			}
+		})
+	}
+}
+
 // A job's inventory is the JSON the platform writes, and Ansible reads it as that alone, whatever readers the
 // repository's ansible.cfg turns on. An ansible-playbook that a task starts keeps every reader for its own
 // inventory.
@@ -1947,12 +1974,15 @@ func TestExecute_ReadsTheJobsInventoryAsJSON(t *testing.T) {
 	const debug = "    - ansible.builtin.debug: {msg: \"ran on {{ inventory_hostname }}\"}\n"
 	const inner = `    - ansible.builtin.copy: {dest: "{{ playbook_dir }}/hosts.ini", content: "[g]\nfrom-ini ansible_connection=local\n"}
     - ansible.builtin.copy: {dest: "{{ playbook_dir }}/inner.yml", content: "[{hosts: g, gather_facts: false, tasks: [{ansible.builtin.debug: {msg: 'inner {{ '{{' }} inventory_hostname }}'}}]}]"}
-    - ansible.builtin.command: {cmd: "ansible-playbook -i {{ playbook_dir }}/hosts.ini {{ playbook_dir }}/inner.yml"}
+    - ansible.builtin.command: {cmd: "ansible-playbook -i {{ playbook_dir }}/hosts.ini -i {{ playbook_dir }}/missing {{ playbook_dir }}/inner.yml"}
 `
+	number := strings.Repeat("1", 4301) // one digit more than Python reads
 	for name, tc := range map[string]struct{ cfg, inventory, tasks, want string }{
 		"an ansible.cfg without the YAML reader": {"[inventory]\nenable_plugins = host_list, script, auto, ini\n", slice(""), debug, "ran on web-1"},
 		"an ansible.cfg with a cloud plugin":     {"[inventory]\nenable_plugins = amazon.aws.aws_ec2\n", slice(""), debug, "ran on web-1"},
 		"an inventory Ansible cannot read":       {"", slice(`,"deep":` + strings.Repeat(`{"a":`, 1500) + "1" + strings.Repeat("}", 1500)), debug, ""},
+		"a number Ansible cannot read":           {"", slice(`,"n":` + number), debug, ""},
+		"such a number over several lines":       {"", strings.ReplaceAll(slice(`,"n":`+number), ",", ",\n"), debug, ""},
 		"a play that starts Ansible itself":      {"", slice(""), inner, "inner from-ini"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1961,8 +1991,11 @@ func TestExecute_ReadsTheJobsInventoryAsJSON(t *testing.T) {
 				files["ansible.cfg"] = tc.cfg
 			}
 			cp := nestedPlaybookJob(t, map[string]any{"inventory_content": tc.inventory}, files)
-			runJob(t, cp, Options{})
+			run := runJob(t, cp, Options{})
 			output := strings.Join(cp.outputs, "\n")
+			if stopped := run.result.Status == "failed" && strings.Contains(output+run.result.ErrorMessage, "failed to parse inventory"); stopped != (tc.want == "") {
+				t.Errorf("result = %+v, want a failure with Ansible's message only for an inventory it cannot read", run.result)
+			}
 			if !strings.Contains(output, tc.want) || (tc.want == "" && strings.Contains(output, "ran on ")) {
 				t.Errorf("want %q in the output, and no task when it is empty:\n%.900s", tc.want, output)
 			}
@@ -2025,5 +2058,29 @@ func TestExecute_EventsNameHosts(t *testing.T) {
 				t.Errorf("the failures and the recap name the host %d times and replace a name %d times, want %d and %d", named, replaced, wantNamed, wantReplaced)
 			}
 		})
+	}
+}
+
+func TestExecute_WritesExtraVarsNumbersAsSent(t *testing.T) {
+	stubs := newJobStubs(t)
+	stubs.appendToPlay(t, `
+for arg in "$@"; do
+	case "$arg" in
+		@*) cat "${arg#@}" > "$rec/extra_vars.json";;
+	esac
+done
+`)
+	const extraVars = `{"nested":{"values":[9007199254740993,1.0,0.1234567890123456789,1.230e-5,"9007199254740993",null,true]}}`
+	cp := &fakeControlPlane{artifacts: map[string]any{
+		"playbook_path":    "adhoc.yml",
+		"playbook_content": "- hosts: all\n  tasks: []\n",
+		"job_config":       map[string]any{"job_type": "adhoc"},
+		"extra_vars":       json.RawMessage(extraVars),
+	}}
+	if run := runJob(t, cp, Options{}); run.result.Status != "completed" {
+		t.Fatalf("result = %+v, want completed", run.result)
+	}
+	if got := stubs.raw(t, "extra_vars.json"); got != extraVars {
+		t.Errorf("extra_vars.json = %s, want %s", got, extraVars)
 	}
 }

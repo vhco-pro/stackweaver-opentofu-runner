@@ -126,7 +126,7 @@ func TestClient_SendsAgainThroughAnUpgrade(t *testing.T) {
 		"plan":  func(c *Client) error { return c.UploadPlan(t.Context(), "run-1", []byte("PK plan")) },
 		"state": func(c *Client) error { return c.UploadState(t.Context(), "run-1", []byte(`{"version":4}`)) },
 		"snapshot": func(c *Client) error {
-			return c.UploadSnapshot(t.Context(), "wi-1", "abc", runnercontract.CaptureManifest{}, []byte("tarball"))
+			return c.UploadSnapshot(t.Context(), "wi-1", "abc", "", runnercontract.CaptureManifest{}, []byte("tarball"))
 		},
 		"artifacts": func(c *Client) error {
 			var arts runnercontract.TofuArtifacts
@@ -175,7 +175,7 @@ func TestClient_DoesNotReplayAnInterruptedSnapshot(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	client := NewClient(server.URL, "job-token", "runner-1")
-	if err := client.UploadSnapshot(ctx, "wi-1", "commit-1", runnercontract.CaptureManifest{}, make([]byte, 4<<20)); err == nil {
+	if err := client.UploadSnapshot(ctx, "wi-1", "commit-1", "", runnercontract.CaptureManifest{}, make([]byte, 4<<20)); err == nil {
 		t.Error("the client reported success after the connection was interrupted")
 	}
 	if got := attempts.Load(); got != 1 {
@@ -518,7 +518,7 @@ func TestExcludedWrites_RetainNetworkAndInternalServerFailure(t *testing.T) {
 			return client.UploadPlan(ctx, "run-1", []byte("saved plan"))
 		}},
 		{"snapshot", func(ctx context.Context, client *Client) error {
-			return client.UploadSnapshot(ctx, "wi-1", "commit-1", runnercontract.CaptureManifest{}, []byte("snapshot"))
+			return client.UploadSnapshot(ctx, "wi-1", "commit-1", "", runnercontract.CaptureManifest{}, []byte("snapshot"))
 		}},
 		{"output", func(ctx context.Context, client *Client) error {
 			return client.Output(ctx, "run-1", runnercontract.JobOutputRequest{Output: "line", Stream: "stdout"})
@@ -547,6 +547,29 @@ func TestExcludedWrites_RetainNetworkAndInternalServerFailure(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestClient_OutputOnceLeavesRetryToCaller(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client := NewClient("http://control.example.test", "job-token", "runner-1")
+				calls := 0
+				client.http.Transport = controlRoundTrip(func(request *http.Request) (*http.Response, error) {
+					calls++
+					if calls > 1 {
+						return controlAnswer(request, http.StatusOK, ""), nil
+					}
+					return controlAnswer(request, status, "temporary refusal"), nil
+				})
+				err := client.OutputOnce(t.Context(), "run-1", runnercontract.JobOutputRequest{Output: "line", Stream: "apply"})
+				got, ok := errors.AsType[*StatusError](err)
+				if calls != 1 || !ok || got.Code != status {
+					t.Errorf("OutputOnce sent %d requests and returned %v, want one request and HTTP %d", calls, err, status)
+				}
+			})
+		})
 	}
 }
 

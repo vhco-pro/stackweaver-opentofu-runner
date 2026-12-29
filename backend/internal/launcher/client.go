@@ -158,6 +158,10 @@ func (c *Client) callStatus(ctx context.Context, method, path, bearer string, in
 		return 0, fmt.Errorf("building %s %s: %w", method, path, err)
 	}
 	req.Header.Set("Authorization", "Bearer "+bearer)
+	// A request sent with a job token says with the launcher's own key that the launcher sent it.
+	if own := c.token(); own != "" && own != bearer {
+		req.Header.Set(runnercontract.LauncherKeyHeader, own)
+	}
 	req.Header.Set(runnercontract.CapabilitiesHeader, strings.Join(capabilities, ","))
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -330,6 +334,8 @@ func (c *Client) FailWith(ctx context.Context, jobID, token, message string, exp
 }
 
 func (c *Client) fail(ctx context.Context, jobID, token string, request runnercontract.JobCompleteRequest) error {
+	// Every failure a launcher reports is one it reports in the executor's place.
+	request.ReportedByLauncher = true
 	if token == "" {
 		token = c.token()
 	}

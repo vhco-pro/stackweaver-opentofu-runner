@@ -70,6 +70,11 @@ type Client struct {
 	retired          atomic.Bool
 	sequenceMu       sync.Mutex
 	artifactSequence int64
+	// stateSequence numbers the state snapshots this executor sends for its apply attempt.
+	stateSequence atomic.Int64
+	// stateEnd is when the state's deliveries end after the job was stopped, set once it was.
+	stateEndOnce sync.Once
+	stateEnd     time.Time
 }
 
 // EnvPlaced is set by a driver that places the executor in a container or pod: the executor then
@@ -164,7 +169,13 @@ const (
 	checkpointRequest
 	// stateRequest is a checkpointRequest whose 200 alone says that the state is stored.
 	stateRequest
+	// keepFileRequest is a checkpointRequest with a file as its body, which gets keepFileTimeout.
+	keepFileRequest
+	outputOnceRequest
 )
+
+// keepFileTimeout is how long one attempt to send a state file may take: the time the API gives it.
+const keepFileTimeout = 15 * time.Minute
 
 // ControlRetryBudget bounds delivery of an idempotent control operation.
 const ControlRetryBudget = 2 * time.Minute
@@ -176,7 +187,13 @@ const requiredReadBudget = 5 * time.Minute
 // do returns response headers even when the response refuses the request. Completion only
 // needs committed HTTP 200 headers, so a lost optional body cannot erase the acknowledgement.
 func (c *Client) do(req *http.Request, policy requestPolicy) ([]byte, http.Header, error) {
-	resp, err := c.http.Do(req) //nolint:gosec // G704: the server URL is the operator-configured endpoint
+	client := c.http
+	if policy == keepFileRequest {
+		patient := *c.http
+		patient.Timeout = keepFileTimeout
+		client = &patient
+	}
+	resp, err := client.Do(req) //nolint:gosec // G704: the server URL is the operator-configured endpoint
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s %s: %w", req.Method, req.URL.Path, err)
 	}
@@ -372,12 +389,30 @@ func controlWait(ctx context.Context, wait time.Duration, deadline time.Time) (t
 // Checkpoints keep the original reporting deadline for each upload, with a bounded retry window
 // beginning at the first uncertain result.
 func (c *Client) send(ctx context.Context, policy requestPolicy, method, path, contentType string, body []byte, header http.Header) ([]byte, error) {
+	if body == nil {
+		return c.sendBody(ctx, policy, method, path, contentType, nil, header)
+	}
+	return c.sendBody(ctx, policy, method, path, contentType, bytesBody(body), header)
+}
+
+// requestBody is a body that every attempt of a request reads from its start.
+type requestBody struct {
+	open func() io.Reader
+	size int64
+}
+
+func bytesBody(data []byte) *requestBody {
+	return &requestBody{open: func() io.Reader { return bytes.NewReader(data) }, size: int64(len(data))}
+}
+
+// sendBody is send with a body that need not be in memory. body is nil for a request without one.
+func (c *Client) sendBody(ctx context.Context, policy requestPolicy, method, path, contentType string, body *requestBody, header http.Header) ([]byte, error) {
 	if policy == readRequest || policy == artifactRequest {
 		return c.readContent(ctx, path, policy, header, -1)
 	}
 	deadline := time.Now().Add(retryFor)
-	checkpoint := policy == checkpointRequest || policy == stateRequest
-	longWrite := policy == writeRequest || checkpoint
+	checkpoint := policy == checkpointRequest || policy == stateRequest || policy == keepFileRequest
+	longWrite := policy == writeRequest || policy == outputOnceRequest || checkpoint
 	if !longWrite {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, ControlRetryBudget)
@@ -392,7 +427,7 @@ func (c *Client) send(ctx context.Context, policy requestPolicy, method, path, c
 		}
 		var reader io.Reader
 		if body != nil {
-			reader = bytes.NewReader(body)
+			reader = body.open()
 		}
 		requestCtx := ctx
 		cancel := func() {}
@@ -404,13 +439,16 @@ func (c *Client) send(ctx context.Context, policy requestPolicy, method, path, c
 			cancel()
 			return nil, err
 		}
+		if body != nil {
+			req.ContentLength = body.size
+		}
 		for k, v := range header {
 			req.Header[k] = v
 		}
 		out, _, err := c.do(req, policy)
 		cancel()
-		if err == nil {
-			return out, nil
+		if err == nil || policy == outputOnceRequest {
+			return out, err
 		}
 		if checkpoint && !checkpointRetryStarted {
 			deadline = time.Now().Add(retryFor)
@@ -522,6 +560,15 @@ func (c *Client) artifacts(ctx context.Context, jobID string, out any, version f
 
 // Output streams output lines, a typed event, or both.
 func (c *Client) Output(ctx context.Context, jobID string, req runnercontract.JobOutputRequest) error {
+	return c.output(ctx, jobID, req, writeRequest)
+}
+
+// OutputOnce sends one output request so the caller can decide whether replaying it is safe.
+func (c *Client) OutputOnce(ctx context.Context, jobID string, req runnercontract.JobOutputRequest) error {
+	return c.output(ctx, jobID, req, outputOnceRequest)
+}
+
+func (c *Client) output(ctx context.Context, jobID string, req runnercontract.JobOutputRequest, policy requestPolicy) error {
 	req.RunnerID = c.runnerID
 	c.placedOnce.Do(func() {
 		req.Placement = c.placedBy
@@ -529,7 +576,7 @@ func (c *Client) Output(ctx context.Context, jobID string, req runnercontract.Jo
 			req.Placement = placement()
 		}
 	})
-	_, err := c.postJSON(ctx, writeRequest, jobPath(jobID, "/output"), req)
+	_, err := c.postJSON(ctx, policy, jobPath(jobID, "/output"), req)
 	return err
 }
 
@@ -557,11 +604,13 @@ const (
 	outcomeAfterStop = 10 * time.Second
 )
 
-// outlasting is ctx for a report that is still sent after ctx ends: it ends d later.
-func outlasting(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+// outlasting is ctx for a report that is still sent after ctx ends: it ends at the time end gives then.
+func outlasting(ctx context.Context, end func() time.Time) (context.Context, context.CancelFunc) {
 	report, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	done := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
-		timer := time.NewTimer(d)
+		defer close(done)
+		timer := time.NewTimer(time.Until(end()))
 		defer timer.Stop()
 		select {
 		case <-timer.C:
@@ -569,7 +618,78 @@ func outlasting(ctx context.Context, d time.Duration) (context.Context, context.
 		case <-report.Done():
 		}
 	})
-	return report, func() { stop(); cancel() }
+	return report, func() {
+		if stop() {
+			close(done)
+		}
+		cancel()
+		<-done
+	}
+}
+
+// WithStopGrace keeps a delivery context alive until grace has elapsed after ctx ends.
+func WithStopGrace(ctx context.Context, grace time.Duration) (context.Context, context.CancelFunc) {
+	return outlasting(ctx, func() time.Time { return time.Now().Add(grace) })
+}
+
+// deliveringState is outlasting for the state. All files an apply left share the one stateAfterStop.
+func (c *Client) deliveringState(ctx context.Context) (context.Context, context.CancelFunc) {
+	return outlasting(ctx, func() time.Time {
+		c.stateEndOnce.Do(func() { c.stateEnd = time.Now().Add(stateAfterStop) })
+		return c.stateEnd
+	})
+}
+
+// storing is report for all attempts to store a state. Once ctx ended, it ends when stateBusyAfterStop
+// passed without the upload getting further than ever before: neither a request that hangs nor ones that
+// fail and start again may use up the time left for keeping the state. body is state for sendBody.
+func storing(ctx, report context.Context, state []byte) (upload context.Context, body *requestBody, cancel context.CancelFunc) {
+	upload, cancelUpload := context.WithCancel(report)
+	progress := make(chan struct{}, 1)
+	stop := context.AfterFunc(ctx, func() {
+		timer := time.NewTimer(stateBusyAfterStop)
+		defer timer.Stop()
+		for {
+			select {
+			case <-progress:
+				timer.Reset(stateBusyAfterStop)
+			case <-timer.C:
+				cancelUpload()
+				return
+			case <-upload.Done():
+				return
+			}
+		}
+	})
+	var furthest atomic.Int64
+	further := func(sent int64) {
+		if sent <= furthest.Load() {
+			return
+		}
+		furthest.Store(sent)
+		select {
+		case progress <- struct{}{}:
+		default:
+		}
+	}
+	body = &requestBody{size: int64(len(state)), open: func() io.Reader {
+		return &countingReader{Reader: bytes.NewReader(state), read: further}
+	}}
+	return upload, body, func() { stop(); cancelUpload() }
+}
+
+// countingReader calls read with how much was read from it so far.
+type countingReader struct {
+	io.Reader
+	sent int64
+	read func(sent int64)
+}
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	r.sent += int64(n)
+	r.read(r.sent)
+	return n, err
 }
 
 // Deliver reports the job's outcome and holds it while the API cannot be reached, because only the
@@ -579,7 +699,7 @@ func outlasting(ctx context.Context, d time.Duration) (context.Context, context.
 // launcher reports after that, so a completion the API cannot store does not hold the job until its
 // timeout.
 func (c *Client) Deliver(ctx context.Context, jobID string, req runnercontract.JobCompleteRequest) error {
-	report, cancel := outlasting(ctx, outcomeAfterStop)
+	report, cancel := WithStopGrace(ctx, outcomeAfterStop)
 	defer cancel()
 	for {
 		round, stop := context.WithTimeout(report, ControlRetryBudget)
@@ -633,30 +753,194 @@ func (c *Client) UploadState(ctx context.Context, jobID string, state []byte) er
 	return err
 }
 
-// SaveState uploads the state an apply left and keeps trying until the API stores it or refuses it for
-// good, because the executor holds the only copy. Once ctx ends it goes on for a moment. retrying is
-// called once, when the first round of attempts has failed.
-func (c *Client) SaveState(ctx context.Context, jobID string, state []byte, retrying func(error)) error {
-	report, cancel := outlasting(ctx, stateAfterStop)
+// StateKeptError says that the API did not make a state the workspace's current state and kept it
+// for a person to recover.
+type StateKeptError struct {
+	// ID is the kept state's ID, empty when the API's answer did not carry one.
+	ID string
+	// Reason is the code the state upload was refused with.
+	Reason string
+}
+
+func (e *StateKeptError) Error() string {
+	return "the state was not made the workspace's current state and is kept (" + e.Reason + ")"
+}
+
+const (
+	// stateHeldFor is how long a state upload is sent again while somebody else holds the workspace.
+	stateHeldFor = 2 * time.Minute
+	// stateBusyAfterStop is how long a stopped executor still tries to store a state without getting any
+	// further. It leaves most of stateAfterStop for keeping the state.
+	stateBusyAfterStop = 15 * time.Second
+	// stateCutOffSends is how often a state upload is sent again after a 400 without a code: its
+	// body was cut off on the way, or an older API answered.
+	stateCutOffSends = 3
+)
+
+// SaveState delivers a state an apply left: the executor holds the only copy, so it goes on until
+// the API has stored the state, has kept it, or refuses both for good. Once ctx ends it goes on for
+// a moment, and has the state kept rather than wait for a workspace that something else holds or for a
+// request that hangs. final marks the state sent after the engine exited when nothing else the attempt
+// left follows it. retrying is called once, when the first round of attempts has failed.
+//
+// Every snapshot gets the next sequence number, which its retries and its keep request carry too,
+// and is sent with its SHA-256. What follows an answer is runnercontract.ClassifyStateUpload: a
+// temporary refusal is sent again, and a state the API will not make current is handed to the
+// kept-state route. A state that was kept is reported as a *StateKeptError, because the workspace
+// does not show what the apply did.
+func (c *Client) SaveState(ctx context.Context, jobID string, state []byte, final bool, retrying func(error)) error {
+	report, cancel := c.deliveringState(ctx)
 	defer cancel()
+	sum := sha256.Sum256(state)
+	header := http.Header{}
+	header.Set(runnercontract.StateSequenceHeader, strconv.FormatInt(c.stateSequence.Add(1), 10))
+	header.Set(runnercontract.StateDigestHeader, hex.EncodeToString(sum[:]))
+	if final {
+		header.Set(runnercontract.StateFinalHeader, "true")
+	}
+	upload, body, done := storing(ctx, report, state)
+	defer done()
+	var heldSince time.Time
+	var refusal error // the last answer of the API
+	cutOff := 0
 	for {
-		err := c.UploadState(report, jobID, state)
-		if err == nil || report.Err() != nil || !controlRetryable(err) && !stateBusy(err) {
+		_, err := c.sendBody(upload, stateRequest, http.MethodPost, jobPath(jobID, "/state"), "application/octet-stream", body, header)
+		if err == nil || report.Err() != nil {
 			return err
+		}
+		if _, answered := errors.AsType[*StatusError](err); answered || refusal == nil {
+			refusal = err
+		}
+		if upload.Err() != nil {
+			return c.keepRefused(report, jobID, state, header, refusal)
+		}
+		switch stateAnswer(err) {
+		case runnercontract.StateSendAgain:
+		case runnercontract.StateSendAgainBriefly:
+			if heldSince.IsZero() {
+				heldSince = time.Now()
+			}
+			if ctx.Err() != nil || time.Since(heldSince) >= stateHeldFor {
+				return c.keepRefused(report, jobID, state, header, err)
+			}
+		case runnercontract.StateSendAgainThrice:
+			if cutOff++; cutOff > stateCutOffSends {
+				return c.keepRefused(report, jobID, state, header, err)
+			}
+		case runnercontract.StateKeep, runnercontract.StateStored:
+			// An error is never a stored state; anything the table does not send again is kept.
+			return c.keepRefused(report, jobID, state, header, err)
 		}
 		if retrying != nil {
 			retrying(err)
 			retrying = nil
 		}
-		pause(report, retryMaxWait)
+		pause(upload, retryMaxWait)
 	}
 }
 
-// stateBusy reports a refusal that ends on its own: another operation on the workspace's state is
-// under way.
-func stateBusy(err error) bool {
+// stateAnswer is what the contract's code table says about a failed request to a state route. An
+// answer every control request is sent again on, such as an authentication failure without a code
+// during an upgrade, is temporary here too.
+func stateAnswer(err error) runnercontract.StateUploadAnswer {
 	var status *StatusError
-	return errors.As(err, &status) && status.Code == http.StatusConflict && status.ErrorCode == runnercontract.ErrorCodeWorkspaceStateBusy
+	if !errors.As(err, &status) || controlRetryable(err) {
+		return runnercontract.StateSendAgain
+	}
+	return runnercontract.ClassifyStateUpload(status.Code, status.ErrorCode)
+}
+
+// keepRefused hands a state the API refused as the workspace's current state to the kept-state route,
+// with the headers of its upload and the refusal's code.
+func (c *Client) keepRefused(ctx context.Context, jobID string, state []byte, upload http.Header, refusal error) error {
+	reason := runnercontract.KeptStateReasonUnknown
+	var status *StatusError
+	if errors.As(refusal, &status) && status.ErrorCode != "" {
+		reason = status.ErrorCode
+	}
+	return c.keep(ctx, checkpointRequest, jobID, bytesBody(state), upload, reason, fmt.Errorf("the state upload failed (%w)", refusal))
+}
+
+// StateFile is a file an apply left that cannot become the workspace's current state.
+type StateFile struct {
+	File *os.File
+	Size int64
+	// SHA256 is the digest of its first Size bytes.
+	SHA256 [sha256.Size]byte
+	// Reason is the runnercontract code it is kept with.
+	Reason string
+	// Err says why the file cannot become current.
+	Err error
+}
+
+// KeepStateFiles has the API keep files that were never offered as the current state, without reading
+// one into memory. They are sent in their order. all says that they are, with what was delivered before
+// them, everything the apply left: the last one is then the attempt's final state, unless one before it
+// could not be kept. Like SaveState it goes on for a moment once ctx ends. Its error is a
+// *StateKeptError when all were delivered and at least one of them was kept.
+func (c *Client) KeepStateFiles(ctx context.Context, jobID string, files []StateFile, all bool) error {
+	report, cancel := c.deliveringState(ctx)
+	defer cancel()
+	var kept *StateKeptError
+	var lost []error
+	for i, f := range files {
+		header := http.Header{}
+		header.Set(runnercontract.StateSequenceHeader, strconv.FormatInt(c.stateSequence.Add(1), 10))
+		header.Set(runnercontract.StateDigestHeader, hex.EncodeToString(f.SHA256[:]))
+		if all && len(lost) == 0 && i == len(files)-1 {
+			header.Set(runnercontract.StateFinalHeader, "true")
+		}
+		body := &requestBody{open: func() io.Reader { return io.NewSectionReader(f.File, 0, f.Size) }, size: f.Size}
+		if err := c.keep(report, keepFileRequest, jobID, body, header, f.Reason, f.Err); err != nil && !errors.As(err, &kept) {
+			lost = append(lost, err)
+		}
+	}
+	if len(lost) > 0 {
+		return errors.Join(lost...)
+	}
+	if kept == nil {
+		return nil // not the typed nil
+	}
+	return kept
+}
+
+// keep sends a state that cannot become current to the kept-state route with the headers of its upload
+// and reason. why says what stands in its way. It returns a *StateKeptError once the state is kept, nil
+// when the API already stored these bytes as a state version, as when the answer to their upload was
+// lost, and the keep's own refusal, with the upload's, when the API takes it on neither route.
+func (c *Client) keep(ctx context.Context, policy requestPolicy, jobID string, state *requestBody, upload http.Header, reason string, why error) error {
+	header := upload.Clone()
+	header.Set(runnercontract.KeptStateReasonHeader, reason)
+	cutOff := 0
+	for {
+		body, err := c.sendBody(ctx, policy, http.MethodPost, jobPath(jobID, "/kept-state"), "application/octet-stream", state, header)
+		if err == nil {
+			var answer struct {
+				Meta struct {
+					ID     string `json:"id"`
+					Stored bool   `json:"stored"`
+				} `json:"meta"`
+			}
+			_ = json.Unmarshal(body, &answer) // without one the state was kept, under an unknown ID
+			if answer.Meta.Stored {
+				return nil
+			}
+			return &StateKeptError{ID: answer.Meta.ID, Reason: reason}
+		}
+		if ctx.Err() != nil {
+			return fmt.Errorf("%w and keeping the state did not finish: %w", why, err)
+		}
+		switch stateAnswer(err) {
+		case runnercontract.StateSendAgain:
+		case runnercontract.StateSendAgainThrice:
+			if cutOff++; cutOff > stateCutOffSends {
+				return fmt.Errorf("%w and the state could not be kept: %w", why, err)
+			}
+		case runnercontract.StateSendAgainBriefly, runnercontract.StateKeep, runnercontract.StateStored:
+			return fmt.Errorf("%w and the state could not be kept: %w", why, err)
+		}
+		pause(ctx, retryMaxWait)
+	}
 }
 
 // UploadPlan uploads the plan phase's saved plan.
@@ -675,10 +959,10 @@ func (c *Client) UploadBoundPlan(ctx context.Context, jobID string, plan []byte,
 	return err
 }
 
-// UploadSnapshot uploads the snapshot a work item captured, with the commit it was captured at
-// (#933, D2) and what the capture records of its content. It may write past the end
+// UploadSnapshot uploads a snapshot with its commit, branch when captured at branch head,
+// and what the capture records of its content. It may write past the end
 // of data, which the caller gives up.
-func (c *Client) UploadSnapshot(ctx context.Context, jobID, commit string, manifest runnercontract.CaptureManifest, data []byte) error {
+func (c *Client) UploadSnapshot(ctx context.Context, jobID, commit, branch string, manifest runnercontract.CaptureManifest, data []byte) error {
 	encoded, err := manifest.Encode()
 	if err != nil {
 		return err
@@ -688,6 +972,9 @@ func (c *Client) UploadSnapshot(ctx context.Context, jobID, commit string, manif
 	header.Set("Expect", "100-continue")
 	header.Set(runnercontract.HeaderSnapshotManifestSize, strconv.Itoa(len(encoded)))
 	header.Set(runnercontract.HeaderSnapshotCommit, commit)
+	if branch != "" {
+		header.Set(runnercontract.HeaderSnapshotBranch, branch)
+	}
 	if _, err := c.send(ctx, writeRequest, http.MethodPost, jobPath(jobID, "/snapshot"), "application/gzip", append(data, encoded...), header); err != nil {
 		return fmt.Errorf("uploading the snapshot: %w", err)
 	}

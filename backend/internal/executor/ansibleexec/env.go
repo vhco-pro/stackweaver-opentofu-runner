@@ -45,10 +45,11 @@ var decidedVars = []string{hostKeyCheckingVar, sshHostKeyCheckingVar, sshArgsVar
 // take the login password from standard input or be used in place of the become password's file.
 var noPrompts = []string{"ANSIBLE_ASK_PASS=false", "ANSIBLE_BECOME_ASK_PASS=false", "ANSIBLE_ASK_VAULT_PASS=false"}
 
-// inventoryReader makes the play read its inventory with the one reader for what the platform writes, JSON in
-// a .json file, whatever readers an ansible.cfg turns on. The output callback takes the variable out of the
-// play's environment before a task runs, so an Ansible that a task starts reads every format.
-const inventoryReader = "ANSIBLE_INVENTORY_ENABLED=yaml"
+// inventoryReading makes the play read its inventory with the one reader for what the platform writes, JSON in
+// a .json file, whatever readers an ansible.cfg turns on, and end before any task when it cannot, for example
+// because of an integer past Python's digit limit (#1274, D5). The output callback takes both variables out of
+// the play's environment before a task runs, so an Ansible that a task starts reads every format as usual.
+var inventoryReading = []string{"ANSIBLE_INVENTORY_ENABLED=yaml", "ANSIBLE_INVENTORY_ANY_UNPARSED_IS_FAILED=true"}
 
 // boundSSHSetting is a setting of the ssh connection plugin through which an ansible.cfg could change
 // how, or to which host, ssh connects. ssh checks no key on a connection that a control socket already

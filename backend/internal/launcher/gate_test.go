@@ -119,6 +119,9 @@ func TestAnUnansweredStartIsNotReportedUnplaced(t *testing.T) {
 	if len(api.unplaced) != 0 {
 		t.Error("the job was reported as never placed")
 	}
+	if reports := api.completions["run-1"]; len(reports) != 1 || reports[0].Stopped {
+		t.Errorf("reports %+v, want one that does not say that the job stopped", reports)
+	}
 }
 
 // An apply that could not be placed is not returned to its pool: the launcher reports it failed.

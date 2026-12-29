@@ -73,7 +73,7 @@ func TestDeliverAndSaveState_EndAfterTheJobIsStopped(t *testing.T) {
 			return c.Deliver(ctx, "run-1", runnercontract.JobCompleteRequest{Status: "completed"})
 		},
 		"state": func(ctx context.Context, c *Client) error {
-			return c.SaveState(ctx, "run-1", []byte(`{"version":4}`), nil)
+			return c.SaveState(ctx, "run-1", []byte(`{"version":4}`), true, nil)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -101,7 +101,7 @@ func TestSaveState_KeepsTryingUntilStoredOrRefused(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				client, _ := outage(30*time.Minute, answer)
 				warned := 0
-				if err := client.SaveState(t.Context(), "run-1", []byte(`{"version":4}`), func(error) { warned++ }); err != nil {
+				if err := client.SaveState(t.Context(), "run-1", []byte(`{"version":4}`), true, func(error) { warned++ }); err != nil {
 					t.Fatalf("SaveState through the outage: %v", err)
 				}
 				if warned != 1 {
@@ -112,8 +112,9 @@ func TestSaveState_KeepsTryingUntilStoredOrRefused(t *testing.T) {
 	}
 	t.Run("refused", func(t *testing.T) {
 		client, calls := outage(time.Hour, http.StatusRequestEntityTooLarge)
-		if err := client.SaveState(t.Context(), "run-1", []byte(`{"version":4}`), nil); err == nil || *calls != 1 {
-			t.Errorf("SaveState = %v after %d calls, want the refusal once", err, *calls)
+		// The upload is refused for good, and so is the request to keep the state: one of each.
+		if err := client.SaveState(t.Context(), "run-1", []byte(`{"version":4}`), true, nil); err == nil || *calls != 2 {
+			t.Errorf("SaveState = %v after %d calls, want the upload's and the keep's refusal once each", err, *calls)
 		}
 	})
 }
@@ -129,7 +130,7 @@ func TestSaveState_WaitsWhileTheWorkspaceStateIsBusy(t *testing.T) {
 			}
 			return controlAnswer(request, http.StatusOK, `{}`), nil
 		})
-		if err := client.SaveState(t.Context(), "run-1", []byte(`{"version":4}`), nil); err != nil || calls != 4 {
+		if err := client.SaveState(t.Context(), "run-1", []byte(`{"version":4}`), true, nil); err != nil || calls != 4 {
 			t.Errorf("SaveState = %v after %d calls, want it stored by the fourth", err, calls)
 		}
 	})
@@ -143,7 +144,7 @@ func TestDeliverAndSaveState_WaitOutTheRateLimit(t *testing.T) {
 			return c.Deliver(ctx, "run-1", runnercontract.JobCompleteRequest{Status: "completed"})
 		},
 		"state": func(ctx context.Context, c *Client) error {
-			return c.SaveState(ctx, "run-1", []byte(`{"version":4}`), nil)
+			return c.SaveState(ctx, "run-1", []byte(`{"version":4}`), true, nil)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -169,7 +170,7 @@ func TestDeliverAndSaveState_FitTheKillGraceAfterAStop(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 		defer cancel()
 		start := time.Now()
-		if err := client.SaveState(ctx, "run-1", []byte(`{"version":4}`), nil); err == nil {
+		if err := client.SaveState(ctx, "run-1", []byte(`{"version":4}`), true, nil); err == nil {
 			t.Error("reported a state stored that never was")
 		}
 		if err := client.Deliver(ctx, "run-1", runnercontract.JobCompleteRequest{Status: "canceled"}); err == nil {
@@ -188,7 +189,7 @@ func TestSaveState_StoredDespiteALostBody(t *testing.T) {
 		calls++
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(brokenCompletionBody{}), Request: request}, nil
 	})
-	if err := client.SaveState(t.Context(), "run-1", []byte(`{"version":4}`), nil); err != nil || calls != 1 {
+	if err := client.SaveState(t.Context(), "run-1", []byte(`{"version":4}`), true, nil); err != nil || calls != 1 {
 		t.Errorf("SaveState = %v after %d calls, want it stored by the first", err, calls)
 	}
 }

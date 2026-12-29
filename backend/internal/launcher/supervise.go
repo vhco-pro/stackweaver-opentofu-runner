@@ -3,6 +3,7 @@
 package launcher
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -40,10 +41,16 @@ type supervised struct {
 	unplaced bool
 	// timedOut marks the failure to report as the end of the job's time limit.
 	timedOut bool
+	// owesStop marks an apply past its time limit. The API ends the run when the launcher reports the limit
+	// and keeps its workspace locked until the launcher reports the stop as well (reportStop).
+	owesStop bool
 	// stopSent is when the placement was last sent a stop, and stopOwed says that it did not succeed:
 	// the engine may never carry it out, or may still be giving the job its grace.
 	stopSent time.Time
 	stopOwed bool
+	// stopped says that nothing of the job runs any more, on proof: it was never placed, or its driver
+	// confirmed the end. The report of the failure says so.
+	stopped bool
 }
 
 // ansibleJob reports whether the placement runs an Ansible job. The API keeps an execution for one, which
@@ -51,6 +58,15 @@ type supervised struct {
 func (s *supervised) ansibleJob() bool {
 	return s.placement.Labels[driver.LabelKind] == "ansible" && s.jobID != "" && !strings.HasPrefix(s.jobID, runnercontract.WorkItemPrefix)
 }
+
+// tofuRun reports whether the placement runs a phase of a run. The API keeps a canceled run dispatched, and
+// its workspace locked, until the phase is reported stopped.
+func (s *supervised) tofuRun() bool {
+	return s.placement.Labels[driver.LabelKind] == "tofu" && strings.HasPrefix(s.jobID, "run-")
+}
+
+// timeoutReportWait is how long the stop of a job past its time limit waits for the report of that limit.
+const timeoutReportWait = 5 * time.Second
 
 func (l *Launcher) watch(ctx context.Context, s *supervised, timeout time.Duration) {
 	// Hard drain signals supervision, which stops the placement before releasing its waiter.
@@ -61,8 +77,10 @@ func (l *Launcher) watch(ctx context.Context, s *supervised, timeout time.Durati
 		exit driver.Exit
 		err  error
 	}, 1)
+	_, killProvesEnd := l.driver.(driver.StopProver)
+	refused := make(chan error, 1)
 	go func() {
-		exit, err := l.driver.Wait(waitCtx, placement)
+		exit, err := l.awaitEnd(waitCtx, s.jobID, placement, refused)
 		exited <- struct {
 			exit driver.Exit
 			err  error
@@ -77,6 +95,7 @@ func (l *Launcher) watch(ctx context.Context, s *supervised, timeout time.Durati
 	ticker := time.NewTicker(l.cfg.statusInterval())
 	defer ticker.Stop()
 	deleted := false
+	reported := make(chan struct{}) // closed once the report of the time limit is delivered or given up
 	// A driver whose kubelet pulls the image learns its digest once the placement runs: it is
 	// reported once, then left alone. It is read on its own, shorter interval, so a job of a few
 	// seconds, which ends before the first status read, still reports the image it ran in.
@@ -92,7 +111,15 @@ func (l *Launcher) watch(ctx context.Context, s *supervised, timeout time.Durati
 		case r := <-exited:
 			if s.timedOut {
 				// Reported already, at the deadline. The report of an Ansible job says nothing of its stop,
-				// so an executor that was killed before it could report that is still reported.
+				// so an executor that was killed before it could report that is still reported. So is the end
+				// of an apply (reportStop), after the limit: the API keeps the first completion it is given.
+				<-reported
+				if s.owesStop {
+					if s.stopped = l.confirmsEnd(r.exit, r.err); !s.stopped {
+						l.client.logf("Job %s: nobody confirmed that the apply stopped: %v", s.jobID, cmp.Or(r.err, errors.New(r.exit.Reason)))
+					}
+					r.err = nil
+				}
 				if s.timedOut = false; !s.ansibleJob() {
 					r.exit.Code = exitStopped
 				}
@@ -103,13 +130,38 @@ func (l *Launcher) watch(ctx context.Context, s *supervised, timeout time.Durati
 			}
 			l.ended(ctx, s, r.exit, r.err)
 			return
+		case err := <-refused:
+			// A stop that proves the end needs no wait to say so again: an engine that refuses the wait
+			// for good would otherwise hold the slot, and the run, for ever.
+			if killProvesEnd && !s.stopSent.IsZero() && !s.stopOwed {
+				stopWaiting()
+				if s.timedOut {
+					<-reported
+					s.timedOut = false // reported at the deadline, before the stop: what follows says it stopped
+				}
+				s.stopped = true
+				if s.owesStop {
+					err = nil // reportStop says it
+				}
+				l.ended(ctx, s, driver.Exit{}, err)
+				return
+			}
 		case <-deadline:
 			// The failure is reported before the kill: the executor the kill stops reports itself
-			// canceled, and the API keeps the first completion it is given (AC12).
+			// canceled, and the API keeps the first completion it is given (AC12). An API that does not
+			// answer puts the kill off for a moment only: the job goes on changing infrastructure.
 			reason := fmt.Sprintf("the job exceeded its timeout of %s and is being stopped", timeout)
 			l.client.logf("Job %s: %s", s.jobID, reason)
-			s.timedOut = true
-			l.deliverFailure(ctx, s, reason)
+			s.timedOut, s.owesStop = true, s.tofuRun() && s.expected.Phase == "apply"
+			go func(report supervised) {
+				defer close(reported)
+				l.deliverFailure(ctx, &report, reason)
+			}(*s)
+			select {
+			case <-reported:
+			case <-time.After(timeoutReportWait):
+			case <-ctx.Done():
+			}
 			l.stopRunning(ctx, s)
 		case <-digestTick:
 			if digestPending = !l.reportImageDigest(ctx, s, digester); !digestPending {
@@ -129,8 +181,37 @@ func (l *Launcher) watch(ctx context.Context, s *supervised, timeout time.Durati
 			}
 		case <-ctx.Done():
 			stopWaiting()
+			if s.timedOut {
+				<-reported
+			}
 			l.stopPlacement(ctx, s)
 			return
+		}
+	}
+}
+
+// maxWaitRetry bounds the pause between waits that the driver failed.
+const maxWaitRetry = 15 * time.Second
+
+// awaitEnd waits until the driver says that the placement ended or is gone (driver.ErrNotFound), or
+// until ctx ends. A wait that fails says neither, so it is asked again: the job may still be running, or
+// be storing the state of an apply that was canceled. The watch loop meanwhile stops it at its time
+// limit or on a cancel, and hears of each failed wait on refused.
+func (l *Launcher) awaitEnd(ctx context.Context, jobID string, p driver.Placement, refused chan<- error) (driver.Exit, error) {
+	for pause := cmp.Or(l.waitBackoff, time.Second); ; pause = min(2*pause, maxWaitRetry) {
+		exit, err := l.driver.Wait(ctx, p)
+		if err == nil || errors.Is(err, driver.ErrNotFound) || ctx.Err() != nil {
+			return exit, err
+		}
+		l.client.logf("Job %s: waiting for its placement failed, asking again: %v", jobID, err)
+		select {
+		case refused <- err:
+		default:
+		}
+		select {
+		case <-ctx.Done():
+			return exit, err
+		case <-time.After(pause):
 		}
 	}
 }
@@ -179,7 +260,29 @@ func (l *Launcher) stopPlacement(ctx context.Context, s *supervised) {
 			break
 		}
 	}
+	if s.owesStop {
+		// A cluster takes a stop long before the job has ended.
+		bounded, cancel := context.WithTimeout(bg, l.cfg.killGrace()+driverAnswerTime)
+		s.stopped = l.confirmsEnd(l.driver.Wait(bounded, s.placement))
+		cancel()
+	}
 	_ = l.remove(bg, s.placement)
+}
+
+// reportStop tells the API that nothing of an apply past its time limit runs any more, so it lets the next
+// run of the workspace start. The run is over by then and has no job token, so the launcher uses its own
+// key. ctx is the worker's, which outlives the job token. After a hard drain the report gets a short time.
+func (l *Launcher) reportStop(ctx context.Context, s *supervised) {
+	if !s.owesStop || !s.stopped {
+		return
+	}
+	if ctx.Err() != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), driverAnswerTime)
+		defer cancel()
+	}
+	s.token, s.timedOut = "", false
+	l.deliverFailure(ctx, s, "the job exceeded its timeout and was stopped")
 }
 
 // endsWithin reports whether the driver says within d that a placement has ended or is gone. A wait
@@ -213,14 +316,12 @@ func (l *Launcher) reportImageDigest(ctx context.Context, s *supervised, d drive
 }
 
 // ended handles a placement that ended. An executor that exited with one of its own codes has
-// already reported; anything else is reported here.
+// already reported; anything else is reported here. err is driver.ErrNotFound for a placement that is gone.
 func (l *Launcher) ended(ctx context.Context, s *supervised, exit driver.Exit, err error) {
 	bg := context.WithoutCancel(ctx)
 	reason := ""
+	s.stopped = s.stopped || l.confirmsEnd(exit, err)
 	switch {
-	case err != nil && s.placement.Canceled && s.ansibleJob() && !errors.Is(err, driver.ErrNotFound):
-		// Nobody confirmed that the job stopped, so the launcher does not say so.
-		l.client.logf("Job %s: the launcher lost its placement: %v", s.jobID, err)
 	case err != nil:
 		reason = l.failureReason(s.jobID, "the launcher lost the job's placement", err)
 	case exit.Code == exitCompleted || exit.Code == exitFailed || exit.Code == exitStopped:
@@ -247,6 +348,15 @@ func (l *Launcher) ended(ctx context.Context, s *supervised, exit driver.Exit, e
 	if rerr := l.remove(bg, s.placement); rerr != nil {
 		l.client.logf("Removing the placement of job %s: %v", s.jobID, rerr)
 	}
+}
+
+// confirmsEnd reports whether the answer of a driver's Wait proves that nothing of the placement runs.
+func (l *Launcher) confirmsEnd(exit driver.Exit, err error) bool {
+	if errors.Is(err, driver.ErrNotFound) {
+		_, proves := l.driver.(driver.StopProver)
+		return proves
+	}
+	return err == nil && exit.Confirmed
 }
 
 // finished forgets a job and wakes the loop: capacity is free.
@@ -313,7 +423,7 @@ func (l *Launcher) deliverFailure(ctx context.Context, s *supervised, reason str
 			token = ""
 		}
 		report := runnercontract.JobCompleteRequest{
-			Attempt: s.expected.Attempt, Phase: s.expected.Phase, ErrorMessage: reason, Unplaced: s.unplaced, TimedOut: s.timedOut,
+			Attempt: s.expected.Attempt, Phase: s.expected.Phase, ErrorMessage: reason, Unplaced: s.unplaced, TimedOut: s.timedOut, Stopped: s.stopped,
 		}
 		if s.timedOut {
 			report.TimeoutPhase = runnercontract.TimeoutPhaseJob

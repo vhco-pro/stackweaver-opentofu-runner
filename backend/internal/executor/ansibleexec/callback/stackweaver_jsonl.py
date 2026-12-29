@@ -324,8 +324,9 @@ class CallbackModule(CallbackBase):
         self._lockstep = True
         # Taken out of the environment: what a play that this one starts publishes is not the job's.
         self._artifacts_file = os.environ.pop("STACKWEAVER_ARTIFACTS_FILE", None)
-        # The same for the reader of this play's inventory, which was read before the callback was loaded.
-        os.environ.pop("ANSIBLE_INVENTORY_ENABLED", None)
+        # The same for how this play's inventory is read, which was done before the callback was loaded.
+        for setting in ("ANSIBLE_INVENTORY_ENABLED", "ANSIBLE_INVENTORY_ANY_UNPARSED_IS_FAILED"):
+            os.environ.pop(setting, None)
         self._sshpass_told = False
         self._missing_sshpass = _MissingSSHPass()
         if _HOST_KEYS_REQUIRED:

@@ -241,14 +241,14 @@ func TestKubernetesWaitAndKill(t *testing.T) {
 	}
 	f.finish(p.ID, 1, 0)
 	exit, err := d.Wait(t.Context(), p)
-	if err != nil || exit.Code != 1 {
+	if err != nil || exit.Code != 1 || !exit.Confirmed {
 		t.Errorf("wait = %+v, %v", exit, err)
 	}
 	q, _ := d.Place(t.Context(), func() Request { r := kubeRequest(); r.JobID = "run-Def"; return r }())
 	if err := d.Kill(t.Context(), q, time.Second); err != nil {
 		t.Fatal(err)
 	}
-	if exit, err := d.Wait(t.Context(), q); err != nil || exit.Code != exitCodeStopped {
+	if exit, err := d.Wait(t.Context(), q); err != nil || exit.Code != exitCodeStopped || !exit.Confirmed {
 		t.Errorf("wait after kill = %+v, %v", exit, err)
 	}
 }

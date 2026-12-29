@@ -323,7 +323,7 @@ func (d *InProcess) Wait(ctx context.Context, p Placement) (Exit, error) {
 	}
 	select {
 	case <-j.done:
-		return Exit{Code: j.code}, nil
+		return Exit{Code: j.code, Confirmed: true}, nil
 	case <-ctx.Done():
 		return Exit{}, ctx.Err()
 	}

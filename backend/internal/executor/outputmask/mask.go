@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"regexp"
 	"slices"
@@ -622,7 +623,32 @@ func LeafTexts(v any) []string {
 	if err != nil {
 		return nil
 	}
-	return []string{string(number)}
+	return numberTexts(string(number))
+}
+
+// numberTexts lists the spellings of a JSON number in Ansible's output: as it is written, which is how
+// Python prints an integer, and for any other number also in the form Python gives a float.
+func numberTexts(literal string) []string {
+	texts := []string{literal}
+	if !strings.ContainsAny(literal, ".eE") {
+		return texts
+	}
+	f, err := strconv.ParseFloat(literal, 64)
+	if err != nil {
+		return texts // Python reads infinity, whose text is no secret
+	}
+	format := byte('f')
+	if abs := math.Abs(f); abs != 0 && (abs < 1e-4 || abs >= 1e16) {
+		format = 'e'
+	}
+	printed := strconv.FormatFloat(f, format, -1, 64)
+	if format == 'f' && !strings.Contains(printed, ".") {
+		printed += ".0"
+	}
+	if printed != literal {
+		texts = append(texts, printed)
+	}
+	return texts
 }
 
 // printedForms is value as it is, and as it appears inside a JSON string, a Python string, a YAML

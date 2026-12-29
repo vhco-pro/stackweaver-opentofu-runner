@@ -16,8 +16,10 @@ func nestedPlaybookJob(t *testing.T, artifacts map[string]any, files map[string]
 	t.Helper()
 	const commit = "0123456789abcdef0123456789abcdef01234567"
 	arts := map[string]any{
-		"playbook_path":   "playbooks/x/site.yml",
-		"playbook_source": map[string]any{"mode": "cached", "commit": commit, "captured_at": time.Date(2026, 12, 22, 8, 0, 0, 0, time.UTC)},
+		"playbook_path": "playbooks/x/site.yml",
+		// Every job has an inventory.
+		"inventory_content": `{"all":{"hosts":{"localhost":{"ansible_connection":"local"}}}}`,
+		"playbook_source":   map[string]any{"mode": "cached", "commit": commit, "captured_at": time.Date(2026, 12, 22, 8, 0, 0, 0, time.UTC)},
 	}
 	for k, v := range artifacts {
 		arts[k] = v

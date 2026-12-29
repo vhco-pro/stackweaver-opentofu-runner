@@ -5,12 +5,12 @@ package syncexec
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"slices"
 
 	"github.com/michielvha/stackweaver/backend/internal/executor"
+	"github.com/michielvha/stackweaver/core/jsonexact"
 	"github.com/michielvha/stackweaver/core/services/ansible"
 )
 
@@ -67,7 +67,9 @@ func RunAnsibleInventory(ctx context.Context, args, env []string, diagnostics io
 	if err := executor.Run(ctx, cmd); err != nil {
 		return nil, captured.String(), fmt.Errorf("running ansible-inventory: %w\nstderr: %s", err, captured.String())
 	}
-	if err := json.Unmarshal(stdout.Bytes(), &inventory); err != nil {
+	// jsonexact keeps every number's literal, so the transport carries the values the engine
+	// printed instead of their float64 approximation (#1274).
+	if err := jsonexact.Unmarshal(stdout.Bytes(), &inventory); err != nil {
 		return nil, captured.String(), fmt.Errorf("parsing ansible-inventory output: %w", err)
 	}
 	return inventory, captured.String(), nil

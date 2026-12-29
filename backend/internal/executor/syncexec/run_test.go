@@ -37,6 +37,7 @@ type fakeAPI struct {
 	output   strings.Builder
 	snapshot []byte
 	commit   string
+	branch   string
 	complete *runnercontract.JobCompleteRequest
 }
 
@@ -58,6 +59,7 @@ func (f *fakeAPI) serve(t *testing.T) *httptest.Server {
 		case strings.HasSuffix(r.URL.Path, "/snapshot"):
 			f.snapshot, _ = io.ReadAll(r.Body)
 			f.commit = r.Header.Get(runnercontract.HeaderSnapshotCommit)
+			f.branch = r.Header.Get(runnercontract.HeaderSnapshotBranch)
 			_, _ = io.WriteString(w, `{"status":"stored"}`)
 		case strings.HasSuffix(r.URL.Path, "/complete"):
 			var req runnercontract.JobCompleteRequest

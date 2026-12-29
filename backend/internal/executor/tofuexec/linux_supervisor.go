@@ -212,6 +212,7 @@ type linuxMutation struct {
 	data       string
 	plan       string
 	artifacts  runnercontract.TofuArtifacts
+	applyTFC   map[string]string
 	uid        uint32
 	gid        uint32
 }
@@ -455,7 +456,7 @@ func (p *linuxMutation) prepareFiles(ctx context.Context, job Job, fetch FetchMu
 	}
 	// Init uses the original registry settings under the same kernel boundary.
 	// Provider mutation variables only arrive in the first-start receipt.
-	environment, secrets, vault, err := p.engineEnvironment(ctx, nil, uid, gid)
+	environment, secrets, vault, err := p.engineEnvironment(ctx, artifacts.GeneratedTFCEnvironment, uid, gid)
 	if err != nil {
 		return err
 	}
@@ -485,6 +486,10 @@ func (p *linuxMutation) prepareConfig(root string) error {
 	}
 	// Select inputs before handing the working directory to the engine for init.
 	p.proof.EphemeralVariables, err = ephemeralVariables(p.dir)
+	if err != nil {
+		return err
+	}
+	p.applyTFC, err = applyTFCEnvironment(p.dir, p.artifacts.GeneratedTFCEnvironment, p.proof.EphemeralVariables)
 	return err
 }
 
@@ -518,6 +523,7 @@ func (p *linuxMutation) engineEnvironment(ctx context.Context, variables map[str
 		return nil, nil, nil, err
 	}
 	artifacts := p.artifacts
+	artifacts.GeneratedTFCEnvironment = nil
 	artifacts.EnvironmentVars = maps.Clone(variables)
 	env, vault, err := runVars(ctx, &artifacts, secrets, &p.cache)
 	if err != nil {
@@ -571,7 +577,10 @@ func (p *linuxMutation) Execute(ctx context.Context, receipt runnercontract.Muta
 	if err != nil || actual != p.proof.PlanSHA256 {
 		return fail(errors.New("saved plan changed before the confined apply"))
 	}
-	environment, secrets, vault, err := p.engineEnvironment(ctx, receipt.EnvironmentVars, p.uid, p.gid)
+	variables := make(map[string]string, len(p.applyTFC)+len(receipt.EnvironmentVars))
+	maps.Copy(variables, p.applyTFC)
+	maps.Copy(variables, receipt.EnvironmentVars)
+	environment, secrets, vault, err := p.engineEnvironment(ctx, variables, p.uid, p.gid)
 	if err != nil {
 		return fail(err)
 	}

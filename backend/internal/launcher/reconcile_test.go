@@ -40,6 +40,7 @@ func TestReconcileAfterARestart(t *testing.T) {
 		return driver.Placement{ID: "c-" + job, Ended: ended, Labels: labels}
 	}
 	d.listed = []driver.Placement{placement("run-a", false), placement("job-b", false), placement("run-dead", true), placement("run-over", false)}
+	d.end("run-dead", exitFailed)
 	l := New(testConfig(api), d)
 	l.goos = "linux"
 	runLauncher(t, l)

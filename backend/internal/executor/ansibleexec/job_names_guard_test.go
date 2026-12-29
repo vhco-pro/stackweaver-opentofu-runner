@@ -29,11 +29,12 @@ func TestTheListKnowsEveryVariableOfAJob(t *testing.T) {
 	name := regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`)
 	seen := map[string]bool{}
 	for pattern, functions := range map[string][]string{
-		"backend/internal/executor/ansibleexec/*.go":                nil,
-		"backend/internal/executor/identity/*.go":                   nil,
-		"backend/internal/executor/mirror.go":                       nil,
-		"backend/internal/api/v2/handlers/runner_agent_identity.go": {"workloadIdentityEnv", "ansibleWorkloadIdentityEnv"},
-		"backend/internal/api/v2/handlers/runner_agent.go":          {"getAnsibleJobArtifacts"},
+		"backend/internal/executor/ansibleexec/*.go":                          nil,
+		"backend/internal/executor/identity/*.go":                             nil,
+		"backend/internal/executor/mirror.go":                                 nil,
+		"backend/internal/api/v2/handlers/runner_agent_identity.go":           {"workloadIdentityEnv", "ansibleWorkloadIdentityEnv"},
+		"backend/internal/api/v2/handlers/runner_agent.go":                    {"getAnsibleJobArtifacts"},
+		"backend/internal/api/v2/handlers/runner_agent_machine_credential.go": {"openBuiltInCredentials"},
 		// What the OpenTofu executor refuses for its Git configuration is refused for a job as well.
 		"backend/internal/executor/tofuexec/managed_invocation.go": {"gitConfigurationVariable"},
 		"core/services/ansible/gcp_credential.go":                  nil,

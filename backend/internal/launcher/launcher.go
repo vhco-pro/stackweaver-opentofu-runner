@@ -161,6 +161,8 @@ type Launcher struct {
 	goos   string
 	// onHealthListen, when set, is called with the health listener's address once it listens.
 	onHealthListen func(net.Addr)
+	// waitBackoff is the first pause after a wait that failed, a second when zero. Tests shorten it.
+	waitBackoff time.Duration
 
 	// apiReady requires job-token and claim-recovery support: without them the launcher
 	// places nothing, because the only alternative would be handing the executor the runner token
@@ -665,6 +667,8 @@ func validOffer(offer runnercontract.PendingJob) bool {
 func (l *Launcher) acquire(ctx context.Context, offer runnercontract.PendingJob, s *supervised) {
 	left := sync.OnceFunc(l.gate.leave)
 	defer left()
+	s.stopped = true // until something is placed
+	worker := ctx    // the job token's expiry bounds ctx below
 	kind := l.engineOf(offer.JobType)
 	image := l.cfg.JobImages[kind]
 	// Every job runs its engine's job image, the platform default, until run images resolve a job's
@@ -751,6 +755,7 @@ func (l *Launcher) acquire(ctx context.Context, offer runnercontract.PendingJob,
 	var unavailable *driver.UnavailableError
 	cannotPlace := errors.As(err, &unavailable)
 	s.unplaced = cannotPlace && !unavailable.MayRun
+	s.stopped = s.unplaced
 	if pause := l.gate.record(err == nil, cannotPlace, l.cfg.idleBeat()); pause > 0 {
 		l.client.logf("The %s driver cannot place jobs: asking for no work for %s", l.driver.Name(), pause)
 	}
@@ -767,6 +772,7 @@ func (l *Launcher) acquire(ctx context.Context, offer runnercontract.PendingJob,
 	}
 	l.singlePlaced.Store(true)
 	l.watch(ctx, s, time.Duration(tok.TimeoutSeconds)*time.Second)
+	l.reportStop(worker, s)
 }
 
 // labels are what a placement carries so a restarted launcher, or another of the pool, finds it.

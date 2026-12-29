@@ -70,5 +70,7 @@ func (l *phaseLog) matters(line string) bool {
 	return false
 }
 
-// String is what was kept, with the last line even when it has no end yet.
+func (l *phaseLog) completeLines() string { return l.kept.String() + l.summary }
+
+// String includes the last line for the final report, even when it has no newline.
 func (l *phaseLog) String() string { return l.kept.String() + l.summary + l.line.String() }

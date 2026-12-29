@@ -4,6 +4,7 @@ package outputmask
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -248,4 +249,27 @@ func TestMask_LineOfALargeResult(t *testing.T) {
 			t.Errorf("%d names are left of %d", len(names), 1<<14)
 		}
 	})
+}
+
+// Ansible is Python: it prints an integer as it was written, and a decimal in Python's shortest form.
+// Both spellings of a secret number are texts to hide (#1274). The wanted forms are Python's own, from
+// print(json.loads(literal)).
+func TestLeafTexts_NumbersAsPythonPrintsThem(t *testing.T) {
+	for literal, want := range map[string][]string{
+		"9007199254740993":       {"9007199254740993"},
+		"482913.0":               {"482913.0"},
+		"0.00001230":             {"0.00001230", "1.23e-05"},
+		"0.00012":                {"0.00012"},
+		"0.1234567890123456789":  {"0.1234567890123456789", "0.12345678901234568"},
+		"12345678901234567890.5": {"12345678901234567890.5", "1.2345678901234567e+19"},
+		"1e3":                    {"1e3", "1000.0"},
+		"9999999999999998.0":     {"9999999999999998.0"},
+		"1e16":                   {"1e16", "1e+16"},
+		"-0.000012":              {"-0.000012", "-1.2e-05"},
+		"1e400":                  {"1e400"}, // Python reads infinity, whose text is no secret
+	} {
+		if got := LeafTexts(map[string]any{"n": []any{json.Number(literal)}}); !slices.Equal(got, want) {
+			t.Errorf("LeafTexts(%s) = %q, want %q", literal, got, want)
+		}
+	}
 }

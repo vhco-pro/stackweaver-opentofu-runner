@@ -3,6 +3,7 @@
 package ansibleexec
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/michielvha/stackweaver/core/runnercontract"
@@ -71,5 +72,13 @@ func TestJobMask_Line(t *testing.T) {
 				t.Errorf("line(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
+	}
+}
+
+// A numeric password of the inventory is masked by the digits the play receives (#1274).
+func TestJobMask_NumericInventoryPassword(t *testing.T) {
+	m := newJobMask(&runnercontract.AnsibleArtifacts{InventoryContent: `{"all":{"vars":{"ansible_password":9007199254740993}}}`})
+	if got := m.Line("login with 9007199254740993"); strings.Contains(got, "9007199254740993") {
+		t.Errorf("the output shows the password: %q", got)
 	}
 }
