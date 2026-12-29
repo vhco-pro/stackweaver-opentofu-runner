@@ -430,7 +430,7 @@ func (in GalaxyInstall) lsRemote(ctx context.Context, repo, ref string) (string,
 		want = []string{"refs/heads/" + ref, "refs/tags/" + ref + "^{}", "refs/tags/" + ref}
 	}
 	cmd := executor.AuxiliaryCommand(ctx, "git", append([]string{"ls-remote", "--", repo}, want...)...)
-	cmd.Env = append(gitLookupEnv(in.env()), "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = append(gitLookupEnv(in.env()), galaxyGitTransports, "GIT_TERMINAL_PROMPT=0")
 	cmd.WaitDelay = galaxyKillGrace
 	out, err := executor.Output(ctx, cmd)
 	if err != nil {

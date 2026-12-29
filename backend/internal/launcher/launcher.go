@@ -35,6 +35,9 @@ type Config struct {
 	// JobUserAssigned says the platform assigns each job pod's user, so the Kubernetes driver asks
 	// for none (RUNNER_JOB_IDENTITY=assigned).
 	JobUserAssigned bool
+	// AllowHostedInProcess is the operator's opt-in to a hosted launcher on the in-process driver,
+	// which runs every organization's jobs on the launcher's own host (#1206). Strict overrules it.
+	AllowHostedInProcess bool
 	// Single runs one job, then deregisters and returns: the ephemeral launcher an operator
 	// starts per job with a just-in-time registration token (--single, RUNNER_SINGLE; D11).
 	Single   bool
@@ -259,6 +262,9 @@ func (l *Launcher) Run(ctx context.Context) error {
 	if err := l.checkConfig(); err != nil {
 		return err
 	}
+	if l.driver.Name() == driver.NameInProcess && l.cfg.Capacity > 1 {
+		l.client.logf("Warning: this in-process launcher runs up to %d jobs at once, and jobs that run together can read each other's files and credentials", l.cfg.Capacity)
+	}
 	if l.cfg.HealthAddr != "" {
 		stop, err := l.serveHealth(ctx, l.cfg.HealthAddr)
 		if err != nil {
@@ -423,13 +429,17 @@ func (l *Launcher) reapOrphans(ctx context.Context, r Reaper, found orphans) {
 }
 
 // checkConfig refuses what the deployment forbids: hosted.strict allows neither the in-process
-// driver nor the host-identity network (AC72, AC22).
+// driver nor the host-identity network (AC72, AC22), and any other hosted launcher needs the
+// operator's opt-in for the in-process driver (#1206).
 func (l *Launcher) checkConfig() error {
 	if l.cfg.Strict && l.driver.Name() == driver.NameContainer && !l.driver.Capabilities().IsolatesNetwork {
 		return errors.New("strict hosted isolation (STACKWEAVER_HOSTED_STRICT) needs a jobs network: set " + EnvNetwork + ", or every job shares the engine's default bridge with the others and with the host's containers")
 	}
 	if l.cfg.Strict && l.driver.Name() == driver.NameInProcess {
 		return errors.New("strict hosted isolation (STACKWEAVER_HOSTED_STRICT) forbids the in-process driver: a hosted launcher places every job in a container or pod")
+	}
+	if l.cfg.Hosted && !l.cfg.AllowHostedInProcess && l.driver.Name() == driver.NameInProcess {
+		return errors.New("a hosted launcher runs every organization's jobs, and the in-process driver gives them no filesystem or network isolation from this host or each other: set " + EnvDriver + " to container or kubernetes, or set " + EnvHostedAllowInProcess + "=1 to accept that")
 	}
 	return l.cfg.check()
 }
@@ -723,7 +733,7 @@ func (l *Launcher) acquire(ctx context.Context, offer runnercontract.PendingJob,
 	}
 	req.Env = ExecutorEnv(os.Environ(), ExecutorInvocation{
 		ServerURL: req.Server, JobID: req.JobID, Token: req.Token, RunType: req.RunType, RunnerID: req.RunnerID,
-		CacheRemoteExhausted: req.CacheRemoteExhausted,
+		CacheRemoteExhausted: req.CacheRemoteExhausted, Hosted: l.cfg.Hosted,
 	})
 	// The job's run image, by its level rule, pulled with the image's registry credential (#933,
 	// D6); none runs the platform image.

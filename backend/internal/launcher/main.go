@@ -33,13 +33,15 @@ const (
 	EnvHostedSecret = "STACKWEAVER_HOSTED_SECRET"
 	EnvHostedGroup  = "STACKWEAVER_HOSTED_GROUP"
 	EnvHostedStrict = "STACKWEAVER_HOSTED_STRICT"
-	EnvPoolID       = "RUNNER_AGENT_POOL_ID"
-	EnvName         = "RUNNER_NAME"
-	EnvLabels       = "RUNNER_LABELS"
-	EnvCapacity     = "RUNNER_MAX_CONCURRENT_JOBS"
-	EnvDriver       = "RUNNER_DRIVER"
-	EnvNetworkMode  = "RUNNER_NETWORK_MODE"
-	EnvNetwork      = "RUNNER_NETWORK"
+	// EnvHostedAllowInProcess opts a hosted launcher in to the in-process driver (#1206).
+	EnvHostedAllowInProcess = "STACKWEAVER_HOSTED_ALLOW_INPROCESS"
+	EnvPoolID               = "RUNNER_AGENT_POOL_ID"
+	EnvName                 = "RUNNER_NAME"
+	EnvLabels               = "RUNNER_LABELS"
+	EnvCapacity             = "RUNNER_MAX_CONCURRENT_JOBS"
+	EnvDriver               = "RUNNER_DRIVER"
+	EnvNetworkMode          = "RUNNER_NETWORK_MODE"
+	EnvNetwork              = "RUNNER_NETWORK"
 	// EnvImage is the one image of a launcher that serves its own image's engine. Deprecated in
 	// favour of the job image variables: alone it keeps its meaning for the compatibility window
 	// (one-launcher spec, A3, OD6).
@@ -201,6 +203,7 @@ func ConfigFromEnv(b Binary, getenv func(string) string) (Config, error) {
 		cfg.RegistrationToken = strings.TrimSpace(getenv(EnvHostedSecret))
 		cfg.HostedGroup = firstOf(getenv(EnvHostedGroup), "default")
 		cfg.Strict = truthy(getenv(EnvHostedStrict))
+		cfg.AllowHostedInProcess = truthy(getenv(EnvHostedAllowInProcess))
 		if cfg.RegistrationToken == "" {
 			return cfg, errors.New("a hosted launcher needs " + EnvHostedSecret)
 		}
@@ -210,6 +213,9 @@ func ConfigFromEnv(b Binary, getenv func(string) string) (Config, error) {
 		if cfg.RegistrationToken == "" {
 			return cfg, errors.New("a launcher needs " + EnvToken + " (an agent token of its pool) or " + EnvHosted + "=1 with " + EnvHostedSecret)
 		}
+	}
+	if firstOf(getenv(EnvDriver), driver.NameInProcess) == driver.NameInProcess {
+		cfg.Warnings = append(cfg.Warnings, inProcessWarning(cfg.Hosted))
 	}
 	return cfg, nil
 }
@@ -234,6 +240,15 @@ func jobIdentityFromEnv(cfg *Config, getenv func(string) string) error {
 		return fmt.Errorf("%s=assigned leaves the user of job pods to the platform, and the retained recovery volume of %s needs a fixed one: unset one of the two", EnvJobIdentity, EnvRecoveryFile)
 	}
 	return nil
+}
+
+// inProcessWarning is what a launcher on the in-process driver logs at start (#1206).
+func inProcessWarning(hosted bool) string {
+	w := "the in-process driver gives jobs no filesystem or network isolation from this host: each job runs as the launcher's user and reaches whatever the launcher can reach"
+	if hosted {
+		w += ", and a hosted launcher runs the jobs of every organization"
+	}
+	return w + "; set " + EnvDriver + " to container or kubernetes to isolate them"
 }
 
 // jobImagesFromEnv reads the engines the launcher serves, each engine's job image, the pull policy
@@ -320,9 +335,13 @@ func executorCommands() map[string][]string {
 	}
 }
 
-// DriverFromEnv builds the driver RUNNER_DRIVER names: inprocess (the default) or container.
+// DriverFromEnv builds the driver named by RUNNER_DRIVER. Pool launchers default to inprocess.
 func DriverFromEnv(ctx context.Context, b Binary, cfg Config, getenv func(string) string) (driver.Driver, error) {
-	switch name := firstOf(getenv(EnvDriver), driver.NameInProcess); name {
+	name := strings.TrimSpace(getenv(EnvDriver))
+	if cfg.Hosted && name == "" {
+		return nil, fmt.Errorf("a hosted launcher requires %s: set container or kubernetes to isolate each job, or explicitly select inprocess for trusted jobs", EnvDriver)
+	}
+	switch name := firstOf(name, driver.NameInProcess); name {
 	case driver.NameInProcess:
 		executors := map[string]driver.ExecutorFunc{}
 		for _, e := range cfg.Engines {

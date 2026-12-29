@@ -766,6 +766,8 @@ func TestExecute_ApplyCompletesWhenStoppedDuringStateUpload(t *testing.T) {
 // The job's registry token reaches tofu as TF_TOKEN_<host>, and the deployment's provider mirror
 // as a CLI configuration file tofu is pointed at.
 func TestExecute_RegistryTokenAndMirrorReachTofu(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", "")
 	h := newTofuHarness(t, "run-registry")
 	h.api.artifacts.Registry = &runnercontract.RegistryBlock{Hosts: []runnercontract.RegistryHostToken{{Host: "stackweaver.example-corp.test", Token: "swj-registry"}}}
 	h.api.artifacts.Mirror = &runnercontract.Mirror{ProviderNetworkMirror: "https://mirror.internal/providers", HTTPSProxy: "http://proxy.internal:3128"}

@@ -19,6 +19,7 @@ import (
 
 	"github.com/michielvha/stackweaver/backend/internal/launcher/cache"
 	"github.com/michielvha/stackweaver/core/runnercontract"
+	"github.com/michielvha/stackweaver/core/security/urlredact"
 )
 
 // errStrictOffline is hosted.strict refusing a launcher that would promote tofu releases without
@@ -45,7 +46,7 @@ func (c *Client) UploadCacheEntry(ctx context.Context, p runnercontract.CachePro
 	}
 	q := url.Values{
 		"organization": {p.OrganizationID}, "promotion": {p.ID}, "name": {p.Entry.Name}, "version": {version},
-		"platform": {p.Entry.Platform}, "source": {a.SourceURL}, "verification": {a.Verification},
+		"platform": {p.Entry.Platform}, "source": {urlredact.WithoutCredentials(a.SourceURL)}, "verification": {a.Verification},
 	}
 	u := c.serverURL + "/api/v2/runner/cache/" + url.PathEscape(string(p.Entry.Kind)) + "/" + url.PathEscape(a.SHA256) + "?" + q.Encode()
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)

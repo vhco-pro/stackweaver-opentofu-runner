@@ -539,3 +539,37 @@ func TestExecute_AnInterruptedSyncIsNotCanceled(t *testing.T) {
 		t.Errorf("result %+v, completion %+v; want a failure that says it was interrupted", res, api.complete)
 	}
 }
+
+func TestExecute_InventorySyncUsesPoolProxyBeforeDeploymentFallback(t *testing.T) {
+	const fallback = "http://deployment-proxy.example.test:3128"
+	const pool = "http://pool-user:pool-password@pool-proxy.example.test:3128" //nolint:gosec // G101: a placeholder credential
+	for _, tc := range []struct {
+		name, lower, upper, want string
+	}{
+		{name: "lowercase pool proxy", lower: pool, want: pool},
+		{name: "uppercase pool proxy", upper: pool, want: pool},
+		{name: "deployment fallback", want: fallback},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("https_proxy", tc.lower)
+			t.Setenv("HTTPS_PROXY", tc.upper)
+			fakeAnsibleInventory(t, `#!/bin/sh
+if [ "${https_proxy:-$HTTPS_PROXY}" != "`+tc.want+`" ]; then
+	echo "proxy authentication required (407)" >&2
+	exit 1
+fi
+printf '%s' '{"_meta":{"hostvars":{}},"all":{"children":["ungrouped"]}}'
+`)
+			api := &fakeAPI{arts: runnercontract.WorkItemArtifacts{
+				ContractVersion: runnercontract.Version, JobID: "wi-proxy", Kind: "constructed_rebuild",
+				Mirror:    &runnercontract.Mirror{HTTPSProxy: fallback},
+				Inventory: &runnercontract.InventoryCommand{Args: []string{"--list"}},
+			}}
+			srv := api.serve(t)
+			res := Execute(t.Context(), executor.NewClient(srv.URL, "job-token", "runner"), "wi-proxy", Options{WorkRoot: t.TempDir()})
+			if res.Status != "completed" {
+				t.Fatalf("inventory sync ended %q: %s", res.Status, res.ErrorMessage)
+			}
+		})
+	}
+}

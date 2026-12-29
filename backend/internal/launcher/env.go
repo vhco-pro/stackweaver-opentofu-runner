@@ -9,6 +9,7 @@ import (
 
 	"github.com/michielvha/stackweaver/core/runnercontract"
 	"github.com/michielvha/stackweaver/core/security/runenv"
+	"github.com/michielvha/stackweaver/core/security/urlredact"
 )
 
 // Keep this private startup variable in sync with executor.InvocationFromEnv.
@@ -29,6 +30,9 @@ type ExecutorInvocation struct {
 	RunType              string
 	RunnerID             string
 	CacheRemoteExhausted bool
+	// Hosted is a hosted launcher, whose proxy credentials are the deployment's and stay with it.
+	// A customer pool's launcher hands its proxy to its jobs as set.
+	Hosted bool
 }
 
 // ExecutorEnv is the environment a placed executor starts with (AC1): what every process needs
@@ -46,6 +50,9 @@ func ExecutorEnv(environ []string, inv ExecutorInvocation) []string {
 		name, _, _ := strings.Cut(kv, "=")
 		return name == "PATH" || name == envCacheRemoteExhausted || slices.Contains(launcherIdentity, name) && !slices.Contains(passed, name)
 	})
+	if inv.Hosted {
+		env = withoutProxyCredentials(env)
+	}
 	// The passthrough list travels with the variables it names: the executor's own allowlist
 	// (tofu.RunEnv, ansible.InheritedEnv) reads it to pass them on to the job's tools.
 	for _, kv := range environ {
@@ -64,4 +71,24 @@ func ExecutorEnv(environ []string, inv ExecutorInvocation) []string {
 		env = append(env, runnercontract.EnvRunType+"="+inv.RunType)
 	}
 	return env
+}
+
+// proxyVariables are the variables whose address may carry a proxy credential.
+var proxyVariables = []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"}
+
+// withoutProxyCredentials leaves env's proxy addresses without their credentials, and drops one
+// that no address is left of.
+func withoutProxyCredentials(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		name, value, _ := strings.Cut(kv, "=")
+		if slices.Contains(proxyVariables, name) && value != "" {
+			if value = urlredact.WithoutCredentials(value); value == "" {
+				continue
+			}
+			kv = name + "=" + value
+		}
+		out = append(out, kv)
+	}
+	return out
 }

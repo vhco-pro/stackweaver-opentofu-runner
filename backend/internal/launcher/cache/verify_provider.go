@@ -83,7 +83,7 @@ func (v *ProviderVerifier) Verify(ctx context.Context, e runnercontract.CacheEnt
 		zipURL, want, source = pkg.DownloadURL, []string{strings.ToLower(pkg.Shasum)}, pkg.DownloadURL
 	}
 	zip := filepath.Join(dir, "provider.zip")
-	got, size, err := fetchTo(ctx, client, zipURL, zip, nil)
+	got, size, err := fetchTo(ctx, client, zipURL, zip)
 	if err != nil {
 		return nil, err
 	}
@@ -108,7 +108,7 @@ func (v *ProviderVerifier) scheme() string {
 // that document signs.
 func (v *ProviderVerifier) fromRegistry(ctx context.Context, c *http.Client, addr []string, version, osName, arch, dir string) (*providerPackage, error) {
 	host := v.scheme() + "://" + addr[0]
-	disco, err := fetchBytes(ctx, c, host+"/.well-known/terraform.json", nil)
+	disco, err := fetchBytes(ctx, c, host+"/.well-known/terraform.json")
 	if err != nil {
 		return nil, err
 	}
@@ -129,7 +129,7 @@ func (v *ProviderVerifier) fromRegistry(ctx context.Context, c *http.Client, add
 		return nil, err
 	}
 	pkgURL := strings.TrimRight(ref.String(), "/") + "/" + url.PathEscape(addr[1]) + "/" + url.PathEscape(addr[2]) + "/" + url.PathEscape(version) + "/download/" + url.PathEscape(osName) + "/" + url.PathEscape(arch)
-	raw, err := fetchBytes(ctx, c, pkgURL, nil)
+	raw, err := fetchBytes(ctx, c, pkgURL)
 	if err != nil {
 		return nil, err
 	}
@@ -149,11 +149,11 @@ func (v *ProviderVerifier) fromRegistry(ctx context.Context, c *http.Client, add
 			return nil, err
 		}
 	}
-	sums, err := fetchBytes(ctx, c, pkg.ShasumsURL, nil)
+	sums, err := fetchBytes(ctx, c, pkg.ShasumsURL)
 	if err != nil {
 		return nil, err
 	}
-	sig, err := fetchBytes(ctx, c, pkg.ShasumsSignatureURL, nil)
+	sig, err := fetchBytes(ctx, c, pkg.ShasumsSignatureURL)
 	if err != nil {
 		return nil, err
 	}
@@ -194,7 +194,7 @@ func (v *ProviderVerifier) fromMirror(ctx context.Context, c *http.Client, addr 
 	if err != nil {
 		return "", nil, err
 	}
-	raw, err := fetchBytes(ctx, c, doc.String(), nil)
+	raw, err := fetchBytes(ctx, c, doc.String())
 	if err != nil {
 		return "", nil, err
 	}

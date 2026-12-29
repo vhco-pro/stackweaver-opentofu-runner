@@ -90,7 +90,7 @@ func (v *TofuVerifier) Verify(ctx context.Context, e runnercontract.CacheEntry, 
 		sigFiles = []string{"SHA256SUMS.gpgsig"}
 	}
 	for _, name := range append([]string{"SHA256SUMS"}, sigFiles...) {
-		if _, _, err := fetchTo(ctx, client, release+"tofu_"+e.Version+"_"+name, filepath.Join(dir, name), nil); err != nil {
+		if _, _, err := fetchTo(ctx, client, release+"tofu_"+e.Version+"_"+name, filepath.Join(dir, name)); err != nil {
 			return nil, err
 		}
 	}
@@ -115,7 +115,7 @@ func (v *TofuVerifier) Verify(ctx context.Context, e runnercontract.CacheEntry, 
 		return nil, err
 	}
 	zip := filepath.Join(dir, zipName)
-	got, size, err := fetchTo(ctx, client, release+zipName, zip, nil)
+	got, size, err := fetchTo(ctx, client, release+zipName, zip)
 	if err != nil {
 		return nil, err
 	}

@@ -16,6 +16,8 @@ import (
 // system's instead of replacing them. A Galaxy server whose name cannot be part of a variable name
 // is left out rather than mangled.
 func TestMirrorEnv(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("http_proxy", "")
 	if env, err := MirrorEnv(nil, t.TempDir()); err != nil || len(env) != 0 {
 		t.Fatalf("MirrorEnv(nil) = %v, %v; want nothing", env, err)
 	}
@@ -50,9 +52,16 @@ func TestMirrorEnv(t *testing.T) {
 	// The token goes with the settings that decide where and how it is sent, so an ansible.cfg that
 	// has a section for the same server cannot change them.
 	if got, want := GalaxyTokenEnv(m), []string{
+		"ANSIBLE_GALAXY_SERVER_HUB_URL=https://hub/",
 		"ANSIBLE_GALAXY_SERVER_HUB_TOKEN=tok",
+		"ANSIBLE_GALAXY_SERVER_HUB_USERNAME=",
+		"ANSIBLE_GALAXY_SERVER_HUB_PASSWORD=",
 		"ANSIBLE_GALAXY_SERVER_HUB_AUTH_URL=",
+		"ANSIBLE_GALAXY_SERVER_HUB_CLIENT_ID=",
+		"ANSIBLE_GALAXY_SERVER_HUB_CLIENT_SECRET=",
 		"ANSIBLE_GALAXY_SERVER_HUB_VALIDATE_CERTS=true",
+		"ANSIBLE_GALAXY_SERVER_HUB_API_VERSION=",
+		"ANSIBLE_GALAXY_SERVER_HUB_TIMEOUT=",
 	}; !slices.Equal(got, want) {
 		t.Errorf("GalaxyTokenEnv = %v, want %v", got, want)
 	}

@@ -26,11 +26,48 @@ type GalaxyServer struct {
 	Token string //nolint:gosec // G117: the server's API token
 }
 
-func (s GalaxyServer) headers() map[string]string {
+// authorizedClient adds the token only when a request reaches the Galaxy server's origin.
+// Applying it in the transport also checks each redirect before it is sent.
+func (s GalaxyServer) authorizedClient(client *http.Client, origin *url.URL) *http.Client {
 	if s.Token == "" {
-		return nil
+		return client
 	}
-	return map[string]string{"Authorization": "Token " + s.Token}
+	copy := *client
+	next := client.Transport
+	if next == nil {
+		next = http.DefaultTransport
+	}
+	copy.Transport = galaxyTransport{next: next, origin: origin, token: s.Token}
+	return &copy
+}
+
+type galaxyTransport struct {
+	next   http.RoundTripper
+	origin *url.URL
+	token  string
+}
+
+func (t galaxyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Scheme == t.origin.Scheme && strings.EqualFold(req.URL.Hostname(), t.origin.Hostname()) &&
+		galaxyPort(req.URL) == galaxyPort(t.origin) {
+		req = req.Clone(req.Context())
+		req.Header.Set("Authorization", "Token "+t.token)
+	}
+	return t.next.RoundTrip(req)
+}
+
+func galaxyPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	switch u.Scheme {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
 }
 
 func galaxyServers(servers []GalaxyServer) []GalaxyServer {
@@ -69,7 +106,8 @@ func (v *CollectionVerifier) Verify(ctx context.Context, e runnercontract.CacheE
 			lastErr = err
 			continue
 		}
-		raw, err := fetchBytes(ctx, client, doc.String(), s.headers())
+		server := s.authorizedClient(client, base)
+		raw, err := fetchBytes(ctx, server, doc.String())
 		if err != nil {
 			lastErr = err
 			continue
@@ -91,7 +129,7 @@ func (v *CollectionVerifier) Verify(ctx context.Context, e runnercontract.CacheE
 			continue
 		}
 		path := filepath.Join(dir, "collection.tar.gz")
-		got, size, err := fetchTo(ctx, client, dl.String(), path, s.headers())
+		got, size, err := fetchTo(ctx, server, dl.String(), path)
 		if err != nil {
 			lastErr = err
 			continue
@@ -144,7 +182,7 @@ func (v *RoleVerifier) Verify(ctx context.Context, e runnercontract.CacheEntry, 
 			continue
 		}
 		q, _ := base.Parse("v1/roles/?owner__username=" + url.QueryEscape(ns) + "&name=" + url.QueryEscape(name))
-		raw, err := fetchBytes(ctx, client, q.String(), s.headers())
+		raw, err := fetchBytes(ctx, s.authorizedClient(client, base), q.String())
 		if err != nil {
 			lastErr = err
 			continue
@@ -167,7 +205,7 @@ func (v *RoleVerifier) Verify(ctx context.Context, e runnercontract.CacheEntry, 
 		}
 		path := filepath.Join(dir, "role.tar.gz")
 		src := archive(r.GitHubUser, r.GitHubRepo, commit)
-		got, size, err := fetchTo(ctx, client, src, path, nil)
+		got, size, err := fetchTo(ctx, client, src, path)
 		if err != nil {
 			return nil, err
 		}

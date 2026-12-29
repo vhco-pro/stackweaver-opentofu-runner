@@ -73,15 +73,58 @@ func TestGalaxyCommand_LeavesRunnerSecretsBehind(t *testing.T) {
 	}
 }
 
+func TestGalaxyGitUsesOnlyStandardTransports(t *testing.T) {
+	stub := newGalaxyStub(t)
+	script := `#!/bin/sh
+env > "$(dirname "$0")/git.env"
+printf '0123456789abcdef0123456789abcdef01234567\tHEAD\n'
+`
+	if err := os.WriteFile(filepath.Join(stub.dir, "git"), []byte(script), 0o700); err != nil { //nolint:gosec // executable test fixture
+		t.Fatal(err)
+	}
+	install := GalaxyInstall{
+		RepoDir: t.TempDir(),
+		Env:     []string{"PATH=" + os.Getenv("PATH"), "HTTPS_PROXY=http://proxy.example.test:3128", "GIT_SSL_CAINFO=/test/ca.pem"},
+		AuthEnv: []string{"ANSIBLE_GALAXY_SERVER_HUB_TOKEN=fixture-token"},
+	}
+	want := "file:git:http:https:ssh"
+	cmd := install.galaxyCommand(t.Context(), "collection", "install")
+	if got, _ := envValue(cmd.Env, "GIT_ALLOW_PROTOCOL"); got != want {
+		t.Errorf("Galaxy install Git transport list = %q, want %q", got, want)
+	}
+	if _, err := install.lsRemote(t.Context(), "https://git.example.test/collection", ""); err != nil {
+		t.Fatal(err)
+	}
+	git := stub.lines(t, "git.env")
+	if got, _ := envValue(git, "GIT_ALLOW_PROTOCOL"); got != want {
+		t.Errorf("Git ref lookup transport list = %q, want %q", got, want)
+	}
+	for _, entry := range install.Env[1:] {
+		if !slices.Contains(git, entry) {
+			t.Errorf("Git ref lookup lacks %s", entry)
+		}
+	}
+	if _, count := envValue(git, "ANSIBLE_GALAXY_SERVER_HUB_TOKEN"); count != 0 {
+		t.Error("Git ref lookup received the Galaxy token")
+	}
+}
+
 // End to end: the stand-in ansible-playbook plays the user's code and records everything it can
 // read.
 func TestRunAnsiblePlaybook_UserCodeCannotReadRunnerSecrets(t *testing.T) {
 	stubs := newJobStubs(t)
 	setRunnerSecrets(t)
+	const poolProxy = "http://pool-user:pool-password@pool.example.test:3128" //nolint:gosec // G101: a placeholder credential
+	const fallback = "http://deployment.example.test:3128"
+	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("http_proxy", "")
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", poolProxy)
 	// The playbook comes from its snapshot: the executor never clones (#933, decision 18).
 	cp := &fakeControlPlane{
 		artifacts: map[string]any{
 			"playbook_path":   "site.yml",
+			"mirror":          &runnercontract.Mirror{HTTPProxy: fallback, HTTPSProxy: fallback},
 			"playbook_source": map[string]any{"mode": "cached", "commit": "0123456789abcdef", "captured_at": "2026-10-11T08:15:00Z", "size_bytes": 1},
 		},
 		snapshot: testSnapshot(t, map[string]string{"site.yml": "- hosts: all\n"}),
@@ -96,7 +139,14 @@ func TestRunAnsiblePlaybook_UserCodeCannotReadRunnerSecrets(t *testing.T) {
 	if seen == "" {
 		t.Fatal("the stand-in ansible-playbook recorded no environment")
 	}
-	assertNoRunnerSecrets(t, "ansible-playbook", strings.Split(seen, "\n"))
+	env := strings.Split(seen, "\n")
+	assertNoRunnerSecrets(t, "ansible-playbook", env)
+	lower, _ := envValue(env, "https_proxy")
+	upper, _ := envValue(env, "HTTPS_PROXY")
+	httpProxy, _ := envValue(env, "HTTP_PROXY")
+	if lower != poolProxy || upper != "" || httpProxy != fallback {
+		t.Error("ansible-playbook did not prefer the pool HTTPS proxy and fall back for HTTP")
+	}
 }
 
 // The SSH settings of a play follow from what its ansible.cfg sets and whether the operator forces

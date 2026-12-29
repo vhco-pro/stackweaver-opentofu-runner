@@ -1,5 +1,7 @@
 // Copyright (c) 2025 VH & Co BV. Licensed under the Business Source License 1.1. See LICENSE for details.
 
+//go:build integration
+
 package identity
 
 import (
@@ -12,6 +14,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -22,17 +26,20 @@ import (
 // TestVaultLogin_RealVaultContainer is the real end-to-end runtime proof for
 // tfe_vault_oidc_configuration: it stands up a throwaway `hashicorp/vault` dev container, configures
 // its JWT auth method to trust a Stackweaver issuer (JWKS served from a live signing key), and proves
-// the executor exchanges a minted JWT for a genuine Vault client token, keeps it past the role's TTL
-// and revokes it when the job ends - no mock, no cloud account.
+// the executor exchanges a minted JWT for a genuine Vault client token. The OpenTofu provider
+// reads before and after the role and child token TTLs, and Vault refuses the token after revocation.
 //
-// Gated behind VAULT_E2E=1 (needs Docker + Linux host networking), so normal `go test` / CI skip it.
-// Run locally with:  VAULT_E2E=1 go test ./internal/executor/identity/ -run TestVaultLogin_RealVaultContainer -v
+// Gated behind VAULT_E2E=1. It needs Docker with Linux host networking, OpenTofu and access
+// to install the pinned Vault provider.
+// Run locally with: VAULT_E2E=1 go test -tags integration ./internal/executor/identity/ -run TestVaultLogin_RealVaultContainer -v
 func TestVaultLogin_RealVaultContainer(t *testing.T) {
 	if testing.Short() || os.Getenv("VAULT_E2E") != "1" {
 		t.Skip("set VAULT_E2E=1 (Docker + Linux host networking required) to run the real-Vault test")
 	}
-	if _, err := exec.LookPath("docker"); err != nil {
-		t.Skip("docker not on PATH")
+	for _, binary := range []string{"docker", "tofu"} {
+		if _, err := exec.LookPath(binary); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	t.Setenv("DEV_INSECURE_KEY", "1") // AUD-121: NewSigningKey fails closed without a key/dev flag
@@ -97,6 +104,7 @@ func TestVaultLogin_RealVaultContainer(t *testing.T) {
 		}
 		req, _ := http.NewRequestWithContext(context.Background(), method, vaultAddr+path, &buf)
 		req.Header.Set("X-Vault-Token", rootToken)
+		req.Header.Set("Content-Type", "application/json")
 		resp, derr := http.DefaultClient.Do(req)
 		if derr != nil {
 			t.Fatalf("vault %s %s: %v", method, path, derr)
@@ -110,14 +118,111 @@ func TestVaultLogin_RealVaultContainer(t *testing.T) {
 	// Enable + configure JWT auth trusting our JWKS, and a role bound to our audience + subject.
 	vaultDo(http.MethodPost, "/v1/sys/auth/jwt", map[string]string{"type": "jwt"})
 	vaultDo(http.MethodPost, "/v1/auth/jwt/config", map[string]string{"jwks_url": jwks.URL})
+	vaultDo(http.MethodPost, "/v1/sys/mounts/workload-proof", map[string]string{"type": "kv"})
+	vaultDo(http.MethodPost, "/v1/workload-proof/marker", map[string]string{"value": "lease-survived"})
+	vaultDo(http.MethodPut, "/v1/sys/policies/acl/workload-proof", map[string]string{
+		"policy": `path "workload-proof/marker" { capabilities = ["read"] }
+path "auth/token/create" { capabilities = ["update"] }`,
+	})
 	vaultDo(http.MethodPost, "/v1/auth/jwt/role/stackweaver", map[string]any{
 		"role_type":       "jwt",
 		"bound_audiences": []string{oidc.VaultWorkloadIdentityAudience},
 		"user_claim":      "sub",
 		"bound_subject":   subject,
-		"token_policies":  []string{"default"},
+		"token_policies":  []string{"default", "workload-proof"},
 		"token_ttl":       "4s",
+		"token_type":      "service",
 	})
+
+	for _, test := range []struct {
+		name       string
+		childToken bool
+	}{
+		{name: "managed token"},
+		{name: "child token", childToken: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			checkVaultProviderLease(t, ts, vaultAddr, test.childToken)
+		})
+	}
+}
+
+func checkVaultProviderLease(t *testing.T, ts *oidc.TokenService, vaultAddr string, childToken bool) {
+	t.Helper()
+	dir := t.TempDir()
+	const config = `
+terraform {
+  required_providers {
+    vault = {
+      source  = "hashicorp/vault"
+      version = "5.9.0"
+    }
+  }
+}
+
+provider "vault" {
+  max_lease_ttl_seconds = 3
+}
+
+resource "terraform_data" "start" {}
+
+data "vault_generic_secret" "before" {
+  path       = "workload-proof/marker"
+  depends_on = [terraform_data.start]
+}
+
+resource "terraform_data" "wait" {
+  depends_on = [data.vault_generic_secret.before]
+  provisioner "local-exec" {
+    command = "sleep 8"
+  }
+}
+
+data "vault_generic_secret" "after" {
+  path       = "workload-proof/marker"
+  depends_on = [terraform_data.wait]
+}
+
+output "marker_after_wait" {
+  value     = data.vault_generic_secret.after.data["value"]
+  sensitive = true
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.tf"), []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cliConfig := filepath.Join(dir, "test.tfrc")
+	if err := os.WriteFile(cliConfig, []byte("provider_installation {\n  direct {}\n}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runTofu := func(env map[string]string, args ...string) (string, error) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "tofu", args...) //nolint:gosec // G204: arguments are fixed by the test
+		cmd.Dir = dir
+		cmd.Env = slices.DeleteFunc(cmd.Environ(), func(kv string) bool {
+			return strings.HasPrefix(kv, "VAULT_") || strings.HasPrefix(kv, "TERRAFORM_VAULT_") ||
+				strings.HasPrefix(kv, "TF_CLI_ARGS") || strings.HasPrefix(kv, "TF_LOG") ||
+				strings.HasPrefix(kv, "TF_CLI_CONFIG_FILE=") || strings.HasPrefix(kv, "TF_PLUGIN_CACHE_") ||
+				strings.HasPrefix(kv, "TF_REATTACH_PROVIDERS=") ||
+				strings.HasPrefix(kv, "TF_DATA_DIR=") || strings.HasPrefix(kv, "TF_WORKSPACE=")
+		})
+		cmd.Env = append(cmd.Env, "TF_CLI_CONFIG_FILE="+cliConfig)
+		for name, value := range env {
+			cmd.Env = append(cmd.Env, name+"="+value)
+		}
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	tofu := func(args ...string) string {
+		t.Helper()
+		out, err := runTofu(nil, args...)
+		if err != nil {
+			t.Fatalf("running tofu %s: %v\n%s", args[0], err, out)
+		}
+		return out
+	}
+	tofu("init", "-input=false", "-no-color")
 
 	// Mint the token the runner would mint, and exercise the real login path.
 	token, err := ts.GenerateToken(oidc.TokenRequest{Audience: oidc.VaultWorkloadIdentityAudience, OrganizationName: "dev-test", ProjectName: "default", WorkspaceName: "production", RunID: "run-e2e", RunPhase: "plan"})
@@ -125,11 +230,15 @@ func TestVaultLogin_RealVaultContainer(t *testing.T) {
 		t.Fatalf("GenerateToken: %v", err)
 	}
 	env := map[string]string{"VAULT_OIDC_RAW_TOKEN": token, "VAULT_OIDC_ADDRESS": vaultAddr, "VAULT_OIDC_ROLE": "stackweaver", "TFC_VAULT_PROVIDER_AUTH": "true"}
-	session, err := MaterializeVaultToken(t.Context(), env, t.TempDir())
+	if childToken {
+		env["TERRAFORM_VAULT_SKIP_CHILD_TOKEN"] = "false"
+	}
+	session, err := MaterializeVaultToken(t.Context(), env, dir)
 	if err != nil {
 		t.Fatalf("logging in to a real Vault: %v", err)
 	}
-	tokenWorks := func() bool {
+	defer func() { session.Close() }()
+	tokenStatus := func() int {
 		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, vaultAddr+"/v1/auth/token/lookup-self", nil)
 		req.Header.Set("X-Vault-Token", env["VAULT_TOKEN"])
 		resp, err := http.DefaultClient.Do(req)
@@ -137,18 +246,35 @@ func TestVaultLogin_RealVaultContainer(t *testing.T) {
 			t.Fatalf("looking the token up: %v", err)
 		}
 		_ = resp.Body.Close()
-		return resp.StatusCode == http.StatusOK
+		return resp.StatusCode
 	}
-	if !tokenWorks() {
-		t.Fatal("Vault does not accept the token it issued")
+	if got := tokenStatus(); got != http.StatusOK {
+		t.Fatalf("Vault returned HTTP %d for the token it issued", got)
 	}
-	// Twice the role's TTL: only a renewed token still works. This waits for time itself to pass.
-	time.Sleep(8 * time.Second)
-	if !tokenWorks() {
-		t.Error("the token expired while the job was still running")
+	// Both reads are deferred into the same apply. The second read must use a live token
+	// after any child created for the first read would have expired.
+	out, err := runTofu(env, "apply", "-auto-approve", "-input=false", "-no-color")
+	if childToken {
+		if err == nil || !strings.Contains(out, "data.vault_generic_secret.before: Read complete") ||
+			!strings.Contains(out, "with data.vault_generic_secret.after,") || !strings.Contains(out, "Code: 403") {
+			t.Fatalf("want the first read to succeed and the second to get HTTP 403, got %v\n%s", err, out)
+		}
+		t.Log("first Vault read succeeded and second read returned HTTP 403 with the provider's child token")
+	} else {
+		if err != nil {
+			t.Fatalf("running tofu apply: %v\n%s", err, out)
+		}
+		if got := strings.TrimSpace(tofu("output", "-raw", "marker_after_wait")); got != "lease-survived" {
+			t.Errorf("the provider read back %q after the wait", got)
+		}
+		t.Log("second Vault read succeeded with the managed token")
+	}
+	if got := tokenStatus(); got != http.StatusOK {
+		t.Errorf("Vault returned HTTP %d for the managed token after apply, want HTTP 200", got)
 	}
 	session.Close()
-	if tokenWorks() {
-		t.Error("the token outlived the job")
+	session = nil
+	if got := tokenStatus(); got != http.StatusForbidden {
+		t.Errorf("Vault returned HTTP %d for the revoked token, want HTTP 403", got)
 	}
 }

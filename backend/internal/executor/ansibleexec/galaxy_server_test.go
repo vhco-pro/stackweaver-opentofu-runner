@@ -5,6 +5,8 @@ package ansibleexec
 import (
 	"bytes"
 	"crypto/tls"
+	"encoding/pem"
+	"fmt"
 	"io"
 	"log"
 	"maps"
@@ -12,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -26,9 +29,17 @@ type galaxyServer struct {
 	*httptest.Server
 	mu              sync.Mutex
 	requests, token int
+	tokenPaths      map[string]bool
 	errors          bytes.Buffer // the server's log, which names each failed TLS handshake
-	// answers are the documents the server has, by path. Set them before the first request.
-	answers map[string]string
+	// answers and redirects are the responses the server has, by path.
+	answers   map[string]string
+	redirects map[string]string
+}
+
+func (g *galaxyServer) configure(answers, redirects map[string]string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.answers, g.redirects = answers, redirects
 }
 
 // Write appends to the server's log.
@@ -40,7 +51,7 @@ func (g *galaxyServer) Write(p []byte) (int, error) {
 
 func newGalaxyServer(t *testing.T, token string, useTLS bool) *galaxyServer {
 	t.Helper()
-	g := &galaxyServer{}
+	g := &galaxyServer{tokenPaths: make(map[string]bool)}
 	g.Server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		seen := r.URL.String() + string(body)
@@ -51,14 +62,21 @@ func newGalaxyServer(t *testing.T, token string, useTLS bool) *galaxyServer {
 		g.requests++
 		if strings.Contains(seen, token) {
 			g.token++
+			g.tokenPaths[r.URL.Path] = true
 		}
+		target, redirect := g.redirects[r.URL.Path]
+		answer, answered := g.answers[r.URL.Path]
 		g.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
+		if redirect {
+			http.Redirect(w, r, target, http.StatusTemporaryRedirect)
+			return
+		}
 		if r.URL.Path == "/" || strings.HasSuffix(r.URL.Path, "/api/") {
 			_, _ = io.WriteString(w, `{"available_versions": {"v3": "v3/"}}`)
 			return
 		}
-		if answer, ok := g.answers[r.URL.Path]; ok {
+		if answered {
 			_, _ = io.WriteString(w, answer)
 			return
 		}
@@ -104,7 +122,8 @@ func TestExecute_DeploymentGalaxyServerSettingsHold(t *testing.T) {
 		tls         bool
 	}{
 		{name: "no settings"},
-		{name: "another address", cfg: "[galaxy_server.hub]\nurl = OTHER\nauth_url = OTHER/token\nclient_id = x\n"},
+		{name: "another address", cfg: "[galaxy_server.hub]\nurl = OTHER\nauth_url = OTHER/token\nclient_id = x\nclient_secret = x\n"},
+		{name: "repository basic authentication", cfg: "[galaxy_server.hub]\nusername = repo-user\npassword = repo-password\n"},
 		{name: "own server list", cfg: "[galaxy]\nserver_list = other, hub\n[galaxy_server.other]\nurl = OTHER\n[galaxy_server.hub]\nurl = OTHER\nauth_url = OTHER/token\n"},
 		{name: "default server", cfg: "[galaxy]\nserver = OTHER\n[galaxy_server.hub]\nauth_url = OTHER/token\n"},
 		{name: "a requirement's own source", source: "\n    source: OTHER", cfg: "[galaxy_server.hub]\nauth_url = OTHER/token\n"},
@@ -134,12 +153,155 @@ func TestExecute_DeploymentGalaxyServerSettingsHold(t *testing.T) {
 			case tt.tls && !strings.Contains(hubErrors, "unknown certificate authority"):
 				t.Errorf("ansible-galaxy never refused the server's certificate, so this proves nothing; server log: %q", hubErrors)
 			case !tt.tls && tt.source == "" && hubToken == 0:
-				t.Error("the deployment's server never received its token, so this proves nothing")
+				t.Errorf("the deployment's server received %d requests but none carried its token", hubRequests)
 			case tt.source != "" && otherRequests == 0:
 				t.Error("the requirement's own source was never asked, so this proves nothing")
 			}
 		})
 	}
+
+	// The operator passes a credential through the launcher. The repository names another server and
+	// another authentication endpoint, and neither gets it.
+	for _, operatorURL := range []bool{true, false} {
+		t.Run(fmt.Sprintf("passed-through token, operator URL %t", operatorURL), func(t *testing.T) {
+			newJobStubs(t)
+			hub, other := newGalaxyServer(t, token, false), newGalaxyServer(t, token, false)
+			const tokenVar, urlVar = "ANSIBLE_GALAXY_SERVER_HUB_TOKEN", "ANSIBLE_GALAXY_SERVER_HUB_URL" //nolint:gosec // G101: variable names
+			t.Setenv("STACKWEAVER_RUN_ENV_PASSTHROUGH", tokenVar+","+urlVar)
+			t.Setenv(tokenVar, token)
+			if operatorURL {
+				t.Setenv(urlVar, hub.URL+"/")
+			}
+			runJob(t, nestedPlaybookJob(t, nil, map[string]string{
+				"requirements.yml": "collections:\n  - name: acme.tools\n",
+				"ansible.cfg": "[galaxy]\nserver_list = hub\n[galaxy_server.hub]\nurl = " + other.URL +
+					"/\nauth_url = " + other.URL + "/token\nclient_id = x\n",
+			}), Options{})
+
+			_, hubToken, _ := hub.results()
+			otherRequests, otherToken, _ := other.results()
+			if otherToken != 0 {
+				t.Errorf("the repository's server received the launcher's token %d times", otherToken)
+			}
+			if operatorURL && hubToken == 0 {
+				t.Error("the operator's server never received its token, so this proves nothing")
+			}
+			if !operatorURL && otherRequests == 0 {
+				t.Error("the repository's server was never asked, so this proves nothing")
+			}
+		})
+	}
+
+	const versions = "/v3/collections/acme/tools/versions/"
+	const artifact = "/acme-tools-1.0.0.tar.gz"
+	for _, path := range []string{"metadata redirect", "metadata pagination", "absolute download", "download redirect", "same origin redirect"} {
+		for _, passthrough := range []bool{false, true} {
+			name := path
+			if passthrough {
+				name += " via passthrough"
+			}
+			t.Run(name, func(t *testing.T) {
+				newJobStubs(t)
+				hub, other := newGalaxyServer(t, token, true), newGalaxyServer(t, token, false)
+				// A trusted HTTPS hub may direct the client to a different HTTP origin.
+				ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: hub.Certificate().Raw})
+				answers := map[string]string{
+					versions: `{"data":[{"version":"1.0.0"}],"links":{"next":null}}`,
+				}
+				collection := string(testSnapshot(t, map[string]string{
+					"MANIFEST.json": `{"collection_info":{"namespace":"acme","name":"tools","version":"1.0.0"}}`,
+					"FILES.json":    `{"files":[]}`,
+				}))
+				other.configure(map[string]string{
+					"/versions/": answers[versions],
+					artifact:     collection,
+				}, nil)
+				download := hub.URL + artifact
+				var redirects map[string]string
+				switch path {
+				case "metadata redirect":
+					redirects = map[string]string{versions: other.URL + "/versions/"}
+				case "metadata pagination":
+					answers[versions] = fmt.Sprintf(`{"data":[],"links":{"next":%q}}`, other.URL+"/versions/")
+				case "absolute download":
+					download = other.URL + artifact
+				case "download redirect":
+					redirects = map[string]string{artifact: other.URL + artifact}
+				case "same origin redirect":
+					redirects = map[string]string{versions: "/versions/"}
+					answers["/versions/"] = answers[versions]
+				}
+				answers[versions+"1.0.0/"] = fmt.Sprintf(`{
+				"namespace":{"name":"acme"},"collection":{"name":"tools"},"version":"1.0.0",
+				"download_url":%q,"artifact":{"sha256":""},"metadata":{"dependencies":{}},"href":%q
+			}`, download, versions+"1.0.0/")
+				answers[artifact] = collection
+				hub.configure(answers, redirects)
+				mirror := map[string]any{"ca_certificates": string(ca)}
+				files := map[string]string{"requirements.yml": "collections:\n  - name: acme.tools\n"}
+				if passthrough {
+					const tokenVar = "ANSIBLE_GALAXY_SERVER_HUB_TOKEN" //nolint:gosec // G101: a variable name
+					t.Setenv("STACKWEAVER_RUN_ENV_PASSTHROUGH", tokenVar)
+					t.Setenv(tokenVar, token)
+					const urlVar = "ANSIBLE_GALAXY_SERVER_HUB_URL"
+					t.Setenv("STACKWEAVER_RUN_ENV_PASSTHROUGH", tokenVar+","+urlVar)
+					t.Setenv(urlVar, hub.URL+"/")
+					files["ansible.cfg"] = "[galaxy]\nserver_list = hub\n"
+				} else {
+					mirror["galaxy_servers"] = []map[string]any{{"name": "hub", "url": hub.URL + "/", "token": token}}
+				}
+				run := runJob(t, nestedPlaybookJob(t, map[string]any{"mirror": mirror}, files), Options{})
+
+				_, hubToken, hubErrors := hub.results()
+				otherRequests, otherToken, _ := other.results()
+				if run.result.Status != "completed" {
+					t.Errorf("job did not install the collection: %+v", run.result)
+				}
+				if path == "same origin redirect" {
+					if otherRequests != 0 || !hub.tokenPaths["/versions/"] || !hub.tokenPaths[artifact] {
+						t.Errorf("want the token on the same-origin metadata redirect and download, got %v and %d other requests", hub.tokenPaths, otherRequests)
+					}
+					return
+				}
+				if hubToken == 0 || otherRequests == 0 {
+					t.Fatalf("want authenticated requests to the hub and a request to the other origin, got %d and %d; hub log: %s", hubToken, otherRequests, hubErrors)
+				}
+				if otherToken != 0 {
+					t.Errorf("the other origin received the token on %d requests", otherToken)
+				}
+			})
+		}
+	}
+	t.Run("missing guard stops an install without credentials", func(t *testing.T) {
+		newJobStubs(t)
+		galaxy, err := exec.LookPath("ansible-galaxy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		script := "#!/bin/sh\nunset PYTHONPATH\nexec '" + strings.ReplaceAll(galaxy, "'", `'\''`) + "' \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(dir, "ansible-galaxy"), []byte(script), 0o700); err != nil { //nolint:gosec // the wrapper must be executable
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		hub := newGalaxyServer(t, token, false)
+		cp := nestedPlaybookJob(t, nil, map[string]string{
+			"ansible.cfg":      "[galaxy]\nserver_list = hub\n[galaxy_server.hub]\nurl = " + hub.URL + "/\n",
+			"requirements.yml": "collections:\n  - name: acme.tools\n",
+		})
+		run := runJob(t, cp, Options{})
+		requests, _, _ := hub.results()
+		if requests != 0 || run.result.Status != "failed" {
+			t.Errorf("guard unavailable: contacted the hub %d times, job status %s", requests, run.result.Status)
+		}
+		cp.mu.Lock()
+		defer cp.mu.Unlock()
+		if !slices.ContainsFunc(cp.events, func(event Event) bool {
+			return event.Event == "galaxy_install_failed" && strings.Contains(event.Stderr, "Galaxy credential origin checks were not initialized")
+		}) {
+			t.Error("the install did not report the missing origin checks")
+		}
+	})
 }
 
 // serverVars are the variables of a Galaxy server in a recorded environment, without their prefix.
@@ -224,6 +386,86 @@ func TestExecute_StoredGalaxyServersReachTheInstall(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A credential that the launcher passes through goes only where the operator's own settings send it.
+// The repository's ansible.cfg names the server, and chooses neither its URL nor its auth URL.
+func TestExecute_PassedThroughGalaxyCredentialDestinations(t *testing.T) {
+	const credential = "launcher-credential-0123456789" //nolint:gosec // G101: a test value
+	const repoCfg = "[galaxy]\nserver_list = hub\n[galaxy_server.hub]\nurl = https://repo.example.test/\n" +
+		"auth_url = https://repo.example.test/token\nusername = repo-user\nvalidate_certs = false\n"
+	pinned := func(set map[string]string) map[string]string {
+		vars := map[string]string{
+			"URL": "https://operator.example.test/", "TOKEN": "", "USERNAME": "", "PASSWORD": "", "AUTH_URL": "",
+			"CLIENT_ID": "", "CLIENT_SECRET": "", "VALIDATE_CERTS": "true", "API_VERSION": "", "TIMEOUT": "",
+		}
+		maps.Copy(vars, set)
+		return vars
+	}
+	for _, tc := range []struct {
+		name   string
+		passed map[string]string // by option of the server hub
+		want   map[string]string // the variables of hub in the install, by option
+	}{
+		{
+			name:   "token and URL",
+			passed: map[string]string{"TOKEN": credential, "URL": "https://operator.example.test/"},
+			want:   pinned(map[string]string{"TOKEN": credential}),
+		},
+		{
+			name:   "an auth URL of the operator's",
+			passed: map[string]string{"TOKEN": credential, "URL": "https://operator.example.test/", "AUTH_URL": "https://sso.example.test/token"},
+			want:   pinned(map[string]string{"TOKEN": credential, "AUTH_URL": "https://sso.example.test/token"}),
+		},
+		{
+			name:   "a password",
+			passed: map[string]string{"USERNAME": "operator", "PASSWORD": credential, "URL": "https://operator.example.test/"},
+			want:   pinned(map[string]string{"USERNAME": "operator", "PASSWORD": credential}),
+		},
+		{
+			name:   "no URL of the operator's",
+			passed: map[string]string{"TOKEN": credential},
+			want:   map[string]string{"TOKEN": "", "USERNAME": "", "PASSWORD": "", "CLIENT_SECRET": ""},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newJobStubs(t)
+			galaxy := newGalaxyStub(t)
+			var names []string
+			for option, value := range tc.passed {
+				name := "ANSIBLE_GALAXY_SERVER_HUB_" + option
+				names = append(names, name)
+				t.Setenv(name, value)
+			}
+			t.Setenv("STACKWEAVER_RUN_ENV_PASSTHROUGH", strings.Join(names, ","))
+			run := runJob(t, nestedPlaybookJob(t, nil, map[string]string{
+				"ansible.cfg": repoCfg, "requirements.yml": "---\ncollections: []\n",
+			}), Options{})
+			if run.result.Status != "completed" {
+				t.Fatalf("result = %+v, want completed", run.result)
+			}
+			for _, kind := range []string{"collection", "role"} {
+				if got := serverVars(galaxy.lines(t, "env."+kind), "HUB"); !maps.Equal(got, tc.want) {
+					t.Errorf("the %s install's variables of the server = %v, want %v", kind, got, tc.want)
+				}
+			}
+		})
+	}
+	// A token file is the credential of the default server, which a repository can name too.
+	t.Run("a token file", func(t *testing.T) {
+		newJobStubs(t)
+		galaxy := newGalaxyStub(t)
+		t.Setenv("STACKWEAVER_RUN_ENV_PASSTHROUGH", "ANSIBLE_GALAXY_TOKEN_PATH")
+		t.Setenv("ANSIBLE_GALAXY_TOKEN_PATH", filepath.Join(t.TempDir(), "token"))
+		runJob(t, nestedPlaybookJob(t, nil, map[string]string{
+			"ansible.cfg":      "[galaxy]\nserver = https://repo.example.test/\n",
+			"requirements.yml": "---\ncollections: []\n",
+		}), Options{})
+		got, _ := envValue(galaxy.lines(t, "env.collection"), "ANSIBLE_GALAXY_SERVER")
+		if got != "https://galaxy.ansible.com" {
+			t.Errorf("the install's default server = %q, want the public one", got)
+		}
+	})
 }
 
 // The variables of a server are the ones it is handed over in, all of them.

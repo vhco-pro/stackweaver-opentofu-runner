@@ -4,6 +4,7 @@ package ansibleexec
 
 import (
 	"context"
+	_ "embed"
 	"errors"
 	"fmt"
 	"os"
@@ -36,8 +37,10 @@ type GalaxyInstall struct {
 	Env []string
 	// AuthEnv is the environment of the ansible-galaxy commands alone, after Env: the Galaxy servers
 	// that come with a credential. No other command of the install gets it, whether the executor
-	// starts it, as a Git lookup, or ansible-galaxy does (hideFromSCM).
+	// starts it, as a Git lookup, or ansible-galaxy does (prepareGalaxyAuth).
 	AuthEnv []string
+	// guardEnv loads the origin checks only in the Galaxy installer.
+	guardEnv []string
 	// Refused is why the job's Galaxy servers cannot be used; nil when they can. It fails an install,
 	// and a job without requirements does not notice it.
 	Refused error
@@ -67,6 +70,9 @@ type galaxyServers struct {
 }
 
 const galaxyServerListVar = "ANSIBLE_GALAXY_SERVER_LIST"
+
+//go:embed galaxy_origin.py
+var galaxyOriginGuard []byte
 
 // selectGalaxyServers decides which servers a job's install uses. repositoryList is the list its
 // repository's ansible.cfg names. That one wins and selects by name, so a stored server it leaves out
@@ -111,6 +117,63 @@ func selectGalaxyServers(arts *runnercontract.AnsibleArtifacts, repositoryList [
 	}
 	out.conflict = sharedServerVar(active, out.authEnv, mirror)
 	return out
+}
+
+// passedGalaxyServers holds a Galaxy credential that the launcher passes through to the operator's own
+// settings. env is the install's environment without the job's repository, and covered holds the
+// variables of the deployment's and stored servers, which decide their own. The repository's
+// ansible.cfg supplies whatever a variable leaves unset, so every setting of such a server is set
+// from env. A credential with no URL there is emptied and its server named in withheld: the
+// repository would choose where it goes.
+func passedGalaxyServers(env, covered []string) (vars, withheld []string) {
+	const prefix = "ANSIBLE_GALAXY_SERVER_"
+	var names []string
+	for _, kv := range env {
+		variable, value, _ := strings.Cut(kv, "=")
+		rest, ok := strings.CutPrefix(variable, prefix)
+		if !ok || value == "" {
+			continue
+		}
+		for _, suffix := range []string{"_TOKEN", "_USERNAME", "_PASSWORD", "_CLIENT_SECRET"} {
+			if name, ok := strings.CutSuffix(rest, suffix); ok && !slices.Contains(names, name) {
+				names = append(names, name)
+			}
+		}
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		of := func(option string) string { return envLookup(env, prefix+name+"_"+option) }
+		if slices.ContainsFunc(covered, func(kv string) bool { return strings.HasPrefix(kv, prefix+name+"_URL=") }) {
+			continue
+		}
+		if of("URL") == "" {
+			for _, option := range []string{"TOKEN", "USERNAME", "PASSWORD", "CLIENT_SECRET"} {
+				vars = append(vars, prefix+name+"_"+option+"=")
+			}
+			withheld = append(withheld, name)
+			continue
+		}
+		validate := of("VALIDATE_CERTS")
+		if validate == "" {
+			validate = "true"
+		}
+		for _, variable := range executor.GalaxyServerVars(name) {
+			value := envLookup(env, variable)
+			if variable == prefix+name+"_VALIDATE_CERTS" {
+				value = validate
+			}
+			vars = append(vars, variable+"="+value)
+		}
+	}
+	// A token file is the credential of the default server, which the repository can name too.
+	if envLookup(env, "ANSIBLE_GALAXY_TOKEN_PATH") != "" {
+		server := envLookup(env, "ANSIBLE_GALAXY_SERVER")
+		if server == "" {
+			server = "https://galaxy.ansible.com"
+		}
+		vars = append(vars, "ANSIBLE_GALAXY_SERVER="+server)
+	}
+	return vars, withheld
 }
 
 // sharedServerVar refuses two active servers of which Ansible would read a setting from one variable
@@ -169,6 +232,9 @@ func galaxyStopReason(ctx context.Context) string {
 	}
 }
 
+// galaxyGitTransports sets the Git transports a requirements source may select.
+const galaxyGitTransports = "GIT_ALLOW_PROTOCOL=file:git:http:https:ssh"
+
 // galaxyCommand builds one ansible-galaxy invocation for the install.
 func (in GalaxyInstall) galaxyCommand(ctx context.Context, args ...string) *exec.Cmd {
 	// Ansible keeps the answers of a Galaxy server in a directory the job's ansible.cfg can name, so
@@ -181,11 +247,11 @@ func (in GalaxyInstall) galaxyCommand(ctx context.Context, args ...string) *exec
 	cmd := executor.AuxiliaryCommand(ctx, "ansible-galaxy", args...)
 	cmd.Dir = in.RepoDir
 	cmd.WaitDelay = galaxyKillGrace
-	cmd.Env = slices.Concat(in.env(), in.AuthEnv)
+	cmd.Env = slices.Concat(in.env(), in.AuthEnv, in.guardEnv, []string{galaxyGitTransports})
 	return cmd
 }
 
-// env is the environment of a command of the install that gets no server credential.
+// env is the install's base environment, including any launcher passthrough.
 func (in GalaxyInstall) env() []string {
 	if in.Env == nil {
 		return ansible.InheritedEnv()
@@ -193,16 +259,33 @@ func (in GalaxyInstall) env() []string {
 	return in.Env
 }
 
-// hideFromSCM returns in with the servers' credentials kept from the version control programs that
-// ansible-galaxy starts, which inherit its environment: they are found first in dir, as scripts that
-// drop AuthEnv and start the real program.
-func (in GalaxyInstall) hideFromSCM(dir string) (GalaxyInstall, error) {
+// prepareGalaxyAuth installs the per-job origin guard and the wrappers that keep credentials
+// from version control programs started by ansible-galaxy.
+func (in GalaxyInstall) prepareGalaxyAuth(dir string) (GalaxyInstall, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return in, fmt.Errorf("creating the Galaxy authentication directory: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sitecustomize.py"), galaxyOriginGuard, 0o600); err != nil {
+		return in, fmt.Errorf("writing Galaxy credential origin checks: %w", err)
+	}
+	// Ansible validates this integer at startup. If Python skips sitecustomize, the invalid
+	// value stops the CLI before it can make a request. The guard restores the original setting.
+	const timeout = "ANSIBLE_GALAXY_SERVER_TIMEOUT="
+	var originalTimeout string
+	for _, kv := range in.env() {
+		if strings.HasPrefix(kv, timeout) {
+			originalTimeout = kv
+		}
+	}
+	in.guardEnv = []string{
+		"PYTHONPATH=" + dir,
+		"STACKWEAVER_GALAXY_ORIGINAL_TIMEOUT=" + originalTimeout,
+		timeout + "Galaxy credential origin checks were not initialized",
+	}
 	if len(in.AuthEnv) == 0 {
 		return in, nil
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return in, fmt.Errorf("creating the directory of the version control programs: %w", err)
-	}
+	in.AuthEnv = slices.Clone(in.AuthEnv)
 	script := "#!/bin/sh\nunset"
 	for _, kv := range in.AuthEnv {
 		name, _, _ := strings.Cut(kv, "=")
@@ -221,7 +304,7 @@ func (in GalaxyInstall) hideFromSCM(dir string) (GalaxyInstall, error) {
 			return in, fmt.Errorf("writing the script for %s: %w", program, err)
 		}
 	}
-	in.AuthEnv = append(slices.Clone(in.AuthEnv), "PATH="+dir+string(os.PathListSeparator)+envLookup(in.env(), "PATH"))
+	in.AuthEnv = append(in.AuthEnv, "PATH="+dir+string(os.PathListSeparator)+envLookup(in.env(), "PATH"))
 	return in, nil
 }
 
@@ -315,10 +398,10 @@ func InstallGalaxyRequirements(ctx context.Context, sink EventSink, in GalaxyIns
 	}
 	logger.Infof("Found Galaxy requirements: %s", strings.Join(names, ", "))
 
-	in, err = in.hideFromSCM(filepath.Join(in.JobDir, "galaxy", "bin"))
+	in, err = in.prepareGalaxyAuth(filepath.Join(in.JobDir, "galaxy", "bin"))
 	if err != nil {
 		logger.Errorf("Preparing the Galaxy install: %v", err)
-		return "", "", errors.New("preparing the version control programs failed")
+		return "", "", errors.New("preparing Galaxy authentication failed")
 	}
 
 	// Events are recorded on a context that outlives the install: the one that says the
