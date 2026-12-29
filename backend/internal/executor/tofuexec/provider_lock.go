@@ -21,6 +21,8 @@ type providerLockCheck struct {
 	assignment  *runnercontract.ProviderLockAssignment
 	observation *runnercontract.ProviderLockObservation
 	log         func(string)
+	// logged is the failure report already wrote to the job's log, and loggedCause what caused it.
+	logged, loggedCause error
 }
 
 func (l *providerLockCheck) readonly() bool {
@@ -155,10 +157,21 @@ func (l *providerLockCheck) report(detail string, cause error) error {
 	}
 	line += detail + " Run tofu init locally, then tofu providers lock -platform=" + jobPlatform() + " and commit .terraform.lock.hcl." +
 		" Repeat -platform for each platform this workspace's jobs run on."
+	err := fmt.Errorf("%s Cause: %w", line, cause)
 	if l.log != nil {
 		l.log(line)
+		l.logged, l.loggedCause = err, cause
 	}
-	return fmt.Errorf("%s Cause: %w", line, cause)
+	return err
+}
+
+// unreported is the part of err the job's log does not show yet: the cause alone for a failure
+// report logged.
+func (l *providerLockCheck) unreported(err error) error {
+	if l.logged != nil && errors.Is(err, l.logged) {
+		return l.loggedCause
+	}
+	return err
 }
 
 func readProviderLock(dir string) (string, int64, []byte, error) {

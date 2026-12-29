@@ -51,6 +51,9 @@ type supervised struct {
 	// stopped says that nothing of the job runs any more, on proof: it was never placed, or its driver
 	// confirmed the end. The report of the failure says so.
 	stopped bool
+	// neverStarted says, on proof, that no process of the job ever ran. The API settles an apply reported
+	// so as one that changed nothing, so whatever may have run for a moment leaves it false.
+	neverStarted bool
 }
 
 // ansibleJob reports whether the placement runs an Ansible job. The API keeps an execution for one, which
@@ -328,7 +331,7 @@ func (l *Launcher) ended(ctx context.Context, s *supervised, exit driver.Exit, e
 	default:
 		reason = fmt.Sprintf("the job's process ended with exit code %d without reporting", exit.Code)
 		if exit.NeverRan {
-			reason, s.unplaced = "the job never started", true
+			reason, s.unplaced, s.stopped, s.neverStarted = "the job never started", true, true, true
 		}
 		detail := exit.Reason
 		if l.cfg.Strict && detail != "" {
@@ -423,7 +426,7 @@ func (l *Launcher) deliverFailure(ctx context.Context, s *supervised, reason str
 			token = ""
 		}
 		report := runnercontract.JobCompleteRequest{
-			Attempt: s.expected.Attempt, Phase: s.expected.Phase, ErrorMessage: reason, Unplaced: s.unplaced, TimedOut: s.timedOut, Stopped: s.stopped,
+			Attempt: s.expected.Attempt, Phase: s.expected.Phase, ErrorMessage: reason, Unplaced: s.unplaced, TimedOut: s.timedOut, Stopped: s.stopped, NeverStarted: s.neverStarted,
 		}
 		if s.timedOut {
 			report.TimeoutPhase = runnercontract.TimeoutPhaseJob

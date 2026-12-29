@@ -70,6 +70,11 @@ init)
     [ -n "$p" ] && (cd "$p" && find . -type f | sort > "$rec/fsmirror")
   fi
   [ -f .terraform.lock.hcl ] && cp .terraform.lock.hcl "$rec/init_lock"
+  if [ -f "$rec/initfails" ]; then
+    echo "Error: Error accessing remote module registry" >&2
+    echo "error looking up module versions: 401 Unauthorized." >&2
+    exit 1
+  fi
   echo "OpenTofu has been successfully initialized!" ;;
 plan)
   if [ -f "$rec/quiet-output" ]; then
@@ -457,6 +462,62 @@ func TestExecute_ApplyWithoutASavedPlanFails(t *testing.T) {
 	}
 	if calls := h.read(t, "calls"); strings.Contains(calls, "apply") || strings.Contains(calls, "plan") {
 		t.Errorf("tofu ran %q, want neither a plan nor an apply", calls)
+	}
+}
+
+// The command line shows a run's phase log and nothing else, so a run that ends before its plan or
+// apply starts says why there, once.
+func TestExecute_AFailureBeforeTheOperationIsInTheLog(t *testing.T) {
+	tests := []struct {
+		name, runType, want string
+		opening             string // what the log starts with
+		arrange             func(t *testing.T, h *tofuHarness)
+	}{
+		{
+			name: "init of a plan", runType: "plan-only", want: "error looking up module versions: 401 Unauthorized.",
+			arrange: func(t *testing.T, h *tofuHarness) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(h.record, "initfails"), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "unreadable state", runType: "plan-only", want: "Error: restoring the workspace state",
+			arrange: func(_ *testing.T, h *tofuHarness) { h.api.artifacts.StateJSON = "invalid base64!" },
+		},
+		{
+			// Command lines skip the first three lines of an apply log.
+			name: "apply without a saved plan", runType: "apply", want: "Error: the run has no saved plan", opening: "Stackweaver apply\n\n",
+			arrange: func(*testing.T, *tofuHarness) {},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newTofuHarness(t, "run-early-failure")
+			tt.arrange(t, h)
+			res := h.execute(t, tt.runType)
+			phase := "plan"
+			if tt.runType == "apply" {
+				phase = "apply"
+			}
+			var log strings.Builder
+			for _, o := range h.api.outputs {
+				if o.Stream != phase {
+					t.Errorf("output went to the %q log, want %q", o.Stream, phase)
+				}
+				log.WriteString(o.Output)
+			}
+			if res.Status != "failed" || strings.Count(log.String(), tt.want) != 1 {
+				t.Errorf("status %q, log %q, want failed and %q once", res.Status, log.String(), tt.want)
+			}
+			if _, rest, found := strings.Cut(log.String(), tt.opening); !found || !strings.Contains(rest, tt.want) {
+				t.Errorf("log %q does not name the failure after its opening %q", log.String(), tt.opening)
+			}
+			if strings.Contains(log.String(), "exit status") {
+				t.Errorf("log %q adds the exit status to OpenTofu's own error", log.String())
+			}
+		})
 	}
 }
 
