@@ -44,6 +44,10 @@ func fakeInfracost(mode string, args []string) int {
 		entries, _ := os.ReadDir(cwd)
 		var names []string
 		for _, e := range entries {
+			// Rosetta, which runs an amd64 test binary on an arm64 host, keeps its cache in the home directory.
+			if only, _ := os.ReadDir(e.Name()); e.Name() == ".cache" && len(only) == 1 && only[0].Name() == "rosetta" {
+				continue
+			}
 			names = append(names, e.Name())
 		}
 		rec := map[string]any{"env": os.Environ(), "cwd": cwd, "files": names, "args": os.Args}
