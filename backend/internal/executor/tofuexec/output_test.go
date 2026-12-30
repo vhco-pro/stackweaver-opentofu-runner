@@ -77,6 +77,7 @@ func TestJobOutputWritersConcurrentStreams(t *testing.T) {
 }
 
 func TestStreamWriter_DrainsLargeBacklog(t *testing.T) {
+	t.Parallel()
 	first := make(chan struct{})
 	release := make(chan struct{})
 	var received strings.Builder
@@ -94,13 +95,6 @@ func TestStreamWriter_DrainsLargeBacklog(t *testing.T) {
 			close(first)
 			<-release
 		})
-		timer := time.NewTimer(100 * time.Millisecond)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-		case <-r.Context().Done():
-			return
-		}
 		mu.Lock()
 		defer mu.Unlock()
 		received.WriteString(req.Output)
@@ -143,6 +137,7 @@ func TestStreamWriter_DrainsLargeBacklog(t *testing.T) {
 }
 
 func TestStreamWriter_ReportsFinalStateAfterOutputFailure(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var final runnercontract.JobOutputRequest
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -177,6 +172,7 @@ func TestStreamWriter_ReportsFinalStateAfterOutputFailure(t *testing.T) {
 }
 
 func TestStreamWriter_DrainsPastOneFailedBatch(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		name string
 		code int
@@ -257,6 +253,48 @@ func (fn outputRoundTrip) RoundTrip(req *http.Request) (*http.Response, error) {
 	return fn(req)
 }
 
+func TestStreamWriter_DrainsSlowBatches(t *testing.T) {
+	transport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = transport })
+	synctest.Test(t, func(t *testing.T) {
+		var received strings.Builder
+		var final *runnercontract.PhaseState
+		http.DefaultTransport = outputRoundTrip(func(r *http.Request) (*http.Response, error) {
+			defer func() { _ = r.Body.Close() }()
+			var req runnercontract.JobOutputRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				return nil, err
+			}
+			if req.Output != "" {
+				select {
+				case <-time.After(4 * time.Second):
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				}
+				received.WriteString(req.Output)
+			}
+			if req.PhaseState != nil {
+				final = req.PhaseState
+			}
+			return httptest.NewRecorder().Result(), nil
+		})
+
+		streamer := newStreamWriter(t.Context(), executor.NewClient("http://control.example.test", "token", "runner-1"), "run-1", "apply", nil)
+		// Even if the first batch goes out before close, the remaining three need 12 seconds.
+		line := strings.Repeat("x", logRequestBytes/2) + "\n"
+		want := strings.Repeat(line, 4) + "Apply complete! Resources: 1 added, 0 changed, 0 destroyed.\n"
+		_, _ = io.WriteString(streamer, want)
+		streamer.close()
+
+		if got := received.String(); got != want {
+			t.Errorf("received %d of %d log bytes or the bytes were out of order", len(got), len(want))
+		}
+		if final == nil || final.Summary.Additions != 1 {
+			t.Errorf("final phase state missing the apply summary: %+v", final)
+		}
+	})
+}
+
 func TestStreamWriter_DrainDeadlineLeavesTimeForFinalReport(t *testing.T) {
 	transport := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = transport })
@@ -302,6 +340,7 @@ func TestStreamWriter_DrainDeadlineLeavesTimeForFinalReport(t *testing.T) {
 }
 
 func TestStreamWriter_DrainsAfterTemporaryRefusals(t *testing.T) {
+	t.Parallel()
 	const summary = "Apply complete! Resources: 1 added, 0 changed, 0 destroyed.\n"
 	var mu sync.Mutex
 	var received string
@@ -379,6 +418,7 @@ func TestStreamWriter_EndsDrainAfterRefusalDeadline(t *testing.T) {
 }
 
 func TestStreamWriter_StartsDrainWithFreshFailureBudget(t *testing.T) {
+	t.Parallel()
 	second, release := make(chan struct{}), make(chan struct{})
 	line := strings.Repeat("x", 300<<10) + "\n"
 	var mu sync.Mutex
@@ -481,6 +521,7 @@ func TestStreamWriter_OmitsLineThatExceedsJSONLimit(t *testing.T) {
 }
 
 func TestStreamWriter_ReportsPhaseStateWhileEngineIsQuiet(t *testing.T) {
+	t.Parallel()
 	initial := make(chan struct{}, 1)
 	updated := make(chan struct{}, 1)
 	partial := make(chan struct{}, 1)

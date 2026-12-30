@@ -145,9 +145,19 @@ func TestCustomCredentialRender_AFailureStopsTheJob(t *testing.T) {
 			"extra_vars.own.list.1", undefined + ": nope",
 		},
 	}
+	// Each case runs the real Python renderer. They can share Ansible's interpreter discovery.
+	requireAnsiblePlaybook(t)
+	version, err := exec.CommandContext(t.Context(), "ansible-playbook", "--version").Output()
+	if err != nil {
+		t.Fatalf("reading the Ansible version: %v", err)
+	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			stubs := renderStubs(t)
+			stubs := newJobStubs(t)
+			if err := os.WriteFile(filepath.Join(stubs.dir, "version"), version, 0o600); err != nil {
+				t.Fatalf("writing the Ansible version fixture: %v", err)
+			}
+			stubs.write(t, "ansible-playbook", "#!/bin/sh\nif [ \"$1\" = --version ]; then exec cat \"$(dirname \"$0\")/version\"; fi\n"+ansiblePlaybookStub)
 			cp := renderJob(tt.injectors)
 			run := runJob(t, cp, Options{})
 			if run.result.Status != "failed" || stubs.read(t, "args") != "" {

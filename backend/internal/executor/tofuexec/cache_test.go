@@ -20,6 +20,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/michielvha/stackweaver/backend/internal/executor"
@@ -34,11 +35,10 @@ func sum(b []byte) string {
 
 func platform() string { return runtime.GOOS + "_" + runtime.GOARCH }
 
-// tofuZip is a release zip holding the stand-in engine.
-func tofuZip(t *testing.T) []byte { t.Helper(); return tofuZipOf(t, stubTofu) }
+// stubTofuZip holds the read-only release archive shared by the executor fixtures.
+var stubTofuZip = sync.OnceValue(func() []byte { return tofuZipOf(stubTofu) })
 
-func tofuZipOf(t *testing.T, script string) []byte {
-	t.Helper()
+func tofuZipOf(script string) []byte {
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
 	w, _ := zw.CreateHeader(&zip.FileHeader{Name: "tofu", Method: zip.Deflate})
@@ -54,7 +54,11 @@ func installStub(t *testing.T, version, script string) {
 	// A directory that does not exist, so it goes to the test's HOME whatever the host allows.
 	t.Cleanup(tofu.SetInstallDir(filepath.Join(t.TempDir(), "none")))
 	zipPath := filepath.Join(t.TempDir(), "tofu.zip")
-	if err := os.WriteFile(zipPath, tofuZipOf(t, script), 0o600); err != nil {
+	archive := stubTofuZip()
+	if script != stubTofu {
+		archive = tofuZipOf(script)
+	}
+	if err := os.WriteFile(zipPath, archive, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	path, err := tofu.InstallZip(version, zipPath)
@@ -112,7 +116,7 @@ func entry(runID string, kind runnercontract.CacheKind, name, version string, bo
 // downloaded from the release source (#933, D7, AC33).
 func TestExecute_InstallsTheReleaseFromTheCache(t *testing.T) {
 	const version = "0.0.1-cachetest"
-	release := tofuZip(t)
+	release := stubTofuZip()
 	e := entry("run-cache-tofu", runnercontract.CacheKindTofu, "tofu", version, release)
 	h, served := cacheHarness(t, "run-cache-tofu", map[string][]byte{e.Path: release})
 	h.api.artifacts.TofuVersion = version
@@ -184,7 +188,7 @@ provider "registry.opentofu.org/hashicorp/random" {
 func TestExecute_ReportsADownloadedRelease(t *testing.T) {
 	const version = "0.0.2-cachetest"
 	const user, password = "mirror-fixture-user", "mirror-fixture-password"
-	release := tofuZip(t)
+	release := stubTofuZip()
 	osName, arch, _ := strings.Cut(platform(), "_")
 	zipName := "tofu_" + version + "_" + osName + "_" + arch + ".zip"
 	rel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -265,7 +269,7 @@ func TestExecute_ReportsTheEngineFromTheImage(t *testing.T) {
 // without a cache entry the log names the earlier download rather than the image (#1069, D1).
 func TestExecute_PrefersTheCacheToAnEarlierDownload(t *testing.T) {
 	t.Run("cache takes precedence", func(t *testing.T) {
-		release := tofuZip(t)
+		release := stubTofuZip()
 		e := entry("run-cache-earlier", runnercontract.CacheKindTofu, "tofu", stubTofuVersion, release)
 		h, served := cacheHarness(t, "run-cache-earlier", map[string][]byte{e.Path: release})
 		h.api.artifacts.Cache = &runnercontract.CacheDescriptor{OrganizationID: "org", Entries: []runnercontract.CacheEntryRef{e}}
@@ -296,7 +300,7 @@ func TestExecute_FailsWithTheResolutionReason(t *testing.T) {
 	const userinfo = "mirror-fixture-user:mirror-fixture-password@"
 	osName, arch, _ := strings.Cut(platform(), "_")
 	zipName := "tofu_" + version + "_" + osName + "_" + arch + ".zip"
-	release := tofuZip(t)
+	release := stubTofuZip()
 
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusGatewayTimeout)
@@ -428,7 +432,7 @@ func TestExecute_FailedRunReportsNothing(t *testing.T) {
 // can see a second run fetched nothing (#933, D7, AC33).
 func TestExecute_LogsWhatTheCacheSupplied(t *testing.T) {
 	const version = "0.0.3-cachetest"
-	release := tofuZip(t)
+	release := stubTofuZip()
 	nullZip := []byte("terraform-provider-null zip, logged")
 	lock := fmt.Sprintf("provider \"registry.opentofu.org/hashicorp/null\" {\n  version = \"3.2.4\"\n  hashes  = [\"zh:%s\"]\n}\n", sum(nullZip))
 	tofuEntry := entry("run-cache-log", runnercontract.CacheKindTofu, "tofu", version, release)
@@ -531,7 +535,7 @@ func TestExecute_ApplyRestoresThePlansLockFile(t *testing.T) {
 // mirror block's CA bundle, as the engine and the job's tools do (#933, D2, AC76).
 func TestExecute_DownloadsTheReleaseFromAMirrorBehindItsCA(t *testing.T) {
 	const version = "0.0.5-cachetest"
-	release := tofuZip(t)
+	release := stubTofuZip()
 	osName, arch, _ := strings.Cut(platform(), "_")
 	zipName := "tofu_" + version + "_" + osName + "_" + arch + ".zip"
 	rel := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

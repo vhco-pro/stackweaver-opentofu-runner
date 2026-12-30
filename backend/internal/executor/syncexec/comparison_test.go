@@ -22,6 +22,7 @@ import (
 )
 
 func TestExecuteRepositoryComparison(t *testing.T) {
+	t.Parallel()
 	const token = "comparison-fixture-secret"
 	server := gitfixture.NewHTTPS(t)
 	server.Protect("git", token)
@@ -144,6 +145,7 @@ func TestExecuteRepositoryComparison(t *testing.T) {
 }
 
 func TestComparisonDeepensOnThePinnedAddress(t *testing.T) {
+	t.Parallel()
 	server := gitfixture.NewHTTPS(t)
 	repo := gitfixture.NewRepo(t, server.Root, "r.git")
 	base := repo.Commit(map[string]*string{"change": text("before")})

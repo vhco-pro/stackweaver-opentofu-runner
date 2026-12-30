@@ -51,8 +51,10 @@ func TestEngineOfACostEstimate(t *testing.T) {
 }
 
 func TestACostEstimateIsPlacedInTheOpenTofuImageWithEveryDriver(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{"inprocess", "container", "kubernetes"} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			api := newFakeAPI(t, runnercontract.CapabilityJobToken, runnercontract.CapabilityClaimRecovery)
 			d := newFakeDriver(name)
 			cfg := testConfig(api)

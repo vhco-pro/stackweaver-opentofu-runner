@@ -191,6 +191,7 @@ func priceOf(a map[string]any) string {
 }
 
 func TestCostRelayAnswers500QuestionsFromAServerThatTakes50(t *testing.T) {
+	t.Parallel()
 	ps := &priceServer{t: t, delay: func(first string) time.Duration {
 		// Early batches are slow, so the answers come back in another order than the questions went out.
 		if first < "q250" {
@@ -223,6 +224,7 @@ func TestCostRelayAnswers500QuestionsFromAServerThatTakes50(t *testing.T) {
 }
 
 func TestCostRelayRetriesAQuestionThatFailedOnce(t *testing.T) {
+	t.Parallel()
 	ps := &priceServer{t: t, fail: func(q string, n int) bool { return q == "q007" && n == 1 }}
 	relay, front := startRelay(t, ps, "")
 	status, out := ask(t, front.URL, questions(20))
@@ -238,6 +240,7 @@ func TestCostRelayRetriesAQuestionThatFailedOnce(t *testing.T) {
 }
 
 func TestCostRelayFailsAfterThreeTriesAndSaysSo(t *testing.T) {
+	t.Parallel()
 	ps := &priceServer{t: t, fail: func(q string, n int) bool { return q == "q003" }}
 	relay, front := startRelay(t, ps, "")
 	status, _ := ask(t, front.URL, questions(10))
@@ -253,6 +256,7 @@ func TestCostRelayFailsAfterThreeTriesAndSaysSo(t *testing.T) {
 }
 
 func TestCostRelayFailsWhenTheServerIsDown(t *testing.T) {
+	t.Parallel()
 	up := httptest.NewServer(http.NotFoundHandler())
 	url := up.URL
 	up.Close()
@@ -268,6 +272,7 @@ func TestCostRelayFailsWhenTheServerIsDown(t *testing.T) {
 }
 
 func TestCostRelayFailsOnAnswersThatAreNotAnswers(t *testing.T) {
+	t.Parallel()
 	for name, handler := range map[string]http.HandlerFunc{
 		"not JSON":     func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("<html>")) },
 		"wrong count":  func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(`[{"data":{"products":[]}}]`)) },
@@ -291,6 +296,7 @@ func TestCostRelayFailsOnAnswersThatAreNotAnswers(t *testing.T) {
 }
 
 func TestCostRelayLetsNoReportOfTheRunLeave(t *testing.T) {
+	t.Parallel()
 	ps := &priceServer{t: t}
 	relay, front := startRelay(t, ps, "")
 
@@ -327,6 +333,7 @@ func TestCostRelayLetsNoReportOfTheRunLeave(t *testing.T) {
 }
 
 func TestCostRelayKeepsTheTokenWithTheExecutor(t *testing.T) {
+	t.Parallel()
 	ps := &priceServer{t: t}
 	relay, front := startRelay(t, ps, "s3cret-token")
 	b, _ := json.Marshal(questions(2))
@@ -348,6 +355,7 @@ func TestCostRelayKeepsTheTokenWithTheExecutor(t *testing.T) {
 }
 
 func TestCostRelayServesOnLoopbackUntilStopped(t *testing.T) {
+	t.Parallel()
 	ps := &priceServer{t: t}
 	up := httptest.NewServer(ps)
 	defer up.Close()
@@ -373,6 +381,7 @@ func TestCostRelayServesOnLoopbackUntilStopped(t *testing.T) {
 }
 
 func TestCostRelayAnswersOnlyTheProgramOfItsRun(t *testing.T) {
+	t.Parallel()
 	ps := &priceServer{t: t}
 	relay, front := startRelay(t, ps, "")
 	if relay.Key() == "" || relay.Key() == "placeholder" || len(relay.Key()) < 32 {
@@ -399,6 +408,7 @@ func TestCostRelayAnswersOnlyTheProgramOfItsRun(t *testing.T) {
 }
 
 func TestCostRelayDoesNotFollowRedirects(t *testing.T) {
+	t.Parallel()
 	var elsewhere int
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { elsewhere++ }))
 	defer target.Close()
@@ -421,6 +431,7 @@ func TestCostRelayDoesNotFollowRedirects(t *testing.T) {
 }
 
 func TestCostRelayHasOneLimitOfRequestsForAllQuestions(t *testing.T) {
+	t.Parallel()
 	ps := &priceServer{t: t, delay: func(string) time.Duration { return 30 * time.Millisecond }}
 	_, front := startRelay(t, ps, "")
 	var wg sync.WaitGroup
@@ -434,6 +445,7 @@ func TestCostRelayHasOneLimitOfRequestsForAllQuestions(t *testing.T) {
 }
 
 func TestCostRelayStopsAfterAllTheQuestionsItMayAsk(t *testing.T) {
+	t.Parallel()
 	ps := &priceServer{t: t}
 	relay, front := startRelay(t, ps, "")
 	relay.maxQuestions = 25
@@ -452,6 +464,7 @@ func TestCostRelayStopsAfterAllTheQuestionsItMayAsk(t *testing.T) {
 }
 
 func TestCostRelayFailsOnQuestionsItCannotRead(t *testing.T) {
+	t.Parallel()
 	for name, body := range map[string][]byte{"not a list": []byte(`{"query":"x"}`), "not JSON": []byte(`nope`), "too large": bytes.Repeat([]byte(" "), relayMaxBody+1)} {
 		t.Run(name, func(t *testing.T) {
 			ps := &priceServer{t: t}
@@ -468,6 +481,7 @@ func TestCostRelayFailsOnQuestionsItCannotRead(t *testing.T) {
 }
 
 func TestCostRelayErrorsDoNotNameTheAddressOfThePriceServer(t *testing.T) {
+	t.Parallel()
 	up := httptest.NewServer(http.NotFoundHandler())
 	addr := up.Listener.Addr().String()
 	up.Close()

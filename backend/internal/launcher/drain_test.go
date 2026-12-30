@@ -116,7 +116,9 @@ func TestDrainRetainsInProcessWorkWhenStopCannotBeConfirmed(t *testing.T) {
 func TestDrainFinishesInFlightWorkAndDeregisters(t *testing.T) {
 	api := newFakeAPI(t, runnercontract.CapabilityJobToken, runnercontract.CapabilityClaimRecovery)
 	d := newFakeDriver("container")
-	l := New(testConfig(api), d)
+	cfg := testConfig(api)
+	cfg.DrainGrace = 5 * time.Second
+	l := New(cfg, d)
 	l.goos = "linux"
 	api.offer(runnercontract.PendingJob{JobID: "run-1", JobType: "tofu_run", RunType: "plan"})
 
@@ -326,7 +328,9 @@ func TestSupervisionRemovesAPlacementTheExecutorStoppedAsCanceled(t *testing.T) 
 func TestRemoteDrainFinishesInFlightWorkAndDeregisters(t *testing.T) {
 	api := newFakeAPI(t, runnercontract.CapabilityJobToken, runnercontract.CapabilityClaimRecovery)
 	d := newFakeDriver("container")
-	l := New(testConfig(api), d)
+	cfg := testConfig(api)
+	cfg.DrainGrace = 5 * time.Second
+	l := New(cfg, d)
 	l.goos = "linux"
 	api.offer(runnercontract.PendingJob{JobID: "run-1", JobType: "tofu_run", RunType: "plan"})
 
