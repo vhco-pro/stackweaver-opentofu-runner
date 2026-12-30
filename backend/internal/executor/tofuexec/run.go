@@ -1222,12 +1222,3 @@ func setsHostToken(vars map[string]string, host string) bool {
 func vaultWarningLine(warning string) string {
 	return warning + " To make this an error, set the environment variable TFC_VAULT_PROVIDER_AUTH=true on the workspace.\n"
 }
-
-// cliConfig is an OpenTofu CLI configuration installing every provider from the network mirror at
-// url, which OpenTofu requires to end with a slash.
-func cliConfig(url string) string {
-	if !strings.HasSuffix(url, "/") {
-		url += "/"
-	}
-	return fmt.Sprintf("provider_installation {\n  network_mirror {\n    url = %q\n  }\n}\n", url)
-}

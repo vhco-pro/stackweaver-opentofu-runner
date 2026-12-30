@@ -44,7 +44,7 @@ func TestEngineOfACostEstimate(t *testing.T) {
 		{[]string{"ansible"}, runnercontract.RunTypeCostEstimate, "ansible"}, // no OpenTofu image: the step names what is missing
 	} {
 		l := &Launcher{cfg: Config{Engines: tt.engines}}
-		if got := l.engineOf(runnercontract.JobTypeWorkItem, tt.runType); got != tt.want {
+		if got := l.engineOf(runnercontract.PendingJob{JobType: runnercontract.JobTypeWorkItem, RunType: tt.runType}); got != tt.want {
 			t.Errorf("engines %v, run type %q: engine %q, want %q", tt.engines, tt.runType, got, tt.want)
 		}
 	}

@@ -33,6 +33,9 @@ type ExecutorInvocation struct {
 	// Hosted is a hosted launcher, whose proxy credentials are the deployment's and stay with it.
 	// A customer pool's launcher hands its proxy to its jobs as set.
 	Hosted bool
+	// Preparation is a job that runs a command of the repository: it gets what every process needs
+	// and nothing the operator passes through or a pod's identity adds.
+	Preparation bool
 }
 
 // ExecutorEnv is the environment a placed executor starts with (AC1): what every process needs
@@ -45,8 +48,16 @@ type ExecutorInvocation struct {
 // own PATH finds that engine's tools, and the launcher's is its own image's (one-launcher spec,
 // A3).
 func ExecutorEnv(environ []string, inv ExecutorInvocation) []string {
+	inherit := runenv.Inherit
+	if inv.Preparation {
+		// Without the list itself, the executor passes nothing on either.
+		inherit = runenv.Isolated
+		environ = slices.DeleteFunc(slices.Clone(environ), func(kv string) bool {
+			return strings.HasPrefix(kv, runenv.PassthroughVar+"=")
+		})
+	}
 	passed := runenv.Passthrough(environ)
-	env := slices.DeleteFunc(runenv.Inherit(environ, runenv.Allowlist{}), func(kv string) bool {
+	env := slices.DeleteFunc(inherit(environ, runenv.Allowlist{}), func(kv string) bool {
 		name, _, _ := strings.Cut(kv, "=")
 		return name == "PATH" || name == envCacheRemoteExhausted || slices.Contains(launcherIdentity, name) && !slices.Contains(passed, name)
 	})

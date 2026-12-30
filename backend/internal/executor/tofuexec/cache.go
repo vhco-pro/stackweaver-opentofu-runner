@@ -245,7 +245,7 @@ func providerInstallation(networkMirror, fsMirror string, include []string) stri
 		if networkMirror == "" {
 			return ""
 		}
-		return cliConfig(networkMirror)
+		return executor.NetworkMirrorCLIConfig(networkMirror)
 	}
 	quoted := make([]string, len(include))
 	for i, p := range include {

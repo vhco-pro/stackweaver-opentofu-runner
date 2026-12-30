@@ -137,6 +137,8 @@ type engineInfo struct {
 	NCPU            int
 	// LoggingDriver is the log driver of a container that names none.
 	LoggingDriver string
+	// Architecture is the engine host's processor, such as aarch64.
+	Architecture string
 }
 
 func (i engineInfo) enforcesLimits() bool { return i.CgroupVersion == "2" || i.MemoryLimit }

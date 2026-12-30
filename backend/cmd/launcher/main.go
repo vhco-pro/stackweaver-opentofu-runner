@@ -73,6 +73,19 @@ func main() {
 		}
 		return
 	}
+	// Run inside a toolchain image before a preparation, as the user entry above is: it copies the
+	// image's Node.js into the directory the job reads it from.
+	if len(os.Args) > 1 && os.Args[1] == "toolchain" {
+		if len(os.Args) != 3 {
+			logger.Errorf("toolchain: one destination directory is wanted")
+			os.Exit(2)
+		}
+		if err := executor.CopyToolchain("/", os.Args[2]); err != nil {
+			logger.Errorf("toolchain: %v", err)
+			os.Exit(1)
+		}
+		return
+	}
 	// Started by git as a sync's askpass helper (#933, D2): answer one prompt and exit, before
 	// anything else runs.
 	if syncexec.IsAskpass() {

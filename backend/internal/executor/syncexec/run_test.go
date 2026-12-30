@@ -9,6 +9,7 @@ package syncexec
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -19,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +28,7 @@ import (
 
 	"github.com/michielvha/stackweaver/backend/internal/executor"
 	"github.com/michielvha/stackweaver/core/models"
+	"github.com/michielvha/stackweaver/core/preparation"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 	"github.com/michielvha/stackweaver/core/services/vcs/gitfixture"
 )
@@ -39,6 +42,8 @@ type fakeAPI struct {
 	commit   string
 	branch   string
 	complete *runnercontract.JobCompleteRequest
+	// manifestSize is how many of snapshot's last bytes are the upload's manifest.
+	manifestSize int
 }
 
 func (f *fakeAPI) serve(t *testing.T) *httptest.Server {
@@ -60,6 +65,7 @@ func (f *fakeAPI) serve(t *testing.T) *httptest.Server {
 			f.snapshot, _ = io.ReadAll(r.Body)
 			f.commit = r.Header.Get(runnercontract.HeaderSnapshotCommit)
 			f.branch = r.Header.Get(runnercontract.HeaderSnapshotBranch)
+			f.manifestSize, _ = strconv.Atoi(r.Header.Get(runnercontract.HeaderSnapshotManifestSize))
 			_, _ = io.WriteString(w, `{"status":"stored"}`)
 		case strings.HasSuffix(r.URL.Path, "/complete"):
 			var req runnercontract.JobCompleteRequest
@@ -537,6 +543,79 @@ func TestExecute_AnInterruptedSyncIsNotCanceled(t *testing.T) {
 	res := Execute(ctx, executor.NewClient(api.serve(t).URL, "job-token", "runner"), "wi-stop", Options{WorkRoot: t.TempDir()})
 	if res.Status != "failed" || api.complete == nil || api.complete.Status != "failed" || !strings.Contains(api.complete.ErrorMessage, "interrupted") {
 		t.Errorf("result %+v, completion %+v; want a failure that says it was interrupted", res, api.complete)
+	}
+}
+
+// A snapshot of a workspace with a tool reports what it recognized in the directory it is given.
+func TestExecute_ConfigurationSnapshotReportsTheTool(t *testing.T) {
+	const token = "tok-tool-0123456789" //nolint:gosec // G101: a test value
+	url, ca, _, root := gitServerAt(t, "oauth2", token)
+	work := filepath.Join(root, "work")
+	for name, content := range map[string]string{
+		"infra/cdktf.json":        `{"language":"typescript"}`,
+		"infra/package-lock.json": "{}",
+		"plain/main.tf":           "",
+		"own/tool.yaml":           "",
+		"own/run.sh":              "",
+	} {
+		writeFile(t, work, name, content)
+	}
+	gitIn(t, work, "add", ".")
+	gitIn(t, work, "commit", "-q", "-m", "tools")
+	gitIn(t, work, "push", "-q", filepath.Join(root, "repo.git"), "main")
+	caPEM, err := os.ReadFile(ca) //nolint:gosec // G304: the test server's CA
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A definition that only this test has is recognized by the same path as those Stackweaver ships.
+	tools, err := preparation.DefaultTable().With(preparation.Definition{
+		ID: "test-tool", Name: "Test", Markers: []string{"tool.yaml"},
+		Languages: []preparation.Language{{Name: "sh", PackageManager: "none", Files: []string{"run.sh"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, tc := range map[string]struct {
+		kind      string
+		directory *string
+		tools     *preparation.Table
+		want      *runnercontract.RecognizedPreparation
+	}{
+		"CDK Terrain": {
+			directory: new("infra"),
+			want:      &runnercontract.RecognizedPreparation{Tool: "cdk-terrain", Language: "typescript", PackageManager: "npm"},
+		},
+		"a definition of the test's own": {
+			directory: new("own"), tools: &tools,
+			want: &runnercontract.RecognizedPreparation{Tool: "test-tool", Language: "sh", PackageManager: "none"},
+		},
+		"no tool in the directory":                    {directory: new("plain")},
+		"the root holds none":                         {directory: new("")},
+		"no directory there":                          {directory: new("gone")},
+		"a workspace without a tool is not looked at": {},
+		"a module capture is not looked at":           {kind: models.WorkItemModuleTagSnapshot, directory: new("infra")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			api := &fakeAPI{arts: runnercontract.WorkItemArtifacts{
+				ContractVersion: runnercontract.Version, JobID: "wi-tool", Kind: cmp.Or(tc.kind, models.WorkItemConfigurationSnapshot),
+				Clone:                &runnercontract.CloneSource{URL: url, Branch: "main", Username: "oauth2", Token: token},
+				Mirror:               &runnercontract.Mirror{CACertificates: string(caPEM)},
+				PreparationDirectory: tc.directory,
+			}}
+			srv := api.serve(t)
+			res := Execute(t.Context(), executor.NewClient(srv.URL, "job-token", "runner"), "wi-tool", Options{WorkRoot: t.TempDir(), Tools: tc.tools})
+			if res.Status != "completed" {
+				t.Fatalf("work item ended %q: %s", res.Status, res.ErrorMessage)
+			}
+			manifest, err := runnercontract.DecodeCaptureManifest(api.snapshot[len(api.snapshot)-api.manifestSize:])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(manifest.Preparation, tc.want) {
+				t.Errorf("the manifest reports %+v, want %+v", manifest.Preparation, tc.want)
+			}
+		})
 	}
 }
 

@@ -16,7 +16,6 @@ import (
 	"strings"
 
 	"github.com/michielvha/logger"
-	"github.com/michielvha/stackweaver/core/security/archive"
 )
 
 // ExtractLimits bound what one archive may unpack to, against decompression bombs and
@@ -114,11 +113,8 @@ func extractTarGz(r io.Reader, root *os.Root, links map[string]string, configura
 
 	tr := tar.NewReader(gzr)
 
-	var (
-		entries   int
-		extracted int64
-		linkBytes int
-	)
+	rules := &EntryRules{configuration: configuration, links: links}
+	var extracted int64
 	for {
 		header, err := tr.Next()
 		if err == io.EOF {
@@ -127,44 +123,14 @@ func extractTarGz(r io.Reader, root *os.Root, links map[string]string, configura
 		if err != nil {
 			return fmt.Errorf("reading tar entry: %w", err)
 		}
-		entries++
-		if entries > ExtractLimits.Entries {
-			return fmt.Errorf("archive has more than %d entries", ExtractLimits.Entries)
-		}
-
-		safeName, err := archive.SafeEntryName(header.Name)
+		name, err := rules.Check(header)
 		if err != nil {
-			return fmt.Errorf("invalid file path in archive: %w", err)
-		}
-		name := filepath.Clean(safeName)
-		if configuration {
-			for part := range strings.SplitSeq(safeName, string(filepath.Separator)) {
-				if part == ".." {
-					return fmt.Errorf("archive entry %q contains a parent path component", header.Name)
-				}
-			}
-			if link := ConfigurationLinkOnPath(links, name); link != "" {
-				if link == name {
-					return fmt.Errorf("archive entry %q conflicts with symbolic link %q", header.Name, link)
-				}
-				return fmt.Errorf("archive entry %q is under symbolic link %q", header.Name, link)
-			}
+			return err
 		}
 
 		switch header.Typeflag {
-		case tar.TypeLink:
-			if configuration {
-				return fmt.Errorf("archive entry %q is a hard link", header.Name)
-			}
 		case tar.TypeSymlink:
-			if len(header.Linkname) > maxLinkTarget {
-				return fmt.Errorf("the target of symbolic link %q is longer than %d bytes", header.Name, maxLinkTarget)
-			}
 			if configuration {
-				linkBytes += len(header.Name) + len(header.Linkname)
-				if linkBytes > MaxConfigurationLinkBytes {
-					return fmt.Errorf("the archive's symbolic links take more than %d bytes", MaxConfigurationLinkBytes)
-				}
 				if _, err := root.Lstat(name); !errors.Is(err, fs.ErrNotExist) {
 					if err != nil {
 						return fmt.Errorf("checking symbolic link %q: %w", name, err)
@@ -176,7 +142,6 @@ func extractTarGz(r io.Reader, root *os.Root, links map[string]string, configura
 					return fmt.Errorf("creating parent directory for symbolic link %q: %w", name, err)
 				}
 			}
-			links[name] = filepath.FromSlash(header.Linkname)
 		case tar.TypeDir:
 			if err := root.MkdirAll(name, 0o755); err != nil { //nolint:gosec // archive directory permissions
 				return fmt.Errorf("creating directory: %w", err)
@@ -216,7 +181,7 @@ func extractTarGz(r io.Reader, root *os.Root, links map[string]string, configura
 	}
 
 	if configuration {
-		return copyConfigurationLinks(root, links, entries, extracted)
+		return copyConfigurationLinks(root, links, rules.entries, extracted)
 	}
 	return nil
 }

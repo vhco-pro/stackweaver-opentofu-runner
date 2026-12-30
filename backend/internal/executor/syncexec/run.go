@@ -28,7 +28,9 @@ import (
 	"github.com/michielvha/logger"
 	"github.com/michielvha/stackweaver/backend/internal/executor"
 	"github.com/michielvha/stackweaver/backend/internal/executor/outputmask"
+	"github.com/michielvha/stackweaver/backend/internal/executor/prepareexec"
 	"github.com/michielvha/stackweaver/core/models"
+	"github.com/michielvha/stackweaver/core/preparation"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 	"github.com/michielvha/stackweaver/core/services/ansible"
 	"gopkg.in/yaml.v3"
@@ -43,6 +45,11 @@ type Options struct {
 	StatusInterval time.Duration
 	// Askpass is the binary git runs as its askpass helper; empty means this executable.
 	Askpass string
+	// Tools are the tools a capture looks for and a preparation runs; nil means
+	// preparation.DefaultTable.
+	Tools *preparation.Table
+	// Tofu returns the OpenTofu binary a preparation puts on its path; nil installs it.
+	Tofu func(version, releases string) (string, error)
 	// Infracost is the pricing program of a cost estimate; empty means the job image's.
 	Infracost string
 	// CostEstimateTimeout is the time a cost estimate has; zero means five minutes.
@@ -149,10 +156,19 @@ func run(ctx context.Context, c *executor.Client, jobID string, arts *runnercont
 		},
 	}
 
-	if arts.Kind == runnercontract.WorkItemKindCostEstimate {
+	switch arts.Kind {
+	case models.WorkItemConfigurationPrepare:
+		err = prepareexec.Run(jobCtx, jobID, arts, prepareexec.Options{
+			Client: c, WorkDir: workDir, SecretDir: secrets.Dir(), Tools: opts.Tools, Tofu: opts.Tofu, Out: out,
+			Pack: func(ctx context.Context, root string, out io.Writer) ([]byte, error) {
+				data, _, err := captureTree(ctx, root, models.WorkItemConfigurationSnapshot, out)
+				return data, err
+			},
+		})
+	case runnercontract.WorkItemKindCostEstimate:
 		err = runCostEstimate(jobCtx, arts, workDir, opts.Infracost, opts.CostEstimateTimeout, own, out, result)
-	} else {
-		err = runKind(jobCtx, c, jobID, arts, cl, workDir, secrets, mask, env, own, out, result)
+	default:
+		err = runKind(jobCtx, c, jobID, arts, opts.Tools, cl, workDir, secrets, mask, env, own, out, result)
 	}
 	if cause := context.Cause(jobCtx); errors.Is(cause, executor.ErrJobStopped) || ctx.Err() != nil {
 		if c.Interrupted(ctx, jobID, cause) {
@@ -176,7 +192,7 @@ func run(ctx context.Context, c *executor.Client, jobID string, arts *runnercont
 
 // runKind runs the step of the work item's kind. env is the environment its programs run in, and own the
 // part of it that this execution set itself.
-func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runnercontract.WorkItemArtifacts, cl *cloner, workDir string, secrets *executor.SecretDir, mask *outputmask.Mask, env, own []string, out io.Writer, result *runnercontract.WorkResult) error {
+func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runnercontract.WorkItemArtifacts, tools *preparation.Table, cl *cloner, workDir string, secrets *executor.SecretDir, mask *outputmask.Mask, env, own []string, out io.Writer, result *runnercontract.WorkResult) error {
 	repo := filepath.Join(workDir, "repo")
 	var manifest runnercontract.CaptureManifest
 	var branch string
@@ -252,6 +268,12 @@ func runKind(ctx context.Context, c *executor.Client, jobID string, arts *runner
 			}
 			if name, ok := strings.CutPrefix(strings.TrimSuffix(string(ref), "\n"), "refs/heads/"); ok {
 				branch = name
+			}
+		}
+		if arts.Kind == models.WorkItemConfigurationSnapshot && arts.PreparationDirectory != nil {
+			var err error
+			if manifest.Preparation, err = recognizeTool(repo, *arts.PreparationDirectory, tools, out); err != nil {
+				return err
 			}
 		}
 		data, pointers, err := captureTree(ctx, repo, arts.Kind, out)
