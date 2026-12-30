@@ -35,6 +35,18 @@ func main() {
 		}
 		return
 	}
+	// The executor's step that a driver runs in a toolchain image before a preparation.
+	if len(os.Args) > 1 && os.Args[1] == "toolchain" {
+		if len(os.Args) != 3 {
+			fmt.Fprintln(os.Stderr, "usage: toolchain DIR")
+			os.Exit(2)
+		}
+		if err := executor.CopyToolchain("/", os.Args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	out := map[string]any{"args": os.Args[1:], "uid": os.Getuid(), "gid": os.Getgid(), "stamp": stamp}
 	if passwd, err := os.ReadFile("/etc/passwd"); err == nil {
 		out["passwd"] = string(passwd)

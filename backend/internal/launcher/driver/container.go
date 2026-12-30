@@ -15,9 +15,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/michielvha/stackweaver/core/models"
+	"github.com/michielvha/stackweaver/core/runnercontract"
 )
 
 // ExecutorMountPath is where an injected executor is mounted in a custom image (D4).
@@ -77,6 +79,8 @@ type Container struct {
 	fw *jobsFirewall
 	// waitBackoff is the first pause between failed wait calls; zero means a second.
 	waitBackoff time.Duration
+	// toolchains keeps PruneToolchains away from a placement that uses one.
+	toolchains sync.RWMutex
 }
 
 func (d *Container) engine() *engine {
@@ -164,11 +168,11 @@ func (d *Container) Place(ctx context.Context, req Request) (Placement, error) {
 	// credential or none (OD19).
 	var warnings []string
 	auth := req.PullAuth
-	if image == jobImage && auth == nil {
+	if (image == jobImage || req.PlatformImage) && auth == nil {
 		auth = d.Auth.For(image)
 	}
 	var warning string
-	if ownImage {
+	if ownImage || req.PlatformImage {
 		warning, err = d.ensureImage(ctx, image, d.JobImagePull, auth, true, req.ReportImagePull)
 	} else {
 		warning, err = d.ensureRunImage(ctx, image, auth, image == jobImage, req.ReportImagePull)
@@ -180,7 +184,11 @@ func (d *Container) Place(ctx context.Context, req Request) (Placement, error) {
 		if ownImage || d.Ping(ctx) != nil {
 			return Placement{}, &UnavailableError{Err: err}
 		}
-		return Placement{}, &JobError{Public: runImageRefusal(image, d.Hosted, d.JobImagePull), Err: err}
+		reason := runImageRefusal(image, d.Hosted, d.JobImagePull)
+		if req.PlatformImage {
+			reason = platformImageRefusal(image)
+		}
+		return Placement{}, &JobError{Public: reason, Err: err}
 	}
 	warnings = appendNonEmpty(warnings, warning)
 	if image != jobImage {
@@ -189,6 +197,22 @@ func (d *Container) Place(ctx context.Context, req Request) (Placement, error) {
 			return Placement{}, &UnavailableError{Err: err}
 		}
 		warnings = appendNonEmpty(warnings, warning)
+	}
+	if req.Toolchain != "" {
+		if image == jobImage {
+			return Placement{}, errors.New("a toolchain is placed beside an image that is not the launcher's job image")
+		}
+		warning, err := d.ensureImage(ctx, req.Toolchain, d.JobImagePull, d.Auth.For(req.Toolchain), true, req.ReportImagePull)
+		if err != nil {
+			if d.Ping(ctx) != nil {
+				return Placement{}, &UnavailableError{Err: err}
+			}
+			return Placement{}, &JobError{Public: platformImageRefusal(req.Toolchain), Err: err}
+		}
+		warnings = appendNonEmpty(warnings, warning)
+		// Until the job's container names the toolchain volume, PruneToolchains leaves it.
+		d.toolchains.RLock()
+		defer d.toolchains.RUnlock()
 	}
 	user, err := d.jobUser(ctx, image, ownImage)
 	if err != nil {
@@ -276,6 +300,14 @@ func (d *Container) Place(ctx context.Context, req Request) (Placement, error) {
 		cfg.HostConfig.Mounts = append(cfg.HostConfig.Mounts, mountSpec{Type: "volume", Source: vol, Target: ExecutorMountPath, ReadOnly: true})
 		cfg.Entrypoint = []string{ExecutorMountPath + "/stackweaver-executor"}
 		cfg.Cmd = command[1:]
+		if req.Toolchain != "" {
+			toolchain, err := d.fillToolchain(ctx, req, vol)
+			if err != nil {
+				return Placement{}, unavailableIf(err, engineFailed)
+			}
+			cfg.HostConfig.Mounts = append(cfg.HostConfig.Mounts, mountSpec{Type: "volume", Source: toolchain, Target: runnercontract.ToolchainMountPath, ReadOnly: true})
+			cfg.Env = append(cfg.Env, runnercontract.EnvToolchainDir+"="+runnercontract.ToolchainMountPath)
+		}
 		written, err := d.writeUserEntry(ctx, req, image, user, vol)
 		switch {
 		case err != nil && unreachable(err):

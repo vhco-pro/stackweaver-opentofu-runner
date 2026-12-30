@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/michielvha/stackweaver/core/runnercontract"
 )
 
 // What a placed executor starts with (#933, D1, AC1): the server, the job, its token, and the
@@ -97,6 +99,34 @@ func TestExecutorEnvLeavesTheLaunchersIdentityBehind(t *testing.T) {
 	for _, kept := range environ[3:5] {
 		if !slices.Contains(env, kept) {
 			t.Errorf("the executor's environment lacks %s", kept)
+		}
+	}
+}
+
+// A preparation runs the repository's own command: nothing the operator passes through and nothing
+// of a pod's identity is put into its container or pod definition.
+func TestExecutorEnvOfAPreparationCarriesNoOperatorVariable(t *testing.T) {
+	environ := []string{
+		"LANG=C.UTF-8",
+		"HTTPS_PROXY=http://proxy.example.test:3128",
+		"STACKWEAVER_RUN_ENV_PASSTHROUGH=AZURE_TENANT_ID,AZURE_TENANT,GALAXY_TOKEN",
+		"AZURE_TENANT_ID=tenant",
+		"AZURE_TENANT=tenant",
+		"GALAXY_TOKEN=secret",
+		"KUBERNETES_SERVICE_HOST=10.0.0.1",
+		"KUBERNETES_SERVICE_PORT=443",
+		"AWS_ROLE_ARN=arn:aws:iam::1:role/pod",
+	}
+	got := ExecutorEnv(environ, ExecutorInvocation{JobID: "wi-1", Preparation: true})
+	for _, kv := range got {
+		name, _, _ := strings.Cut(kv, "=")
+		if slices.Contains([]string{"STACKWEAVER_RUN_ENV_PASSTHROUGH", "AZURE_TENANT_ID", "AZURE_TENANT", "GALAXY_TOKEN", "KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT", "AWS_ROLE_ARN"}, name) {
+			t.Errorf("the preparation's environment holds %s", name)
+		}
+	}
+	for _, want := range []string{"LANG=C.UTF-8", "HTTPS_PROXY=http://proxy.example.test:3128", runnercontract.EnvJobID + "=wi-1"} {
+		if !slices.Contains(got, want) {
+			t.Errorf("the preparation's environment lacks %s: %v", want, got)
 		}
 	}
 }

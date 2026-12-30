@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -979,6 +980,31 @@ func (c *Client) UploadSnapshot(ctx context.Context, jobID, commit, branch strin
 		return fmt.Errorf("uploading the snapshot: %w", err)
 	}
 	return nil
+}
+
+// preparationBusyRounds is how many retry windows a prepared upload waits for a place: 16 minutes.
+const preparationBusyRounds = 8
+
+// UploadPreparation delivers a preparation: the prepared archive followed by its result.
+func (c *Client) UploadPreparation(ctx context.Context, jobID string, archive, result []byte) error {
+	header := http.Header{}
+	header.Set("Expect", "100-continue")
+	header.Set(runnercontract.HeaderPreparationResultSize, strconv.Itoa(len(result)))
+	body := slices.Concat(archive, result)
+	// The places for uploads are shared with other organizations, so a busy answer is waited out
+	// for longer than a rolling upgrade takes.
+	deadline := time.Now().Add(preparationBusyRounds * retryFor)
+	for {
+		_, err := c.send(ctx, writeRequest, http.MethodPost, jobPath(jobID, "/snapshot"), "application/gzip", body, header)
+		var status *StatusError
+		if errors.As(err, &status) && status.Code == http.StatusServiceUnavailable && time.Now().Before(deadline) && ctx.Err() == nil {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("uploading the prepared files: %w", err)
+		}
+		return nil
+	}
 }
 
 // Get fetches an API path, such as a plan descriptor's or a playbook snapshot's.

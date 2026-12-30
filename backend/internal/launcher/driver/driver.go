@@ -135,6 +135,12 @@ func runImageRefusal(image string, hosted bool, policy PullPolicy) string {
 	return reason
 }
 
+// platformImageRefusal is the reason of a job whose platform image could not be pulled: the
+// operator chose the image, so the reader of a run can only name it.
+func platformImageRefusal(image string) string {
+	return "the default image " + image + " could not be pulled; its operator checks that this launcher reaches its registry"
+}
+
 // RegistryAuth is a registry credential a pull is made with, which never reaches the job: a run
 // image's, which the launcher fetched for the pull, or the launcher's own (RegistryCredentials).
 type RegistryAuth struct {
@@ -158,6 +164,12 @@ type Request struct {
 	// RunImage says Image is the job's own choice, also when it names the launcher's job image: its
 	// failures are then the job's, not the launcher's.
 	RunImage bool
+	// PlatformImage says Image is one the platform chose for this job, a preparation's default image
+	// (D3): it follows the job images' pull policy and credential, and its failures are the job's.
+	PlatformImage bool
+	// Toolchain is the pinned reference of the image whose tool runtime is placed read-only beside
+	// Image; empty for none.
+	Toolchain string
 	// Command is the executor's command line inside the image; drivers that run no image ignore it.
 	Command []string
 	// Env is the executor's whole environment (launcher.ExecutorEnv), carrying the job token.

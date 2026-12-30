@@ -167,10 +167,18 @@ func (d *Kubernetes) podRequest(req Request) k8s.PodRequest {
 	}
 	// A job's own choice of image, also when it names its engine's job image.
 	runImagePullPolicy := ""
-	if req.RunImage || (req.Image != "" && req.Image != d.JobImages[req.Kind]) {
+	// A preparation's default image is the platform's choice and is pulled as the job image is.
+	if !req.PlatformImage && (req.RunImage || (req.Image != "" && req.Image != d.JobImages[req.Kind])) {
 		runImagePullPolicy = kubePullPolicy[RunImagePull(d.JobImagePull, d.Hosted)]
 	}
+	// The official images of a preparation declare root, so the pod names the user that a
+	// customer's image gets on the container driver.
+	runAsUser := d.RunAsUser
+	if req.PlatformImage && runAsUser == 0 && !d.UserAssigned {
+		runAsUser = defaultImageUser
+	}
 	return k8s.PodRequest{
+		Toolchain: req.Toolchain,
 		Identity:  identity,
 		Namespace: d.Namespace, JobID: req.JobID, Attempt: req.Attempt, Kind: req.Kind, RunType: req.RunType,
 		Image: req.Image, PlatformImage: d.JobImages[req.Kind], ExecutorPath: executorPath,
@@ -181,7 +189,7 @@ func (d *Kubernetes) podRequest(req Request) k8s.PodRequest {
 			MemoryRequest: req.Resources.MemoryRequest, MemoryLimit: req.Resources.MemoryLimit,
 			EphemeralStorageRequest: req.Resources.EphemeralStorageRequest, EphemeralStorageLimit: req.Resources.EphemeralStorageLimit,
 		},
-		RuntimeClass: runtime, RunAsUser: d.RunAsUser, UserAssigned: d.UserAssigned,
+		RuntimeClass: runtime, RunAsUser: runAsUser, UserAssigned: d.UserAssigned,
 	}
 }
 
@@ -225,9 +233,14 @@ func (d *Kubernetes) Place(ctx context.Context, req Request) (Placement, error) 
 	} else if a := req.PullAuth; a != nil {
 		pulls = append(pulls, k8s.RenderJobPullSecret(pr, a.Registry, a.Username, a.Password))
 	}
-	// The launcher's own credential for the job image, which the job container or the executor
-	// copy runs; keyed by the job image's repository, so no run image ever matches it (OD26).
-	if s, ok := d.jobImagePullSecret(pr, d.JobImages[req.Kind]); ok {
+	// The launcher's own credential for the platform images: the job image, which the job container
+	// or the executor copy runs, and a preparation's default image and toolchain. Each entry is
+	// keyed by its repository, so no run image of the job's choice ever matches one (OD26).
+	platform := []string{d.JobImages[req.Kind], req.Toolchain}
+	if req.PlatformImage {
+		platform = append(platform, req.Image)
+	}
+	if s, ok := d.jobImagePullSecret(pr, platform...); ok {
 		pulls = append(pulls, s)
 	}
 	for _, s := range pulls {
@@ -305,18 +318,27 @@ func clusterRefuses(err error, ownImage bool) bool {
 	return false
 }
 
-// jobImagePullSecret is the per-job Secret that carries the launcher's credential for jobImage's
-// registry, when it has one. An identitytoken entry is left out: a dockerconfigjson Secret carries
-// a username and password, and the launcher warns about it at start.
-func (d *Kubernetes) jobImagePullSecret(pr k8s.PodRequest, jobImage string) (k8s.Secret, bool) {
-	if jobImage == "" {
+// defaultImageUser is the uid and gid a preparation's default image runs as where the launcher
+// names none, the user of runImageUser.
+const defaultImageUser = 1001
+
+// jobImagePullSecret is the per-job Secret that carries the launcher's credential for the
+// registries of the platform images it has one for. An identitytoken entry is left out: a
+// dockerconfigjson Secret carries a username and password, and the launcher warns about it at start.
+func (d *Kubernetes) jobImagePullSecret(pr k8s.PodRequest, images ...string) (k8s.Secret, bool) {
+	var credentials []k8s.RepositoryCredential
+	for _, image := range images {
+		if image == "" {
+			continue
+		}
+		if a := d.Auth.For(image); a != nil && a.Username != "" {
+			credentials = append(credentials, k8s.RepositoryCredential{Repository: ImageRepository(image), Username: a.Username, Password: a.Password})
+		}
+	}
+	if len(credentials) == 0 {
 		return k8s.Secret{}, false
 	}
-	a := d.Auth.For(jobImage)
-	if a == nil || a.Username == "" {
-		return k8s.Secret{}, false
-	}
-	return k8s.RenderJobImagePullSecret(pr, ImageRepository(jobImage), a.Username, a.Password), true
+	return k8s.RenderJobImagePullSecret(pr, credentials...), true
 }
 
 // jobObject is one object Place wrote, which a failed placement deletes.

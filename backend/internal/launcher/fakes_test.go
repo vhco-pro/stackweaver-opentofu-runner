@@ -42,6 +42,9 @@ type fakeAPI struct {
 	images           map[string]*runnercontract.JobImage        // a job's run image in its token
 	identities       map[string]*runnercontract.Identity        // a job's identity binding in its token
 	isolated         map[string]bool                            // a job whose token requires isolation
+	preparations     map[string]bool                            // a job whose token prepares a configuration
+	toolchains       map[string]*runnercontract.JobImage        // the toolchain a job's token names
+	toolchainDigests []string                                   // the toolchains in use, on registration and heartbeats
 	pullCreds        map[string]runnercontract.PullCredential   // by run image ID, served by GET /runner/jobs/:id/pull-credential
 	cacheObjects     map[string][]byte                          // GET /runner/cache: org/kind/sha -> body
 	cacheFetches     []string
@@ -147,7 +150,7 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case path == "/register":
 		f.registrations++
 		w.WriteHeader(http.StatusCreated)
-		writeJSON(runnercontract.RegisterResponse{RunnerID: "runner-1", RunnerAPIKey: "swr-1", Capabilities: f.capabilities, ActiveClaims: f.activeClaims})
+		writeJSON(runnercontract.RegisterResponse{RunnerID: "runner-1", RunnerAPIKey: "swr-1", Capabilities: f.capabilities, ActiveClaims: f.activeClaims, ToolchainDigests: f.toolchainDigests})
 	case path == "/heartbeat":
 		f.heartbeats++
 		var req runnercontract.HeartbeatRequest
@@ -171,7 +174,7 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "response lost", http.StatusBadGateway)
 			return
 		}
-		resp := runnercontract.HeartbeatResponse{PendingJobs: out, Ensure: f.ensure, ReapRunners: f.reapRunners, ActiveClaims: f.activeClaims}
+		resp := runnercontract.HeartbeatResponse{PendingJobs: out, Ensure: f.ensure, ReapRunners: f.reapRunners, ActiveClaims: f.activeClaims, ToolchainDigests: f.toolchainDigests}
 		if f.drain {
 			// A draining runner is offered nothing (#933, D11).
 			f.offers = append(out, f.offers...)
@@ -295,7 +298,7 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.tokens = append(f.tokens, jobOf(path))
-		writeJSON(runnercontract.JobToken{Token: "swj-" + jobOf(path), JobID: jobOf(path), Attempt: claim.Attempt, Phase: claim.Phase, RunType: claim.RunType, ContractVersion: runnercontract.Version, TimeoutSeconds: f.timeouts[jobOf(path)], Pool: f.pools[jobOf(path)], Cache: f.caches[jobOf(path)], Image: f.images[jobOf(path)], Identity: f.identities[jobOf(path)], RequiresIsolation: f.isolated[jobOf(path)]})
+		writeJSON(runnercontract.JobToken{Token: "swj-" + jobOf(path), JobID: jobOf(path), Attempt: claim.Attempt, Phase: claim.Phase, RunType: claim.RunType, ContractVersion: runnercontract.Version, TimeoutSeconds: f.timeouts[jobOf(path)], Pool: f.pools[jobOf(path)], Cache: f.caches[jobOf(path)], Image: f.images[jobOf(path)], Identity: f.identities[jobOf(path)], RequiresIsolation: f.isolated[jobOf(path)], Preparation: f.preparations[jobOf(path)], Toolchain: f.toolchains[jobOf(path)]})
 	case strings.HasSuffix(path, "/status"):
 		status := f.statuses[jobOf(path)]
 		if status == "" {
@@ -395,6 +398,20 @@ type fakeDriver struct {
 	listed  []driver.Placement
 	killed  []string
 	removed []driver.Placement
+	kept    [][]string // the toolchain digests of each PruneToolchains call
+}
+
+func (d *fakeDriver) PruneToolchains(_ context.Context, digests []string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.kept = append(d.kept, digests)
+	return nil
+}
+
+func (d *fakeDriver) pruned() [][]string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.Clone(d.kept)
 }
 
 func newFakeDriver(name string) *fakeDriver {

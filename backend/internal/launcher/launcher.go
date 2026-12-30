@@ -283,6 +283,7 @@ func (l *Launcher) Run(ctx context.Context) error {
 	l.client.logf("Launcher registered with ID %s (driver %s, capacity %d)", resp.RunnerID, l.driver.Name(), l.cfg.Capacity)
 
 	l.noteActiveClaims(resp.ActiveClaims)
+	l.keepToolchains(ctx, resp.ToolchainDigests)
 	recoveryCtx, stopRecovery := context.WithCancel(context.WithoutCancel(ctx))
 	l.recoveryCancel = stopRecovery
 	defer stopRecovery()
@@ -600,6 +601,7 @@ func (l *Launcher) loop(ctx context.Context) {
 				return
 			}
 			l.ensureObjects(ctx, resp.Ensure)
+			l.keepToolchains(ctx, resp.ToolchainDigests)
 			l.queuePromotions(resp.CachePromotions, resp.Mirror)
 			for _, offer := range resp.PendingJobs {
 				if free <= 0 || ctx.Err() != nil || !l.apiReady.Load() || !l.startupReady.Load() || !l.driverAccepting() {
@@ -686,7 +688,7 @@ func (l *Launcher) acquire(ctx context.Context, offer runnercontract.PendingJob,
 	s.stopped, s.neverStarted = true, true // until something is placed
 	// The job token's expiry bounds ctx below.
 	worker := ctx
-	kind := l.engineOf(offer.JobType, offer.RunType)
+	kind := l.engineOf(offer)
 	image := l.cfg.JobImages[kind]
 	// Every job runs its engine's job image, the platform default, until run images resolve a job's
 	// own image and level with its offer (D4).
@@ -719,6 +721,13 @@ func (l *Launcher) acquire(ctx context.Context, offer runnercontract.PendingJob,
 		l.deliverFailure(ctx, s, runnercontract.IsolationRefusal)
 		return
 	}
+	// A preparation runs the repository's command: in-process it would run beside the launcher, and
+	// with host-identity it would reach the node's identity (D4).
+	if tok.Preparation && (l.driver.Name() == driver.NameInProcess || l.cfg.NetworkMode == NetworkHostIdentity) {
+		l.client.logf("Refusing job %s: %s", offer.JobID, runnercontract.PreparationRefusal)
+		l.deliverFailure(ctx, s, runnercontract.PreparationRefusal)
+		return
+	}
 	req := driver.Request{
 		JobID: offer.JobID, Attempt: tok.Attempt, Kind: kind, RunType: offer.RunType, Image: image,
 		Command:     l.cfg.ExecutorCommand[kind],
@@ -738,12 +747,13 @@ func (l *Launcher) acquire(ctx context.Context, offer runnercontract.PendingJob,
 	}
 	req.Env = ExecutorEnv(os.Environ(), ExecutorInvocation{
 		ServerURL: req.Server, JobID: req.JobID, Token: req.Token, RunType: req.RunType, RunnerID: req.RunnerID,
-		CacheRemoteExhausted: req.CacheRemoteExhausted, Hosted: l.cfg.Hosted,
+		CacheRemoteExhausted: req.CacheRemoteExhausted, Hosted: l.cfg.Hosted, Preparation: tok.Preparation,
 	})
 	// The job's run image, by its level rule, pulled with the image's registry credential (#933,
 	// D6); none runs the platform image.
 	if img := tok.Image; img != nil {
 		req.Image, req.Digest, req.RunImage = img.Ref, img.Digest, true
+		req.PlatformImage = img.Level == runnercontract.ImageLevelPreparationDefault
 		if img.PullSecret != "" && l.driver.Name() == driver.NameKubernetes {
 			// The pool's long-lived pull Secret for the registry: the pod names it, and the
 			// launcher reads no credential (D8).
@@ -757,6 +767,9 @@ func (l *Launcher) acquire(ctx context.Context, offer runnercontract.PendingJob,
 			}
 			req.PullAuth = &driver.RegistryAuth{Registry: cred.Registry, Username: cred.Username, Password: cred.Password}
 		}
+	}
+	if img := tok.Toolchain; img != nil {
+		req.Toolchain = img.Ref
 	}
 	// A job offered beside the objects it needs, such as its ServiceAccount, waits for them.
 	if ensured := l.ensured.Load(); ensured != nil {
@@ -833,17 +846,20 @@ func (l *Launcher) labels(jobID, kind, runType string, attempt int) map[string]s
 	}
 }
 
-// engineOf maps an offer's job type to the engine whose executor runs it. A work item runs in the
-// launcher's own executor, which carries the sync executor (#933, D2): the Ansible one when the
-// launcher has it, since only it runs the inventory kinds. A cost estimate runs in the OpenTofu job image,
-// which carries the pricing program (cost-estimates.md, D2).
-func (l *Launcher) engineOf(jobType, runType string) string {
-	switch jobType {
+// engineOf maps an offer to the engine whose executor runs it. A cost estimate uses
+// the OpenTofu image when available because it carries the pricing program.
+// Other work items use the engine the offer names, with Ansible as the default
+// when the launcher has it because only it runs the inventory kinds.
+func (l *Launcher) engineOf(offer runnercontract.PendingJob) string {
+	switch offer.JobType {
 	case "tofu_run":
 		return "tofu"
 	case runnercontract.JobTypeWorkItem:
-		if runType == runnercontract.RunTypeCostEstimate && (len(l.cfg.Engines) == 0 || slices.Contains(l.cfg.Engines, "tofu")) {
+		if offer.RunType == runnercontract.RunTypeCostEstimate && (len(l.cfg.Engines) == 0 || slices.Contains(l.cfg.Engines, "tofu")) {
 			return "tofu"
+		}
+		if offer.Engine != "" {
+			return offer.Engine
 		}
 		if len(l.cfg.Engines) > 0 && !slices.Contains(l.cfg.Engines, "ansible") {
 			return l.cfg.Engines[0]
@@ -1025,4 +1041,16 @@ func (l *Launcher) ensureObjects(ctx context.Context, objs []runnercontract.Ensu
 		}
 	}
 	besideLoop(create)
+}
+
+// keepToolchains has a driver that keeps toolchain copies remove those the API no longer names. An
+// API that sends no list leaves every copy.
+func (l *Launcher) keepToolchains(ctx context.Context, digests []string) {
+	keeper, ok := l.driver.(driver.ToolchainKeeper)
+	if !ok || digests == nil {
+		return
+	}
+	if err := keeper.PruneToolchains(ctx, digests); err != nil {
+		l.client.logf("Removing unused toolchains failed: %v", err)
+	}
 }

@@ -837,7 +837,7 @@ func TestSetsHostToken_LiteralHyphen(t *testing.T) {
 }
 
 func TestCLIConfig(t *testing.T) {
-	got := cliConfig("https://mirror.internal/providers")
+	got := executor.NetworkMirrorCLIConfig("https://mirror.internal/providers")
 	if !strings.Contains(got, "network_mirror") || !strings.Contains(got, `url = "https://mirror.internal/providers/"`) {
 		t.Errorf("cliConfig = %q, want a network_mirror block with a slash-terminated URL", got)
 	}
