@@ -1083,7 +1083,7 @@ func uploadPlan(ctx context.Context, c *executor.Client, planPath, jobID, invoca
 	if err != nil {
 		return fmt.Errorf("reading the saved plan: %w", err)
 	}
-	upCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	upCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), executor.ArtifactUploadTimeout)
 	defer cancel()
 	if err := c.UploadBoundPlanWithModules(upCtx, jobID, data, invocation, engineSHA, modulesSHA); err != nil {
 		return fmt.Errorf("uploading the saved plan: %w", err)

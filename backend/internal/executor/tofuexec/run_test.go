@@ -3,11 +3,58 @@
 package tofuexec
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/michielvha/stackweaver/backend/internal/executor"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 )
+
+func TestPlanUploads_CanUseTheApiUploadBudget(t *testing.T) {
+	dir := t.TempDir()
+	plan := filepath.Join(dir, "tfplan")
+	if err := os.WriteFile(plan, []byte("saved plan"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeTree(t, filepath.Join(dir, "modules"), map[string]string{"module/main.tf": "variable \"value\" {}"})
+	transport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = transport })
+	t.Run("saved plan", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			client := planUploadClient(3 * time.Minute)
+			if err := uploadPlan(t.Context(), client, plan, "run-1", "invocation", "engine", ""); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+	t.Run("plan modules", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			client := planUploadClient(6*time.Minute + 5*time.Second)
+			digest, err := uploadPlanModules(t.Context(), client, dir, "run-1", nil)
+			if err != nil || digest == "" {
+				t.Fatalf("uploading plan modules: digest %q, error %v", digest, err)
+			}
+		})
+	})
+}
+
+func planUploadClient(replyAfter time.Duration) *executor.Client {
+	http.DefaultTransport = outputRoundTrip(func(req *http.Request) (*http.Response, error) {
+		defer func() { _ = req.Body.Close() }()
+		time.Sleep(replyAfter)
+		if err := req.Context().Err(); err != nil {
+			return nil, err
+		}
+		return httptest.NewRecorder().Result(), nil
+	})
+	return executor.NewClient("http://upload.example.test", "job-token", "runner-1")
+}
 
 func TestPhaseArgs_UsesOptionsOnlyForPlans(t *testing.T) {
 	target := `module.group["a b"].terraform_data.item[0]`
