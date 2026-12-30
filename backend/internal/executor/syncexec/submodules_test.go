@@ -227,6 +227,7 @@ func superproject(a *gitHost, url, commit string) string {
 }
 
 func TestSubmodules_ClonedAtTheRecordedCommit(t *testing.T) {
+	t.Parallel()
 	a := newGitHost(t)
 	common := a.commit("org/common", map[string]string{"common.yml": "common 1"}, nil)
 	a.commit("org/common", map[string]string{"common.yml": "common 2"}, nil)
@@ -287,6 +288,7 @@ func TestSubmodules_ClonedAtTheRecordedCommit(t *testing.T) {
 
 // As many submodules as a capture clones, at long paths, are all recorded.
 func TestSubmodules_LongPaths(t *testing.T) {
+	t.Parallel()
 	a := newGitHost(t)
 	child := a.commit("org/child", map[string]string{"x.yml": "x"}, nil)
 	urls, gitlinks := map[string]string{}, map[string]string{}
@@ -543,6 +545,7 @@ func TestSubmodules_Refusals(t *testing.T) {
 }
 
 func TestSubmodules_Budget(t *testing.T) {
+	// Other capture tests read these package limits, so keep this test serial.
 	a := newGitHost(t)
 	random := make([]byte, 3<<20)
 	if _, err := rand.Read(random); err != nil {
@@ -560,7 +563,7 @@ func TestSubmodules_Budget(t *testing.T) {
 		playbookCheckoutLimit = 2 << 20
 		t.Cleanup(func() { playbookCheckoutLimit = limit })
 		superproject(a, "../big.git", big)
-		newCapture(a, "org/big").mustFail(t, "the repository and its submodules", "larger than 2 MiB")
+		newCapture(a, "org/big").mustFail(t, "the repository and its submodules are larger than 2 MiB once checked out")
 	})
 	t.Run("entries", func(t *testing.T) {
 		limit := executor.ExtractLimits.Entries
@@ -586,7 +589,7 @@ func TestSubmodules_Budget(t *testing.T) {
 			b.commit("org/main", map[string]string{"site.yml": "- hosts: all\n", ".gitmodules": gitmodules(urls)}, gitlinks)
 			f := newCapture(b, "org/a", "org/b")
 			if tc.status == "failed" {
-				f.mustFail(t, "the repository and its submodules are larger than 4 MiB")
+				f.mustFail(t, "the repository and its submodules are larger than 4 MiB once checked out")
 				if got := f.asked; !slices.Equal(got, []string{"org/a.git", "org/b.git"}) {
 					t.Errorf("tokens were asked for %v, want both submodules fetched", got)
 				}
@@ -608,13 +611,14 @@ func TestSubmodules_Budget(t *testing.T) {
 		t.Cleanup(func() { playbookCheckoutLimit = limit })
 		b := newGitHost(t)
 		b.commit("org/main", map[string]string{"site.yml": "- hosts: all\n", "data.bin": string(random)}, nil)
-		newCapture(b).mustFail(t, "larger than 2 MiB")
+		newCapture(b).mustFail(t, "larger than 2 MiB once checked out")
 	})
 }
 
 // What Git stores counts for the whole capture, also what a fetch wrote after it was last looked at
 // (#1628, D5).
 func TestFetchGit_StoredData(t *testing.T) {
+	// Other fetch tests read these package limits, so keep this test serial.
 	overhead, look := fetchOverhead, fetchLook
 	fetchOverhead, fetchLook = 0, time.Hour
 	t.Cleanup(func() { fetchOverhead, fetchLook = overhead, look })
@@ -654,6 +658,7 @@ func TestFetchGit_StoredData(t *testing.T) {
 
 // A capture that ends while a submodule's host does not answer publishes nothing and leaves nothing.
 func TestSubmodules_InterruptedFetch(t *testing.T) {
+	t.Parallel()
 	setup := func(t *testing.T) (*gitHost, *captureAPI) {
 		a := newGitHost(t)
 		superproject(a, "../shared.git", a.commit("org/shared", map[string]string{"x.yml": "x"}, nil))

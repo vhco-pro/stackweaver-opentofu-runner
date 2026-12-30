@@ -524,7 +524,8 @@ func testConfig(f *fakeAPI) Config {
 		ServerURL: f.url(), RegistrationToken: "swa-agent", PoolID: "pool-1", Name: "launcher-test",
 		Engines: []string{"tofu", "ansible"}, Capacity: 2, JobImages: map[string]string{"tofu": "platform:1", "ansible": "platform:1"},
 		HeartbeatWait: time.Second, IdleBeat: 20 * time.Millisecond, StatusInterval: 20 * time.Millisecond,
-		DrainGrace: 5 * time.Second, KillGrace: 100 * time.Millisecond,
+		// These drivers leave jobs running until the test ends. Drain tests set their own grace.
+		DrainGrace: 10 * time.Millisecond, KillGrace: 100 * time.Millisecond,
 	}
 }
 

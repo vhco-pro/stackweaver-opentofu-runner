@@ -343,6 +343,13 @@ func TestExecute_AppliesTheSavedPlanOfThePlanPhase(t *testing.T) {
 		t.Fatalf("uploaded plan = %q, want the plan phase's tfplan %q", h.api.plan, want)
 	}
 
+	if got, want := h.api.planEngine, sum([]byte(stubTofu)); got != want {
+		t.Errorf("plan engine digest = %q, want %q", got, want)
+	}
+	if got, want := h.api.planInvocation, managedInvocationFingerprint(stubTofuVersion); got != want {
+		t.Errorf("plan invocation digest = %q, want %q", got, want)
+	}
+
 	// The API now serves the apply phase with the plan descriptor.
 	sum := sha256.Sum256(h.api.plan)
 	h.api.artifacts.StateInput = &runnercontract.PlanStateDescriptor{}

@@ -81,6 +81,7 @@ func (f *fakeAPI) serve(t *testing.T) *httptest.Server {
 }
 
 func TestExecute_PlaybookSnapshot(t *testing.T) {
+	t.Parallel()
 	const token = "tok-snapshot-0123456789" //nolint:gosec // G101: a test value
 	url, ca, commit := gitServer(t, "x-access-token", token)
 	caPEM, err := os.ReadFile(ca) //nolint:gosec // G304: the test server's CA
@@ -284,6 +285,7 @@ func TestExecute_FileSyncSubscription(t *testing.T) {
 // A playbook path the snapshot would not hold as a file is refused at the capture, not when a job
 // runs it.
 func TestExecute_PlaybookSnapshotRefusesAPathItCannotHold(t *testing.T) {
+	t.Parallel()
 	const token = "tok-snapshot-0123456789" //nolint:gosec // G101: a test value
 	url, ca, _, root := gitServerAt(t, "x-access-token", token)
 	work := filepath.Join(root, "work")
@@ -373,6 +375,7 @@ func TestExecute_ConstructedRebuildRunsItsCommand(t *testing.T) {
 // A configuration and a module are captured without .git, and with the content of the files their
 // repository links to.
 func TestExecute_ConfigurationSnapshot(t *testing.T) {
+	t.Parallel()
 	const token = "tok-config-0123456789" //nolint:gosec // G101: a test value
 	url, ca, _, root := gitServerAt(t, "oauth2", token)
 	work := filepath.Join(root, "work")
@@ -439,6 +442,7 @@ func commitIn(t *testing.T, work, content string) string {
 // hold arrives through the clone source's fetch ref, as a pull request from a fork does; a commit
 // the host does not have fails the capture.
 func TestExecute_ConfigurationSnapshotAtARequestedCommit(t *testing.T) {
+	t.Parallel()
 	const token = "tok-pinned-0123456789" //nolint:gosec // G101: a test value
 	url, ca, first, root := gitServerAt(t, "oauth2", token)
 	work, bare := filepath.Join(root, "work"), filepath.Join(root, "repo.git")
@@ -548,6 +552,7 @@ func TestExecute_AnInterruptedSyncIsNotCanceled(t *testing.T) {
 
 // A snapshot of a workspace with a tool reports what it recognized in the directory it is given.
 func TestExecute_ConfigurationSnapshotReportsTheTool(t *testing.T) {
+	t.Parallel()
 	const token = "tok-tool-0123456789" //nolint:gosec // G101: a test value
 	url, ca, _, root := gitServerAt(t, "oauth2", token)
 	work := filepath.Join(root, "work")

@@ -16,7 +16,9 @@ import (
 func TestAStopDuringAClaimLetsThePlacementFinish(t *testing.T) {
 	api := newFakeAPI(t, runnercontract.CapabilityJobToken, runnercontract.CapabilityClaimRecovery)
 	d := newFakeDriver("container")
-	l := New(testConfig(api), d)
+	cfg := testConfig(api)
+	cfg.DrainGrace = 5 * time.Second
+	l := New(cfg, d)
 	l.goos = "linux"
 	ctx, stop := context.WithCancel(context.Background())
 	// The stop signal arrives the moment the job is claimed, before its token and placement.

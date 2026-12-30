@@ -3,10 +3,8 @@
 package launcher
 
 import (
-	"context"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/michielvha/stackweaver/core/runnercontract"
 )
@@ -28,22 +26,29 @@ func TestLauncherOffersNoCapacityWhileItsDriverHoldsJobsBack(t *testing.T) {
 	l.goos = "linux"
 	api.offer(runnercontract.PendingJob{JobID: "run-1", JobType: "tofu_run"})
 
-	ctx, stop := context.WithTimeout(t.Context(), 300*time.Millisecond)
-	defer stop()
-	_ = l.Run(ctx)
+	runLauncher(t, l)
+	eventually(t, "startup recovery", l.startupReady.Load)
+	api.mu.Lock()
+	before := api.heartbeats
+	api.mu.Unlock()
+	// The first new heartbeat can still carry capacity calculated before startup was ready.
+	eventually(t, "two heartbeats after startup recovery", func() bool {
+		api.mu.Lock()
+		defer api.mu.Unlock()
+		return api.heartbeats >= before+2
+	})
+	api.mu.Lock()
+	free := api.free
+	api.mu.Unlock()
+	if free != 0 {
+		t.Fatalf("offered %d slots while the driver held jobs back", free)
+	}
 	if started, _, _, _ := api.snapshot(); len(started) != 0 || len(d.placements()) != 0 {
 		t.Fatalf("claimed %v and placed %d while the driver held jobs back", started, len(d.placements()))
 	}
 
 	d.open.Store(true)
-	l = New(testConfig(api), d)
-	l.goos = "linux"
-	runLauncher(t, l)
-	deadline := time.Now().Add(5 * time.Second)
-	for len(d.placements()) == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("the launcher did not claim the job once its driver took jobs again")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	eventually(t, "the job placed once the driver accepts it", func() bool {
+		return len(d.placements()) == 1
+	})
 }

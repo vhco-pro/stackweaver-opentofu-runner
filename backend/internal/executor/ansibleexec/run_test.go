@@ -1211,7 +1211,8 @@ func TestRunAnsiblePlaybook_GalaxyWritesNoCache(t *testing.T) {
 // A job whose container or pod is told to stop, which nobody canceled, fails with that reason.
 func TestExecute_AnInterruptedJobIsNotCanceled(t *testing.T) {
 	newJobStubs(t)
-	newGalaxyStub(t).hang(t)
+	galaxy := newGalaxyStub(t)
+	galaxy.hang(t)
 	capturedAt := time.Now().UTC()
 	cp := &fakeControlPlane{
 		artifacts: map[string]any{
@@ -1221,9 +1222,31 @@ func TestExecute_AnInterruptedJobIsNotCanceled(t *testing.T) {
 		snapshot: testSnapshot(t, map[string]string{"site.yml": "- hosts: all\n", "requirements.yml": "---\ncollections: []\n"}),
 	}
 	client, _ := newTestClient(t, cp)
-	ctx, stop := context.WithTimeout(t.Context(), 2*time.Second)
-	defer stop()
-	res := Execute(ctx, client, Job{ID: uuid.NewString()}, Options{WorkRoot: t.TempDir(), StatusInterval: 50 * time.Millisecond})
+	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	workRoot := t.TempDir()
+	done := make(chan struct{})
+	var res Result
+	go func() {
+		defer close(done)
+		res = Execute(ctx, client, Job{ID: uuid.NewString()}, Options{WorkRoot: workRoot, StatusInterval: 50 * time.Millisecond})
+	}()
+	defer func() {
+		stop()
+		<-done
+	}()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for len(galaxy.lines(t, "calls.log")) == 0 {
+		select {
+		case <-tick.C:
+		case <-done:
+			t.Fatalf("the executor returned %+v before starting Galaxy", res)
+		case <-ctx.Done():
+			t.Fatal("the Galaxy install did not start")
+		}
+	}
+	stop()
+	<-done
 	if res.Status != "failed" || cp.completion["status"] != "failed" || !strings.Contains(fmt.Sprint(cp.completion["error_message"]), "interrupted") {
 		t.Errorf("result %+v, completion %v; want a failure that says it was interrupted", res, cp.completion)
 	}
@@ -1571,6 +1594,7 @@ func setStatsResult(line string) map[string]json.RawMessage {
 // TestExecute_CollectsSetStats runs the real set_stats: the completion carries what Ansible aggregated
 // for the run, and publishing puts nothing into the job's events.
 func TestExecute_CollectsSetStats(t *testing.T) {
+	t.Parallel()
 	requireAnsiblePlaybook(t)
 	const published = "PUBLISHED-4711"
 	const publish = `    - ansible.builtin.set_stats: {data: {n: 1}}
@@ -1651,6 +1675,7 @@ func TestExecute_CollectsSetStats(t *testing.T) {
 // TestExecute_ArtifactsWithAKnownSecret is a play that publishes a sensitive variable of its job again
 // and does not mark it: the completion marks it, with every value as the play wrote it.
 func TestExecute_ArtifactsWithAKnownSecret(t *testing.T) {
+	t.Parallel()
 	requireAnsiblePlaybook(t)
 	const secret = "KNOWN_SECRET_4711"
 	publish := func(data string) string {
@@ -1693,6 +1718,7 @@ func TestExecute_ArtifactsWithAKnownSecret(t *testing.T) {
 // TestExecute_ArtifactsWithASecretName is a play that publishes under a name that holds a sensitive value
 // of its job. No name is stored sealed, so the completion leaves out that member and keeps the others.
 func TestExecute_ArtifactsWithASecretName(t *testing.T) {
+	t.Parallel()
 	requireAnsiblePlaybook(t)
 	const secret = "KNOWN_SECRET_4711"
 	for _, tt := range []struct {
