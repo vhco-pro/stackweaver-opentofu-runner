@@ -21,7 +21,7 @@ require (
 	github.com/hashicorp/jsonapi v1.5.0
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/michielvha/logger v0.1.3
-	github.com/michielvha/stackweaver/core v0.698.0
+	github.com/michielvha/stackweaver/core v0.700.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
 	github.com/prometheus/common v0.75.0
@@ -34,6 +34,7 @@ require (
 	github.com/zitadel/zitadel-go/v3 v3.30.1
 	golang.org/x/crypto v0.62.0
 	golang.org/x/mod v0.44.0
+	golang.org/x/net v0.65.0
 	golang.org/x/oauth2 v0.38.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.51.0
@@ -137,7 +138,6 @@ require (
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
 	golang.org/x/arch v0.22.0 // indirect
 	golang.org/x/exp v0.0.0-20260813180055-c1d0aacb2297 // indirect
-	golang.org/x/net v0.65.0 // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20260921155816-b14227669459 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260921155816-b14227669459 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect

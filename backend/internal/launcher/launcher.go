@@ -669,8 +669,11 @@ func validOffer(offer runnercontract.PendingJob) bool {
 		case "apply", "apply-destroy":
 			return offer.Phase == "apply"
 		}
-	case "ansible_job", runnercontract.JobTypeWorkItem:
+	case "ansible_job":
 		return offer.Phase == "" && offer.RunType == ""
+	case runnercontract.JobTypeWorkItem:
+		// A cost estimate is the one work item with a run type.
+		return offer.Phase == "" && (offer.RunType == "" || offer.RunType == runnercontract.RunTypeCostEstimate)
 	}
 	return false
 }
@@ -681,7 +684,7 @@ func (l *Launcher) acquire(ctx context.Context, offer runnercontract.PendingJob,
 	s.stopped, s.neverStarted = true, true // until something is placed
 	// The job token's expiry bounds ctx below.
 	worker := ctx
-	kind := l.engineOf(offer.JobType)
+	kind := l.engineOf(offer.JobType, offer.RunType)
 	image := l.cfg.JobImages[kind]
 	// Every job runs its engine's job image, the platform default, until run images resolve a job's
 	// own image and level with its offer (D4).
@@ -830,12 +833,16 @@ func (l *Launcher) labels(jobID, kind, runType string, attempt int) map[string]s
 
 // engineOf maps an offer's job type to the engine whose executor runs it. A work item runs in the
 // launcher's own executor, which carries the sync executor (#933, D2): the Ansible one when the
-// launcher has it, since only it runs the inventory kinds.
-func (l *Launcher) engineOf(jobType string) string {
+// launcher has it, since only it runs the inventory kinds. A cost estimate runs in the OpenTofu job image,
+// which carries the pricing program (cost-estimates.md, D2).
+func (l *Launcher) engineOf(jobType, runType string) string {
 	switch jobType {
 	case "tofu_run":
 		return "tofu"
 	case runnercontract.JobTypeWorkItem:
+		if runType == runnercontract.RunTypeCostEstimate && (len(l.cfg.Engines) == 0 || slices.Contains(l.cfg.Engines, "tofu")) {
+			return "tofu"
+		}
 		if len(l.cfg.Engines) > 0 && !slices.Contains(l.cfg.Engines, "ansible") {
 			return l.cfg.Engines[0]
 		}

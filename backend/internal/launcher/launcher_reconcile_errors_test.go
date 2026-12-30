@@ -394,6 +394,8 @@ func TestReconcileRecovery_OriginalOperationAndWorkItemEngine(t *testing.T) {
 		{"ansible_job", "ansible", "", "", ""},
 		{runnercontract.JobTypeWorkItem, "ansible", "", "", ""},
 		{runnercontract.JobTypeWorkItem, "tofu", "", "", ""},
+		{runnercontract.JobTypeWorkItem, "tofu", "", runnercontract.RunTypeCostEstimate, runnercontract.RunTypeCostEstimate},
+		{runnercontract.JobTypeWorkItem, "ansible", "", runnercontract.RunTypeCostEstimate, runnercontract.RunTypeCostEstimate},
 	} {
 		t.Run(operation.kind+"/"+operation.engine+"/"+operation.label, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

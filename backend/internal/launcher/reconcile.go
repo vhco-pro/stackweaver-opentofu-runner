@@ -161,7 +161,9 @@ func placementClaim(placement driver.Placement) (runnercontract.JobTokenRequest,
 	}
 	runType := placement.Labels[driver.LabelRunType]
 	kind := placement.Labels[driver.LabelKind]
-	if kind != "ansible" && kind != "tofu" || runType != "" && kind != "tofu" {
+	// A cost estimate runs in the OpenTofu image, or in the Ansible one on a launcher that has no OpenTofu engine.
+	costEstimate := runType == runnercontract.RunTypeCostEstimate
+	if kind != "ansible" && kind != "tofu" || runType != "" && kind != "tofu" && !costEstimate {
 		return runnercontract.JobTokenRequest{}, false
 	}
 	if runType == "plan-only" {
@@ -173,7 +175,7 @@ func placementClaim(placement driver.Placement) (runnercontract.JobTokenRequest,
 		request.Phase = "plan"
 	case "apply", "apply-destroy":
 		request.Phase = "apply"
-	case "":
+	case "", runnercontract.RunTypeCostEstimate:
 	default:
 		return request, false
 	}

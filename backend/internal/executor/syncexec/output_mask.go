@@ -20,6 +20,10 @@ func newSyncMask(arts *runnercontract.WorkItemArtifacts) *outputmask.Mask {
 			m.AddSecrets(base64.StdEncoding.EncodeToString([]byte(c.Username + ":" + c.Token)))
 		}
 	}
+	if c := arts.CostEstimate; c != nil {
+		m.AddSecrets(c.PricesToken)
+		m.AddURLs(c.PricesURL)
+	}
 	if cmd := arts.Inventory; cmd != nil {
 		m.AddEnv(cmd.Env)
 		for _, content := range cmd.Files {
