@@ -411,8 +411,10 @@ func (l *Launcher) confirmOrphans(listed *orphans, lost []string) {
 func (l *Launcher) reapOrphans(ctx context.Context, r Reaper, found orphans) {
 	ids := map[string]bool{}
 	for _, p := range found.placed {
-		ids[p.ID] = true
-		if p.Ended {
+		// One that can still start is stopped like a running one, and left out of the Reap below:
+		// that would read it again and delete it without grace.
+		ids[p.ID] = !p.CanStart
+		if p.Ended && !p.CanStart {
 			continue
 		}
 		l.client.logf("Stopping %s, left running by lost launcher %s", p.ID, p.Labels[driver.LabelRunner])

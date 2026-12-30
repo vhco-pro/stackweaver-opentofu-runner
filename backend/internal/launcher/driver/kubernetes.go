@@ -718,7 +718,9 @@ func (d *Kubernetes) Remove(ctx context.Context, p Placement) error {
 	exit, done := exitOf(pod, d.placementTimeout())
 	switch {
 	case done && !p.Canceled && exit.Code != 0 && keptFor(pod) > 0:
-		return d.deleteSecretsOf(ctx, pod)
+		return d.deleteSecretsOf(ctx, pod, func() ([]k8s.ObjectMeta, error) {
+			return d.listMeta(ctx, k8s.Secrets, podSelector(nil))
+		})
 	case !done && pod.DeletionTimestamp != "":
 		return nil // already being deleted with its grace
 	case !done:
@@ -729,27 +731,40 @@ func (d *Kubernetes) Remove(ctx context.Context, p Placement) error {
 
 // deleteSecretsOf removes the Secrets of an ended pod that stays for inspection. They hold its job's
 // token and pull credentials, which an ended job no longer needs.
-func (d *Kubernetes) deleteSecretsOf(ctx context.Context, pod k8s.Pod) error {
-	if pod.Status.Phase != "Failed" && pod.Status.Phase != "Succeeded" {
+func (d *Kubernetes) deleteSecretsOf(ctx context.Context, pod k8s.Pod, secrets func() ([]k8s.ObjectMeta, error)) error {
+	if !isTerminal(pod) {
 		return nil // its node has not confirmed that it ended
 	}
-	var list struct {
-		Items []struct {
-			Metadata k8s.ObjectMeta `json:"metadata"`
-		} `json:"items"`
-	}
-	if err := d.Client.List(ctx, k8s.Secrets, d.Namespace, podSelector(nil), &list); err != nil {
+	list, err := secrets()
+	if err != nil {
 		return err
 	}
 	var errs []error
-	for _, s := range list.Items {
-		if slices.ContainsFunc(s.Metadata.OwnerReferences, func(o k8s.OwnerReference) bool { return o.Kind == "Pod" && o.Name == pod.Name && o.UID == pod.UID }) {
-			if err := d.Client.Delete(ctx, k8s.Secrets, d.Namespace, s.Metadata.Name, 0); err != nil && !errors.Is(err, k8s.ErrNotFound) {
+	for _, s := range list {
+		if slices.ContainsFunc(s.OwnerReferences, func(o k8s.OwnerReference) bool { return o.Kind == "Pod" && o.UID == pod.UID }) {
+			if err := d.Client.Delete(ctx, k8s.Secrets, d.Namespace, s.Name, 0); err != nil && !errors.Is(err, k8s.ErrNotFound) {
 				errs = append(errs, err)
 			}
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// listMeta is the metadata of the objects of one kind that carry the selector's labels.
+func (d *Kubernetes) listMeta(ctx context.Context, res k8s.Resource, selector map[string]string) ([]k8s.ObjectMeta, error) {
+	var list struct {
+		Items []struct {
+			Metadata k8s.ObjectMeta `json:"metadata"`
+		} `json:"items"`
+	}
+	if err := d.Client.List(ctx, res, d.Namespace, selector, &list); err != nil {
+		return nil, err
+	}
+	out := make([]k8s.ObjectMeta, len(list.Items))
+	for i, o := range list.Items {
+		out[i] = o.Metadata
+	}
+	return out, nil
 }
 
 func keptFor(p k8s.Pod) time.Duration {
@@ -769,6 +784,11 @@ func (d *Kubernetes) Reap(ctx context.Context, selector map[string]string, leave
 	if err := d.Client.List(ctx, k8s.Pods, d.Namespace, podSelector(selector), &list); err != nil {
 		return err
 	}
+	var errs []error
+	// Read once, and only if a pod needs them: every retained pod and the unowned sweep share it.
+	secrets := sync.OnceValues(func() ([]k8s.ObjectMeta, error) {
+		return d.listMeta(ctx, k8s.Secrets, podSelector(selector))
+	})
 	for _, pod := range list.Items {
 		if leave != nil && leave(Placement{ID: pod.Name, Node: pod.Spec.NodeName, Labels: placementLabels(pod)}) {
 			continue
@@ -779,38 +799,56 @@ func (d *Kubernetes) Reap(ctx context.Context, selector map[string]string, leave
 		}
 		finished := finishedAt(pod)
 		if exit.Code == 0 || finished.IsZero() || time.Since(finished) >= keptFor(pod) {
-			_ = d.deletePod(ctx, pod.Name, 0)
+			if err := d.deletePod(ctx, pod.Name, 0); err != nil {
+				errs = append(errs, err)
+			}
+			continue
+		}
+		if err := d.deleteSecretsOf(ctx, pod, secrets); err != nil {
+			errs = append(errs, fmt.Errorf("removing Secrets of pod %s: %w", pod.Name, err))
 		}
 	}
 	for _, res := range []k8s.Resource{k8s.Secrets, k8s.ServiceAccounts} {
-		var objs struct {
-			Items []struct {
-				Metadata k8s.ObjectMeta `json:"metadata"`
-			} `json:"items"`
+		var objs []k8s.ObjectMeta
+		var err error
+		if res == k8s.Secrets {
+			objs, err = secrets()
+		} else {
+			objs, err = d.listMeta(ctx, res, podSelector(selector))
 		}
-		if err := d.Client.List(ctx, res, d.Namespace, podSelector(selector), &objs); err != nil {
-			return err
+		if err != nil {
+			return errors.Join(append(errs, err)...)
 		}
-		for _, o := range objs.Items {
-			created, err := time.Parse(time.RFC3339, o.Metadata.CreationTimestamp)
-			if len(o.Metadata.OwnerReferences) > 0 || err != nil || time.Since(created) < unownedSweepAfter {
+		for _, o := range objs {
+			created, err := time.Parse(time.RFC3339, o.CreationTimestamp)
+			if len(o.OwnerReferences) > 0 || err != nil || time.Since(created) < unownedSweepAfter {
 				continue
 			}
-			_ = d.Client.Delete(ctx, res, d.Namespace, o.Metadata.Name, 0)
+			if err := d.Client.Delete(ctx, res, d.Namespace, o.Name, 0); err != nil && !errors.Is(err, k8s.ErrNotFound) {
+				errs = append(errs, err)
+			}
 		}
 	}
-	return nil
+	return errors.Join(errs...)
+}
+
+// isTerminal reports whether the node has confirmed that the pod ended.
+func isTerminal(p k8s.Pod) bool {
+	return p.Status.Phase == "Failed" || p.Status.Phase == "Succeeded"
 }
 
 func finishedAt(p k8s.Pod) time.Time {
-	for _, cs := range p.Status.ContainerStatuses {
-		if cs.State.Terminated != nil {
-			if t, err := time.Parse(time.RFC3339, cs.State.Terminated.FinishedAt); err == nil {
-				return t
+	// An init container can finish while the executor's image is still being pulled.
+	terminal := isTerminal(p)
+	var finished time.Time
+	for _, cs := range slices.Concat(p.Status.InitContainerStatuses, p.Status.ContainerStatuses) {
+		if cs.State.Terminated != nil && (terminal || cs.Name == "executor") {
+			if t, err := time.Parse(time.RFC3339, cs.State.Terminated.FinishedAt); err == nil && t.After(finished) {
+				finished = t
 			}
 		}
 	}
-	return time.Time{}
+	return finished
 }
 
 // podSelector maps the driver's label selector onto the pod's labels.
@@ -835,8 +873,10 @@ func (d *Kubernetes) List(ctx context.Context, selector map[string]string) ([]Pl
 		if job := selector[LabelJob]; job != "" && pod.Annotations[k8s.AnnotationJobID] != job {
 			continue
 		}
-		_, ended := exitOf(pod, d.placementTimeout())
-		out = append(out, Placement{ID: pod.Name, Node: pod.Spec.NodeName, Labels: placementLabels(pod), Ended: ended, pull: new(pullObservation)})
+		exit, ended := exitOf(pod, d.placementTimeout())
+		// A pod that is being deleted starts nothing more.
+		canStart := ended && !exit.Confirmed && !isTerminal(pod) && pod.DeletionTimestamp == ""
+		out = append(out, Placement{ID: pod.Name, Node: pod.Spec.NodeName, Labels: placementLabels(pod), Ended: ended, CanStart: canStart, pull: new(pullObservation)})
 	}
 	return out, nil
 }

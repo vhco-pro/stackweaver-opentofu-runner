@@ -538,7 +538,9 @@ func (d *Container) injectExecutor(ctx context.Context, req Request, source, pat
 		},
 	})
 	if err != nil {
-		_ = e.removeVolume(ctx, vol)
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), stepRemoval)
+		defer cancel()
+		_ = e.removeVolume(cleanup, vol)
 		return "", fmt.Errorf("creating the stackweaver-executor copy: %w", err)
 	}
 	code, err := 0, e.start(ctx, id)
@@ -953,7 +955,9 @@ func (d *Container) removeContainer(ctx context.Context, id string, labels map[s
 		return err
 	}
 	if vol := labels[labelExecutorVolume]; vol != "" {
-		_ = e.removeVolume(ctx, vol)
+		if err := e.removeVolume(ctx, vol); err != nil && !isNotFound(err) {
+			return fmt.Errorf("removing job volume %s: %w", vol, err)
+		}
 	}
 	return nil
 }
@@ -976,6 +980,7 @@ func (d *Container) Reap(ctx context.Context, selector map[string]string, leave 
 	if err != nil {
 		return err
 	}
+	var errs []error
 	running := false
 	for _, c := range all {
 		if c.State == "running" || c.State == "restarting" || c.State == "created" && time.Since(time.Unix(c.Created, 0)) < unstartedAfter {
@@ -994,13 +999,17 @@ func (d *Container) Reap(ctx context.Context, selector map[string]string, leave 
 			continue
 		}
 		if time.Since(st.State.FinishedAt) >= keepFailedFor(c.Labels) {
-			_ = d.removeContainer(ctx, c.ID, c.Labels)
+			if err := d.removeContainer(ctx, c.ID, c.Labels); err != nil {
+				errs = append(errs, fmt.Errorf("removing container %s: %w", c.ID, err))
+			}
 		}
 	}
 	if running {
-		return d.restoreFirewall(ctx)
+		if err := d.restoreFirewall(ctx); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // List returns the job containers carrying every label in selector.

@@ -344,6 +344,43 @@ func TestLostPeerSweepRemovesObjectsOfAPeerWithoutPods(t *testing.T) {
 	}
 }
 
+// A pod whose image pull timed out when it was listed can still start: the pull may recover before
+// the sweep reads it again. It is stopped with the kill grace, whatever the second read says.
+func TestLostPeerSweepStopsATimedOutPullThatCanStillStart(t *testing.T) {
+	pulling := func(reason string) map[string]any {
+		p := peerPod("run-orphan", map[string]any{"waiting": map[string]any{"reason": reason}}, "Pending")
+		p["spec"] = map[string]any{"nodeName": "node-1"}
+		p["status"].(map[string]any)["conditions"] = []any{map[string]any{
+			"type": "PodScheduled", "status": "True", "lastTransitionTime": time.Now().Add(-10 * time.Minute).UTC().Format(time.RFC3339),
+		}}
+		return p
+	}
+	for name, second := range map[string]string{
+		"still failing": "ImagePullBackOff",
+		"recovered":     "ContainerCreating",
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, d := newLostPeerCluster(t)
+			d.PlacementTimeout = time.Minute
+			c.set(pulling("ImagePullBackOff"))
+			l := New(Config{ServerURL: "http://api.invalid", RegistrationToken: "launcher-token"}, d)
+			peers := []string{"runner-old"}
+			l.lostPeers.Store(&peers)
+			l.listOrphans(t.Context())
+			listed := l.listed.Swap(nil)
+			if listed == nil || len(listed.placed) != 1 || !listed.placed[0].Ended {
+				t.Fatalf("listed = %+v, want the timed-out placement marked ended", listed)
+			}
+			c.set(pulling(second))
+			l.confirmOrphans(listed, peers)
+			l.reapOrphans(t.Context(), d, <-l.orphans)
+			if got := c.graces("sw-job-run-orphan-1"); !slices.Equal(got, []int{60}) {
+				t.Errorf("deleted with graces %v, want one stop with 60s", got)
+			}
+		})
+	}
+}
+
 // Of two listed peers, only the one the answer still names has its placements and objects taken.
 func TestLostPeerSweepTakesOnlyTheConfirmedPeer(t *testing.T) {
 	c, d := newLostPeerCluster(t)

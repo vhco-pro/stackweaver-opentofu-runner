@@ -4,12 +4,14 @@ package driver
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,6 +33,8 @@ type fakeKube struct {
 	beforeDelete func(path string)
 	// failPatch answers a PATCH with a server error when it returns true.
 	failPatch func(path string) bool
+	// denyDelete answers a DELETE with a permission error when it returns true.
+	denyDelete func(path string) bool
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -131,6 +135,11 @@ func (f *fakeKube) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case http.MethodDelete:
 		if _, ok := f.objects[p]; !ok {
 			http.NotFound(w, r)
+			return
+		}
+		if f.denyDelete != nil && f.denyDelete(p) {
+			w.WriteHeader(http.StatusForbidden)
+			writeJSON(w, map[string]any{"kind": "Status", "reason": "Forbidden", "code": http.StatusForbidden})
 			return
 		}
 		if f.beforeDelete != nil {
@@ -278,6 +287,182 @@ func TestKubernetesKeepsAFailedPodThenReapsIt(t *testing.T) {
 	_ = d.Reap(t.Context(), map[string]string{LabelRunner: "runner-1"}, nil)
 	if f.get("/api/v1/namespaces/jobs/pods/"+p.ID) != nil {
 		t.Error("the kept pod outlived its window")
+	}
+}
+
+func TestKubernetesKeepsAPodWhoseInitContainerFailed(t *testing.T) {
+	f, d := newKubeDriver(t)
+	req := kubeRequest()
+	req.Image = "registry.example/tofu:1"
+	req.PullAuth = &RegistryAuth{Registry: "registry.example", Username: "robot", Password: "test-password"}
+	req.KeepFailedFor = time.Hour
+	p, err := d.Place(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/v1/namespaces/jobs/pods/" + p.ID
+	finishInit := func(age time.Duration) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.objects[path]["status"] = map[string]any{
+			"phase": "Failed",
+			"initContainerStatuses": []any{map[string]any{
+				"name": "inject-executor",
+				"state": map[string]any{"terminated": map[string]any{
+					"exitCode": 1, "finishedAt": time.Now().Add(-age).UTC().Format(time.RFC3339),
+				}},
+			}},
+		}
+	}
+	finishInit(time.Minute)
+	secrets := []string{"/api/v1/namespaces/jobs/secrets/" + p.ID, "/api/v1/namespaces/jobs/secrets/" + p.ID + "-pull"}
+	for _, secret := range secrets {
+		if f.get(secret) == nil {
+			t.Fatalf("placement did not create %s", secret)
+		}
+	}
+	selector := map[string]string{LabelRunner: "runner-1"}
+	if err := d.Reap(t.Context(), selector, nil); err != nil {
+		t.Fatal(err)
+	}
+	if f.get(path) == nil {
+		t.Fatal("reaped a pod inside the keep window after its init container failed")
+	}
+	for _, secret := range secrets {
+		if f.get(secret) != nil {
+			t.Errorf("the sweep left %s on a retained failed pod", secret)
+		}
+	}
+	finishInit(2 * time.Hour)
+	if err := d.Reap(t.Context(), selector, nil); err != nil {
+		t.Fatal(err)
+	}
+	if f.get(path) != nil {
+		t.Error("the failed pod outlived its keep window")
+	}
+}
+
+// The sweep reads the job Secrets once, however many failed pods it keeps.
+func TestKubernetesReapListsSecretsOnceForRetainedPods(t *testing.T) {
+	f, d := newKubeDriver(t)
+	req := kubeRequest()
+	req.KeepFailedFor = time.Hour
+	var secrets []string
+	for _, job := range []string{"run-one", "run-two", "run-three"} {
+		req.JobID = job
+		p, err := d.Place(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.finish(p.ID, 1, time.Minute)
+		secrets = append(secrets, "/api/v1/namespaces/jobs/secrets/"+p.ID)
+	}
+	var lists atomic.Int32
+	base := d.Client.HTTP.Transport
+	d.Client.HTTP.Transport = kubeRoundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/secrets") {
+			lists.Add(1)
+		}
+		return base.RoundTrip(r)
+	})
+	if err := d.Reap(t.Context(), map[string]string{LabelRunner: "runner-1"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if n := lists.Load(); n != 1 {
+		t.Errorf("the sweep listed the Secrets %d times, want once", n)
+	}
+	for _, secret := range secrets {
+		if f.get(secret) != nil {
+			t.Errorf("the sweep left %s on a retained failed pod", secret)
+		}
+	}
+}
+
+func TestKubernetesReapsTimedOutImagePullAfterSuccessfulInit(t *testing.T) {
+	f, d := newKubeDriver(t)
+	d.PlacementTimeout = time.Minute
+	req := kubeRequest()
+	req.Image = "registry.example/tofu:1"
+	req.KeepFailedFor = time.Hour
+	p, err := d.Place(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/v1/namespaces/jobs/pods/" + p.ID
+	f.mu.Lock()
+	f.objects[path]["spec"].(map[string]any)["nodeName"] = "node-1"
+	f.objects[path]["status"] = map[string]any{
+		"phase": "Pending",
+		"conditions": []k8s.PodCondition{
+			{Type: "PodScheduled", Status: "True", LastTransitionTime: time.Now().Add(-10 * time.Minute).UTC().Format(time.RFC3339)},
+			{Type: "Initialized", Status: "True"},
+		},
+		"initContainerStatuses": []k8s.ContainerStatus{{
+			Name: "inject-executor",
+			State: k8s.ContainerState{Terminated: &k8s.TerminatedState{
+				ExitCode: 0, FinishedAt: time.Now().Add(-5 * time.Minute).UTC().Format(time.RFC3339),
+			}},
+		}},
+		"containerStatuses": []k8s.ContainerStatus{{
+			Name: "executor", State: k8s.ContainerState{Waiting: &k8s.WaitingContainer{Reason: "ImagePullBackOff"}},
+		}},
+	}
+	f.mu.Unlock()
+	selector := map[string]string{LabelRunner: "runner-1"}
+	listed, err := d.List(t.Context(), selector)
+	if err != nil || len(listed) != 1 || listed[0].ID != p.ID || !listed[0].Ended {
+		t.Fatalf("List = %+v, %v, want the timed-out placement marked ended", listed, err)
+	}
+	if err := d.Reap(t.Context(), selector, nil); err != nil {
+		t.Fatal(err)
+	}
+	if f.get(path) != nil {
+		t.Error("the sweep kept a pending pod after its executor image pull timed out")
+	}
+}
+
+func TestKubernetesReapReportsRefusedRemovalsAndContinues(t *testing.T) {
+	f, d := newKubeDriver(t)
+	req := kubeRequest()
+	blocked, err := d.Place(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.JobID = "run-removable"
+	removable, err := d.Place(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.JobID = "run-retained"
+	req.KeepFailedFor = time.Hour
+	retained, err := d.Place(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.finish(blocked.ID, 0, time.Minute)
+	f.finish(removable.ID, 0, time.Minute)
+	f.finish(retained.ID, 1, time.Minute)
+	const namespace = "/api/v1/namespaces/jobs"
+	const account = namespace + "/serviceaccounts/abandoned-account"
+	retainedSecret := namespace + "/secrets/" + retained.ID
+	f.put(account, map[string]any{"metadata": map[string]any{
+		"name": "abandoned-account", "creationTimestamp": time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+		"labels": map[string]any{k8s.LabelManagedBy: k8s.ManagedByLauncher, k8s.LabelRole: k8s.RoleJob, k8s.LabelRunner: "runner-1"},
+	}})
+	f.mu.Lock()
+	f.denyDelete = func(path string) bool {
+		return path == namespace+"/pods/"+blocked.ID || path == account || path == retainedSecret
+	}
+	f.mu.Unlock()
+	err = d.Reap(t.Context(), map[string]string{LabelRunner: "runner-1"}, nil)
+	if f.get(namespace+"/pods/"+removable.ID) != nil {
+		t.Error("the sweep did not remove the other ended pod")
+	}
+	var refusal *k8s.StatusError
+	if !errors.As(err, &refusal) || refusal.Code != http.StatusForbidden ||
+		!strings.Contains(err.Error(), blocked.ID) || !strings.Contains(err.Error(), "abandoned-account") ||
+		!strings.Contains(err.Error(), "secrets jobs/"+retained.ID) {
+		t.Errorf("Reap = %v, want the cluster's refusals naming the pod, service account and retained pod's Secret", err)
 	}
 }
 
@@ -526,3 +711,7 @@ func TestKubernetesPlaceAsksForNoUserWhereTheClusterAssignsOne(t *testing.T) {
 		t.Errorf("init containers = %+v, want the user entry in the job image", inits)
 	}
 }
+
+type kubeRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f kubeRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

@@ -49,7 +49,7 @@ func (f *leftoverEngine) start(t *testing.T) *Container {
 			// It started since it was inspected, and has ended by the next look.
 			f.status, f.exit = "exited", 4
 			w.WriteHeader(http.StatusConflict)
-		case r.Method == http.MethodDelete && strings.Contains(path, "/volumes/") && !slices.Contains(f.deleted, "/containers/c1"):
+		case r.Method == http.MethodDelete && strings.Contains(path, "/volumes/") && len(f.created) > 0 && !slices.Contains(f.deleted, "/containers/c1"):
 			// A volume that a container still names cannot be removed.
 			w.WriteHeader(http.StatusConflict)
 		case r.Method == http.MethodDelete:
@@ -117,6 +117,55 @@ func TestContainerFailedPlacementLeavesNoVolume(t *testing.T) {
 				t.Errorf("the executor copy's labels are %v, want its role, so that a sweep finds it", f.created[0].Labels)
 			}
 		})
+	}
+}
+
+func TestContainerCanceledBeforeExecutorCopyLeavesNoVolume(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f := &leftoverEngine{refuse: func(r *http.Request, _ int) bool {
+		if strings.HasSuffix(r.URL.Path, "/containers/create") {
+			// The volume already exists, but the engine has not created the copy container.
+			cancel()
+			return true
+		}
+		return false
+	}}
+	d := f.start(t)
+	req := Request{JobID: "run-1", Attempt: 1, Kind: "tofu", Image: "custom:1"}
+	if _, err := d.Place(ctx, req); err == nil || ctx.Err() == nil {
+		t.Fatalf("Place = %v, context = %v, want the copy creation canceled", err, ctx.Err())
+	}
+	if vol := "/volumes/" + containerName(req) + "-executor"; !f.removed(vol) {
+		t.Errorf("the canceled placement left its executor volume %s", vol)
+	}
+}
+
+func TestContainerReapReportsRefusedRemovalAndContinues(t *testing.T) {
+	f := &leftoverEngine{
+		listed: `[
+			{"Id":"blocked","State":"exited","Labels":{"sh.stackweaver.managed":"true"}},
+			{"Id":"with-volume","State":"exited","Labels":{"sh.stackweaver.managed":"true","sh.stackweaver.executor-volume":"job-executor"}},
+			{"Id":"removable","State":"exited","Labels":{"sh.stackweaver.managed":"true"}}
+		]`,
+		refuse: func(r *http.Request, _ int) bool {
+			return r.Method == http.MethodDelete &&
+				(strings.HasSuffix(r.URL.Path, "/containers/blocked") || strings.HasSuffix(r.URL.Path, "/volumes/job-executor"))
+		},
+	}
+	err := f.start(t).Reap(t.Context(), nil, nil)
+	if !f.removed("/containers/removable") {
+		t.Error("the sweep did not remove the other ended container")
+	}
+	if !f.removed("/containers/with-volume") {
+		t.Error("the engine did not remove the container whose volume deletion was refused")
+	}
+	var refusal *APIError
+	if !errors.As(err, &refusal) || !strings.Contains(err.Error(), "blocked") {
+		t.Errorf("Reap = %v, want the engine's refusal naming the blocked container", err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "removing job volume job-executor") {
+		t.Errorf("Reap = %v, want the engine's refusal naming the executor volume", err)
 	}
 }
 
@@ -278,8 +327,9 @@ func TestKubernetesSecretsOfAnotherPodStay(t *testing.T) {
 	}
 	earlier := running
 	earlier.UID, earlier.Status.Phase = "another-uid", "Failed"
+	all := func() ([]k8s.ObjectMeta, error) { return d.listMeta(t.Context(), k8s.Secrets, podSelector(nil)) }
 	for name, pod := range map[string]k8s.Pod{"another pod": earlier, "a pod that has not ended": running} {
-		if err := d.deleteSecretsOf(t.Context(), pod); err != nil || secrets() != before {
+		if err := d.deleteSecretsOf(t.Context(), pod, all); err != nil || secrets() != before {
 			t.Errorf("%s: %d Secrets left of %d (%v)", name, secrets(), before, err)
 		}
 	}
