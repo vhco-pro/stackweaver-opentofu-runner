@@ -43,6 +43,10 @@ type Options struct {
 	StatusInterval time.Duration
 	// Askpass is the binary git runs as its askpass helper; empty means this executable.
 	Askpass string
+	// Infracost is the pricing program of a cost estimate; empty means the job image's.
+	Infracost string
+	// CostEstimateTimeout is the time a cost estimate has; zero means five minutes.
+	CostEstimateTimeout time.Duration
 }
 
 // Result is the outcome of a work item.
@@ -145,7 +149,11 @@ func run(ctx context.Context, c *executor.Client, jobID string, arts *runnercont
 		},
 	}
 
-	err = runKind(jobCtx, c, jobID, arts, cl, workDir, secrets, mask, env, own, out, result)
+	if arts.Kind == runnercontract.WorkItemKindCostEstimate {
+		err = runCostEstimate(jobCtx, arts, workDir, opts.Infracost, opts.CostEstimateTimeout, own, out, result)
+	} else {
+		err = runKind(jobCtx, c, jobID, arts, cl, workDir, secrets, mask, env, own, out, result)
+	}
 	if cause := context.Cause(jobCtx); errors.Is(cause, executor.ErrJobStopped) || ctx.Err() != nil {
 		if c.Interrupted(ctx, jobID, cause) {
 			return failed(executor.ErrInterrupted)

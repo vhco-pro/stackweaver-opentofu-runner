@@ -60,6 +60,10 @@ ARG TOFU_VERSION=1.13.14
 # Trivy scans each plan's JSON for workspaces with plan security scanning (Trivy is the default
 # scanner). The launcher copies it beside the executor for custom run images.
 ARG TRIVY_VERSION=0.77.0
+# Infracost prices a plan's resources for cost estimates (cost-estimates.md, D2). The 0.10 line is a single
+# program that takes the price server's address from the environment; version 2 loads plugins at run time and is
+# not used. scripts/cost-accuracy/weekly.sh reads this pin to check the amounts before each update.
+ARG INFRACOST_VERSION=0.10.54
 
 # Install runtime dependencies, then remove build-only tools
 # Install OpenTofu, verifying the archive against the release's published SHA256SUMS before
@@ -97,9 +101,22 @@ RUN apk add --no-cache git openssh-client ca-certificates wget unzip iptables ip
     chmod 0555 /usr/local/libexec/stackweaver/trivy && \
     ln -s /usr/local/libexec/stackweaver/trivy /usr/local/bin/trivy && \
     rm -f /tmp/trivy.tgz /tmp/trivy.sums && \
+    INFRACOST_ARCH=$(case ${TARGETARCH:-amd64} in arm64) echo "arm64" ;; *) echo "amd64" ;; esac) && \
+    INFRACOST_BASE="https://github.com/infracost/infracost/releases/download/v${INFRACOST_VERSION}" && \
+    INFRACOST_TGZ="infracost-linux-${INFRACOST_ARCH}.tar.gz" && \
+    wget -q "${INFRACOST_BASE}/${INFRACOST_TGZ}" -O /tmp/infracost.tgz && \
+    wget -q "${INFRACOST_BASE}/${INFRACOST_TGZ}.sha256" -O /tmp/infracost.sum && \
+    echo "$(cut -d' ' -f1 /tmp/infracost.sum)  /tmp/infracost.tgz" | sha256sum -c - && \
+    tar -xzf /tmp/infracost.tgz -C /usr/local/libexec/stackweaver "infracost-linux-${INFRACOST_ARCH}" && \
+    mv "/usr/local/libexec/stackweaver/infracost-linux-${INFRACOST_ARCH}" /usr/local/libexec/stackweaver/infracost && \
+    chown root:root /usr/local/libexec/stackweaver/infracost && \
+    chmod 0555 /usr/local/libexec/stackweaver/infracost && \
+    ln -s /usr/local/libexec/stackweaver/infracost /usr/local/bin/infracost && \
+    rm -f /tmp/infracost.tgz /tmp/infracost.sum && \
     apk del wget unzip && \
     tofu version && \
-    trivy --version
+    trivy --version && \
+    INFRACOST_SKIP_UPDATE_CHECK=true infracost --version
 
 # Create non-root user with UID 1001 to match ansible runner. The UID, not the name, is what
 # matters for the shared workspaces volume - it stayed 1001 across the iac -> stackweaver rename.
