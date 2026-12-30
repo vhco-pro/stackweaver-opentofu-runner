@@ -414,6 +414,16 @@ func terminalRefusal(err error) bool {
 	return false
 }
 
+func claimStale(err error) bool {
+	status, ok := errors.AsType[*StatusError](err)
+	return ok && (status.Code == http.StatusForbidden || status.Code == http.StatusConflict) && status.ErrorCode == runnercontract.ErrorCodeJobClaimStale
+}
+
+func jobTokenRefused(err error) bool {
+	status, ok := errors.AsType[*StatusError](err)
+	return ok && status.Code == http.StatusConflict && status.ErrorCode == runnercontract.ErrorCodeJobTokenRefused
+}
+
 // jobAdmitted reports a failed-start refusal for an attempt the API already admitted, which the
 // launcher must report with the attempt's job token instead of its launcher key (#1276, D2).
 func jobAdmitted(err error) bool {

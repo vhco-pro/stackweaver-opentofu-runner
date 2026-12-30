@@ -77,6 +77,32 @@ type flakyAPI struct {
 	srv    *httptest.Server
 }
 
+func TestOpenTofuDiagnosticsReplayAtTheSameOffset(t *testing.T) {
+	fastRetry(t)
+	api := newFlakyAPI(t, http.StatusServiceUnavailable)
+	client := NewClient(api.srv.URL, "job-token", "runner-1")
+	for _, line := range []string{"preflight\n", "diagnostic\n"} {
+		if err := client.Output(t.Context(), "run-1", runnercontract.JobOutputRequest{Stream: "apply", Output: line}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	want := []int64{0, 0, int64(len("preflight\n"))}
+	if len(api.bodies) != len(want) {
+		t.Fatalf("got %d output requests, want %d", len(api.bodies), len(want))
+	}
+	for i, body := range api.bodies {
+		var req struct{ Offset *int64 }
+		if err := json.Unmarshal([]byte(body), &req); err != nil {
+			t.Fatal(err)
+		}
+		if req.Offset == nil || *req.Offset != want[i] {
+			t.Errorf("output request %d has body %s, want offset %d", i+1, body, want[i])
+		}
+	}
+}
+
 func newFlakyAPI(t *testing.T, first ...int) *flakyAPI {
 	t.Helper()
 	f := &flakyAPI{first: first}

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,9 +21,10 @@ import (
 )
 
 type admissionSupervisor struct {
-	request runnercontract.MutationAdmissionRequest
-	started bool
-	warning string
+	request  runnercontract.MutationAdmissionRequest
+	started  bool
+	warning  string
+	retained *RetainedMutationState
 }
 
 func (s *admissionSupervisor) Prepare(context.Context, Job, *runnercontract.TofuArtifacts, FetchMutationArtifact) (PreparedMutation, error) {
@@ -35,30 +37,47 @@ func (s *admissionSupervisor) AdmissionRequest() runnercontract.MutationAdmissio
 
 func (s *admissionSupervisor) Execute(_ context.Context, _ runnercontract.MutationAdmissionReceipt) (Result, *RetainedMutationState) {
 	s.started = true
+	if s.retained != nil {
+		return Result{Status: "completed"}, s.retained
+	}
 	return Result{Status: "failed", warning: s.warning}, nil
 }
 
 func TestGuardedMutationStartsOnlyAfterExactAcknowledgement(t *testing.T) {
 	job := Job{ID: "run-test", RunType: "apply-destroy"}
-	deadline := time.Now().UTC().Truncate(time.Microsecond).Add(time.Minute)
-	state := runnercontract.PlanStateDescriptor{Generation: 3}
-	profile := runnercontract.PublicationProfile{Name: runnercontract.PublicationStandard, Qualification: "fixture"}
-	proof := runnercontract.MutationPreparation{
-		RunID: job.ID, RunType: job.RunType, Attempt: 2, State: state,
-		PlanSHA256: strings.Repeat("a", 64), InvocationSHA256: strings.Repeat("b", 64),
-		ExecutionDeadline: deadline, ReportDeadline: deadline.Add(time.Minute),
-		PublicationProfile: profile.Name, PublicationQualification: profile.Qualification,
-	}
-	raw, err := json.Marshal(proof)
-	if err != nil {
-		t.Fatal(err)
-	}
-	digest := sha256.Sum256(raw)
-	for _, mode := range []string{"exact", "refused", "truncated", "wrong preparation", "changed deadline", "changed qualification", "old API", "unrequested variable"} {
+	for _, mode := range []string{"exact", "refused", "truncated", "wrong preparation", "changed deadline", "changed qualification", "old API", "unrequested variable", "log outage"} {
 		t.Run(mode, func(t *testing.T) {
+			deadline := time.Now().UTC().Truncate(time.Microsecond).Add(time.Minute)
+			reportDeadline := deadline.Add(time.Minute)
+			if mode == "log outage" {
+				deadline = time.Now().Add(2 * time.Second)
+				reportDeadline = deadline.Add(time.Second)
+			}
+			state := runnercontract.PlanStateDescriptor{Generation: 3}
+			profile := runnercontract.PublicationProfile{Name: runnercontract.PublicationStandard, Qualification: "fixture"}
+			proof := runnercontract.MutationPreparation{
+				RunID: job.ID, RunType: job.RunType, Attempt: 2, State: state,
+				PlanSHA256: strings.Repeat("a", 64), InvocationSHA256: strings.Repeat("b", 64),
+				ExecutionDeadline: deadline, ReportDeadline: reportDeadline,
+				PublicationProfile: profile.Name, PublicationQualification: profile.Qualification,
+			}
+			raw, err := json.Marshal(proof)
+			if err != nil {
+				t.Fatal(err)
+			}
+			digest := sha256.Sum256(raw)
 			guard := &admissionSupervisor{request: runnercontract.MutationAdmissionRequest{Preparation: raw}}
 			var attempts atomic.Int32
 			var headers atomic.Int32
+			var completeInTime, stateStored atomic.Bool
+			if mode == "log outage" {
+				guard.retained = &RetainedMutationState{
+					Bytes: []byte(newerState),
+					Checkpoint: runnercontract.SignedStateCheckpoint{
+						Evidence: []byte("fixture checkpoint"), Signature: []byte("fixture signature"),
+					},
+				}
+			}
 			const refusal = `Variable "CLOUD_TOKEN" cannot be opened. Ask your administrator to check ENCRYPTION_KEY.`
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
@@ -105,7 +124,27 @@ func TestGuardedMutationStartsOnlyAfterExactAcknowledgement(t *testing.T) {
 						}
 						_ = json.NewEncoder(w).Encode(runnercontract.MutationAdmissionResponse{Meta: receipt})
 					}
+				case strings.HasSuffix(r.URL.Path, "/state"):
+					state, err := io.ReadAll(r.Body)
+					if mode != "log outage" || err != nil || string(state) != newerState || r.Header.Get(runnercontract.StateCheckpointHeader) == "" {
+						t.Errorf("checkpointed state = %q (%v)", state, err)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					stateStored.Store(true)
+					digest := sha256.Sum256(state)
+					_ = json.NewEncoder(w).Encode(map[string]any{"meta": runnercontract.StatePublicationReceipt{
+						PublicationID: uuid.NewString(), VersionID: "state-1", Version: 1,
+						SizeBytes: int64(len(state)), SHA256: hex.EncodeToString(digest[:]),
+					}})
 				case strings.HasSuffix(r.URL.Path, "/complete"):
+					if mode == "log outage" {
+						var report runnercontract.JobCompleteRequest
+						if err := json.NewDecoder(r.Body).Decode(&report); err != nil || report.Status != "completed" || !stateStored.Load() {
+							t.Errorf("completion = %q, checkpoint uploaded = %v (%v)", report.Status, stateStored.Load(), err)
+						}
+					}
+					completeInTime.Store(time.Now().Before(reportDeadline))
 					if mode == "refused" {
 						var report runnercontract.JobCompleteRequest
 						if err := json.NewDecoder(r.Body).Decode(&report); err != nil || report.Status != "failed" || !strings.Contains(report.ErrorMessage, refusal) {
@@ -119,6 +158,13 @@ func TestGuardedMutationStartsOnlyAfterExactAcknowledgement(t *testing.T) {
 						t.Errorf("unexpected apply output for %s: %+v (%v)", mode, req, err)
 					}
 					headers.Add(1)
+					if mode == "log outage" {
+						if !stateStored.Load() {
+							t.Error("public output preceded state upload")
+						}
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
 					w.WriteHeader(http.StatusOK)
 				default:
 					t.Errorf("unexpected request %q", r.URL.Path)
@@ -127,10 +173,14 @@ func TestGuardedMutationStartsOnlyAfterExactAcknowledgement(t *testing.T) {
 			}))
 			defer server.Close()
 			result := Execute(t.Context(), executor.NewClient(server.URL, "test-reporter", ""), job, Options{MutationSupervisor: guard})
-			if guard.started != (mode == "exact") {
+			if guard.started != (mode == "exact" || mode == "log outage") {
 				t.Fatalf("provider mutation start = %v, result %s (%v)", guard.started, result.Status, result.Err)
 			}
-			if got := headers.Load(); got > 1 || (got == 1) != guard.started {
+			if mode == "log outage" {
+				if result.Status != "completed" || headers.Load() == 0 || !stateStored.Load() || !completeInTime.Load() {
+					t.Errorf("guarded apply did not report completion within its deadline after %d refused output requests", headers.Load())
+				}
+			} else if got := headers.Load(); got > 1 || (got == 1) != guard.started {
 				t.Errorf("got %d apply headers with mutation started = %v", got, guard.started)
 			}
 			want := int32(1)

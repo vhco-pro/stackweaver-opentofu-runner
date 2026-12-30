@@ -76,6 +76,48 @@ type cfgRun struct {
 	reported string
 }
 
+func TestEngine_LaunchSelectorsStartingWithADash(t *testing.T) {
+	const playbook = `- hosts: all
+  gather_facts: false
+  tasks:
+    - name: Preflight
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }}"
+      tags: ['-preflight']
+    - name: Main
+      ansible.builtin.debug:
+        msg: main
+`
+	for _, tc := range []struct {
+		field, value string
+		preflight    bool
+		main         bool
+	}{
+		{field: "limit", value: "-canary", preflight: true, main: true},
+		{field: "tags", value: "-preflight", preflight: true},
+		{field: "skip_tags", value: "-preflight", main: true},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			run := runCfgJob(t, nestedPlaybookJob(t, map[string]any{
+				"job_config":        map[string]string{tc.field: tc.value},
+				"inventory_content": `{"all":{"hosts":{"-canary":{"ansible_connection":"local"},"other":{"ansible_connection":"local"}}}}`,
+			}, map[string]string{"playbooks/x/site.yml": playbook}))
+			if run.result.Status != "completed" {
+				t.Fatalf("result = %s: %s", run.result.Status, run.result.ErrorMessage)
+			}
+			if _, ran := run.tasks["Preflight"]; ran != tc.preflight {
+				t.Errorf("Preflight ran = %t, want %t", ran, tc.preflight)
+			}
+			if _, ran := run.tasks["Main"]; ran != tc.main {
+				t.Errorf("Main ran = %t, want %t", ran, tc.main)
+			}
+			if tc.field == "limit" && (run.tasks["Preflight"].Msg != "-canary" || strings.Contains(run.result.Recap, "other")) {
+				t.Errorf("the job ran outside -canary: %s", run.reported)
+			}
+		})
+	}
+}
+
 func runCfgJob(t *testing.T, cp *fakeControlPlane) cfgRun {
 	t.Helper()
 	// ssh keeps a control socket under the job's home, whose path must stay under 108 bytes: a test's

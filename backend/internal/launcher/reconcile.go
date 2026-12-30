@@ -209,10 +209,10 @@ func (l *Launcher) recoverPlacement(ctx context.Context, s *supervised) {
 	if known && s.jobID != "" && l.recoverMutation(ctx, s, expected) {
 		return
 	}
-	watching, over := false, false
+	handled, over := false, false
 	recovery := ctx
 	defer func() {
-		if watching {
+		if handled {
 			return
 		}
 		confirmed, proven := l.removeRecovered(recovery, s.placement)
@@ -228,23 +228,21 @@ func (l *Launcher) recoverPlacement(ctx context.Context, s *supervised) {
 		}
 	}()
 	for ctx.Err() == nil {
-		status, err := l.client.Status(ctx, s.jobID)
+		status, statusErr := l.client.Status(ctx, s.jobID)
 		var response *StatusError
-		deleted := errors.As(err, &response) && response.Code == http.StatusNotFound && response.ErrorCode == runnercontract.ErrorCodeJobDeleted
-		if deleted || err == nil && status == "canceled" {
+		hasResponse := errors.As(statusErr, &response)
+		deleted := hasResponse && response.Code == http.StatusNotFound && response.ErrorCode == runnercontract.ErrorCodeJobDeleted
+		if deleted || statusErr == nil && status == "canceled" {
 			s.placement.Canceled = true
 			return
 		}
-		if l.refusedAndEnded(ctx, s, err) {
-			return
-		}
-		if err != nil {
-			if !l.waitRecovery(ctx) {
+		// Status has no attempt identity. A bare 403 can be a reassignment, which only
+		// the bound token request can classify. It still cannot authorize supervision.
+		probe := hasResponse && response.Code == http.StatusForbidden && response.ErrorCode == ""
+		if !known || s.jobID == "" || statusErr != nil && !probe {
+			if l.refusedAndEnded(ctx, s, statusErr) {
 				return
 			}
-			continue
-		}
-		if !known || s.jobID == "" {
 			if !l.waitRecovery(ctx) {
 				return
 			}
@@ -278,6 +276,18 @@ func (l *Launcher) recoverPlacement(ctx context.Context, s *supervised) {
 		request := expected
 		request.Placed = true
 		token, err := l.client.JobToken(ctx, s.jobID, request)
+		stale := claimStale(err)
+		if stale || statusErr == nil && jobTokenRefused(err) {
+			handled = true
+			l.recoverRefusedPlacement(recovery, s, request, !stale)
+			return
+		}
+		if statusErr != nil {
+			if l.refusedAndEnded(ctx, s, statusErr) || !l.waitRecovery(ctx) {
+				return
+			}
+			continue
+		}
 		if terminalRefusal(err) {
 			over = true
 			if errors.As(err, &response) && response.ErrorCode == runnercontract.ErrorCodeJobDeleted {
@@ -325,12 +335,92 @@ func (l *Launcher) recoverPlacement(ctx context.Context, s *supervised) {
 			l.deliverFailure(ctx, s, reason)
 			return
 		}
-		watching = true
+		handled = true
 		l.client.logf("Re-attaching to job %s (%s)", s.jobID, s.placement.ID)
 		l.watch(ctx, s, time.Duration(token.TimeoutSeconds)*time.Second)
 		l.reportStop(recovery, s)
 		return
 	}
+}
+
+// recoverRefusedPlacement owns the stop and cleanup. Keep the reservation if the driver
+// cannot confirm the end. In particular, an unconfirmed apply must keep its workspace hold.
+func (l *Launcher) recoverRefusedPlacement(ctx context.Context, s *supervised, request runnercontract.JobTokenRequest, settle bool) {
+	for ctx.Err() == nil {
+		over, confirmed, proven := l.stopRecovered(ctx, s.placement)
+		if over {
+			if confirmed && (!settle || proven || request.Phase != "apply") {
+				l.finishRefusedPlacement(ctx, s, request, settle)
+				return
+			}
+			l.client.logf("The end of placement %s for job %s could not be confirmed", s.placement.ID, s.jobID)
+			<-ctx.Done()
+			break
+		}
+		if !l.waitRecovery(ctx) {
+			break
+		}
+	}
+	if !settle {
+		_ = l.kill(ctx, s.placement)
+		l.removeRecoveredPlacement(ctx, s.placement)
+		return
+	}
+	if request.Phase != "apply" {
+		stop, cancel := context.WithTimeout(context.WithoutCancel(ctx), l.cfg.killGrace()+driverAnswerTime)
+		_, confirmed, proven := l.stopRecovered(stop, s.placement)
+		cancel()
+		if confirmed && proven {
+			l.finishRefusedPlacement(ctx, s, request, true)
+		}
+	}
+}
+
+func (l *Launcher) finishRefusedPlacement(ctx context.Context, s *supervised, request runnercontract.JobTokenRequest, settle bool) {
+	if settle && !l.settleTokenRefusal(ctx, s, request) {
+		final, cancel := context.WithTimeout(context.WithoutCancel(ctx), driverAnswerTime)
+		defer cancel()
+		if !l.settleTokenRefusal(final, s, request) {
+			// Keep any remaining placement in the startup inventory for settlement.
+			return
+		}
+	}
+	l.removeRecoveredPlacement(ctx, s.placement)
+}
+
+// settleTokenRefusal asks the API to recheck the same refusal after the driver proves the
+// stop. If policy changed again and the API can issue a token, report the stop with that token.
+func (l *Launcher) settleTokenRefusal(ctx context.Context, s *supervised, request runnercontract.JobTokenRequest) bool {
+	const reason = "the launcher's job token was refused at reattachment and the placement was stopped"
+	request.Stopped = true
+	for ctx.Err() == nil {
+		token, err := l.client.JobToken(ctx, s.jobID, request)
+		switch {
+		case claimStale(err):
+			return true
+		case terminalRefusal(err):
+			// Cancellation, deletion or a timeout may have ended the job during the stop.
+			// Completion with the launcher key settles a stopped terminal claim if it is still held.
+			if s.tofuRun() || s.ansibleJob() {
+				s.token, s.stopped = "", true
+				l.deliverFailure(ctx, s, reason)
+			}
+			return ctx.Err() == nil
+		}
+		if response, ok := errors.AsType[*StatusError](err); ok && response.Code == http.StatusForbidden {
+			return true
+		}
+		if err == nil {
+			s.token, s.stopped = token.Token, true
+			l.deliverFailure(ctx, s, reason)
+			return ctx.Err() == nil
+		}
+		l.client.logf("Settling job %s after its placement stopped: %v", s.jobID, err)
+		if !l.waitRecovery(ctx) {
+			break
+		}
+	}
+	return false
 }
 
 // refusedAndEnded reports whether err is the API's refusal of a job this launcher may no longer claim and
@@ -357,7 +447,6 @@ func (l *Launcher) refusedAndEnded(ctx context.Context, s *supervised, err error
 // leaves the rest to its grace period. It reports whether the end was confirmed, which that of a pod on
 // a lost node is not, and whether it was proven (confirmsEnd).
 func (l *Launcher) removeRecovered(ctx context.Context, placement driver.Placement) (confirmed, proven bool) {
-	job := placement.Labels[driver.LabelJob]
 	for {
 		var over bool
 		if over, confirmed, proven = l.stopRecovered(ctx, placement); over {
@@ -368,10 +457,35 @@ func (l *Launcher) removeRecovered(ctx context.Context, placement driver.Placeme
 			break
 		}
 	}
-	if err := l.remove(ctx, placement); err != nil {
-		l.client.logf("Removing %s of job %s: %v", placement.ID, job, err)
-	}
+	l.removeRecoveredPlacement(ctx, placement)
 	return confirmed, proven
+}
+
+const recoveredCleanupWindow = 2 * time.Minute
+
+// removeRecoveredPlacement retries only removal once the stop loop is done. Allow the
+// last removal at hard drain, as for a placement stopped during ordinary shutdown.
+func (l *Launcher) removeRecoveredPlacement(ctx context.Context, placement driver.Placement) {
+	if ctx.Err() != nil {
+		if err := l.remove(ctx, placement); err != nil {
+			l.client.logf("Removing %s of job %s: %v", placement.ID, placement.Labels[driver.LabelJob], err)
+		}
+		return
+	}
+	cleanup, cancel := context.WithTimeout(ctx, recoveredCleanupWindow)
+	defer cancel()
+	for {
+		attempt, done := context.WithTimeout(cleanup, driverAnswerTime)
+		err := l.driver.Remove(attempt, placement)
+		done()
+		if err == nil || errors.Is(err, driver.ErrNotFound) {
+			return
+		}
+		l.client.logf("Removing %s of job %s: %v", placement.ID, placement.Labels[driver.LabelJob], err)
+		if !l.waitRecovery(cleanup) {
+			return
+		}
+	}
 }
 
 // driverAnswerTime is how long an engine or cluster gets to answer, beyond a stop's grace period.
@@ -396,9 +510,12 @@ func (l *Launcher) kill(ctx context.Context, placement driver.Placement) error {
 // and proven.
 func (l *Launcher) stopRecovered(ctx context.Context, placement driver.Placement) (over, confirmed, proven bool) {
 	var exit driver.Exit
-	err := l.kill(ctx, placement)
+	attempt, done := context.WithTimeout(ctx, l.cfg.killGrace()+driverAnswerTime)
+	err := l.driver.Kill(attempt, placement, l.cfg.killGrace())
+	done()
 	if err == nil || errors.Is(err, driver.ErrStopUnconfirmed) {
-		if exit, err = l.driver.Wait(ctx, placement); ctx.Err() != nil {
+		exit, err = l.driver.Wait(ctx, placement)
+		if ctx.Err() != nil && err != nil && !errors.Is(err, driver.ErrNotFound) {
 			return true, false, false
 		}
 	}

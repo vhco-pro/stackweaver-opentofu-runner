@@ -33,8 +33,8 @@ func (c *Client) settleMutationFailure(ctx context.Context, id string, evidence 
 	return c.call(ctx, http.MethodPost, "/api/v2/runner/jobs/"+id+"/settle-failure", c.token(), evidence, nil, 10*time.Second)
 }
 
-// recoverMutation reports whether this placement must stay on the guarded
-// recovery path. Only an authenticated no-hold answer permits legacy recovery.
+// recoverMutation handles guarded recovery or cleanup of a superseded attempt.
+// Only an authenticated no-hold answer permits legacy recovery.
 func (l *Launcher) recoverMutation(ctx context.Context, s *supervised, expected runnercontract.JobTokenRequest) bool {
 	if !l.mutationRecoveryEnabled.Load() || expected.Phase != "apply" {
 		return false
@@ -60,6 +60,12 @@ func (l *Launcher) recoverMutation(ctx context.Context, s *supervised, expected 
 					return true
 				}
 				l.watchRecoveredMutation(ctx, s, status, runtime)
+			}
+			return true
+		}
+		if claimStale(err) {
+			if s.placement.ID != "" {
+				l.recoverRefusedPlacement(ctx, s, expected, false)
 			}
 			return true
 		}

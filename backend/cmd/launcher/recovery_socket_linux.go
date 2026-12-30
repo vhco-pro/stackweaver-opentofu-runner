@@ -37,6 +37,8 @@ type recoveryCall struct {
 	RunType     string                                `json:"run_type,omitempty"`
 	Reporter    string                                `json:"reporter,omitempty"`
 	RunnerID    string                                `json:"runner_id,omitempty"`
+	Notices     executor.PreflightNotices             `json:"notices,omitzero"`
+	Placement   *runnercontract.Placement             `json:"placement,omitempty"`
 	Attempt     int                                   `json:"attempt,omitempty"`
 	PlacementID string                                `json:"placement_id,omitempty"`
 	HoldID      string                                `json:"hold_id,omitempty"`
@@ -87,8 +89,11 @@ func connectInstalledRecovery(path string) (recoveryExecutor, error) {
 	return socket, nil
 }
 
-func (s *recoverySocket) Execute(ctx context.Context, inv driver.Invocation) (int, error) {
-	info, err := s.call(ctx, "/execute", recoveryCall{JobID: inv.JobID, RunType: inv.RunType, Reporter: inv.Token, RunnerID: inv.RunnerID})
+func (s *recoverySocket) Execute(ctx context.Context, inv driver.Invocation, notices executor.PreflightNotices) (int, error) {
+	info, err := s.call(ctx, "/execute", recoveryCall{
+		JobID: inv.JobID, RunType: inv.RunType, Reporter: inv.Token, RunnerID: inv.RunnerID,
+		Notices: notices, Placement: inv.Placement,
+	})
 	if err != nil {
 		return executor.ExitUnreported, err
 	}
@@ -229,14 +234,7 @@ func serveRecoverySocket(ctx context.Context, config linuxRecoveryConfig, superv
 		default:
 			return recoveryReply{}, errors.New("guarded execution capacity exhausted")
 		}
-		// The root supervisor owns execution through a launcher restart. Observe
-		// cancellation through the original credential, never a socket disconnect.
-		runCtx, stop := context.WithCancelCause(ctx)
-		defer stop(nil)
-		client := executor.NewClient(config.ServerURL, in.Reporter, in.RunnerID)
-		go client.WatchCancellation(runCtx, in.JobID, 2*time.Second, stop)
-		result := tofuexec.Execute(runCtx, client, tofuexec.Job{ID: in.JobID, RunType: in.RunType}, tofuexec.Options{MutationSupervisor: supervisor})
-		return recoveryReply{ExitCode: client.ExitCode(result.Status)}, nil
+		return recoveryReply{ExitCode: executeRecoveryJob(ctx, config.ServerURL, in, supervisor)}, nil
 	})
 	mount("/placement", func(ctx context.Context, in recoveryCall) (recoveryReply, error) {
 		original, err := supervisor.Placement(ctx, in.JobID, in.Attempt, in.PlacementID)
@@ -270,4 +268,16 @@ func serveRecoverySocket(ctx context.Context, config linuxRecoveryConfig, superv
 		return nil
 	}
 	return err
+}
+
+// The supervisor owns execution through a launcher restart and observes cancellation through the job token.
+func executeRecoveryJob(ctx context.Context, serverURL string, call recoveryCall, supervisor tofuexec.MutationSupervisor) int {
+	runCtx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	client := executor.NewClient(serverURL, call.Reporter, call.RunnerID)
+	client.SetPlacement(call.Placement)
+	go client.WatchCancellation(runCtx, call.JobID, 2*time.Second, stop)
+	client.ReportPreflight(runCtx, call.JobID, "apply", call.Notices)
+	result := tofuexec.Execute(runCtx, client, tofuexec.Job{ID: call.JobID, RunType: call.RunType}, tofuexec.Options{MutationSupervisor: supervisor})
+	return client.ExitCode(result.Status)
 }

@@ -201,6 +201,12 @@ func commandEnv(arts *runnercontract.WorkItemArtifacts, job *runnercontract.Prep
 	for name, value := range mirror {
 		env = append(env, name+"="+value)
 	}
+	if bundle := mirror["SSL_CERT_FILE"]; bundle != "" {
+		const nodeCA = "NODE_EXTRA_CA_CERTS="
+		if !slices.ContainsFunc(env, func(entry string) bool { return strings.HasPrefix(entry, nodeCA) }) {
+			env = append(env, nodeCA+bundle)
+		}
+	}
 	if cliConfig != "" {
 		env = append(env, "TF_CLI_CONFIG_FILE="+cliConfig)
 	}

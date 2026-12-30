@@ -6,9 +6,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"slices"
+	"time"
 
+	"github.com/michielvha/logger"
 	"github.com/michielvha/stackweaver/backend/internal/executor"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 )
@@ -84,14 +85,16 @@ func runPreparedMutation(ctx context.Context, client *executor.Client, job Job, 
 		return fail(err)
 	}
 	result, retained := prepared.Execute(runCtx, receipt)
-	// Sent last: a slow log request must not use up the time to publish the state.
+	// Send the public log after state publication and reserve time for completion.
 	defer func() {
 		opening := client.ApplyLogHeader("")
 		if result.warning != "" {
 			opening += vaultWarningLine(result.warning)
 		}
-		if opening != "" {
-			writeLogLine(ctx, client, job.ID, "apply", opening, io.Discard)
+		logCtx, finishLog := context.WithTimeout(context.WithoutCancel(ctx), min(10*time.Second, time.Until(receipt.ReportDeadline)/2))
+		defer finishLog()
+		if err := client.Output(logCtx, job.ID, runnercontract.JobOutputRequest{Stream: "apply", Output: opening}); err != nil {
+			logger.Warnf("sending guarded apply output: %v", err)
 		}
 	}()
 	if len(result.privateDiagnostics) != 0 || result.mutationProgress != nil {

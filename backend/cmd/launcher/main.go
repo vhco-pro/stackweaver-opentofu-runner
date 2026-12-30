@@ -42,7 +42,7 @@ const (
 
 type recoveryExecutor interface {
 	launcher.MutationRecoveryRuntime
-	Execute(context.Context, driver.Invocation) (int, error)
+	Execute(context.Context, driver.Invocation, executor.PreflightNotices) (int, error)
 }
 
 type ociSupervisor interface {
@@ -358,16 +358,20 @@ func execute(ctx context.Context, inv driver.Invocation) int {
 	client := executor.NewClient(inv.ServerURL, inv.Token, inv.RunnerID)
 	client.SetPlacement(inv.Placement)
 	client.SetLimitsReport(inv.LimitsReport)
-	if !client.Preflight(ctx, inv.JobID, executor.PreflightStream(inv.JobID, inv.RunType)) {
-		return client.ExitCode("failed")
-	}
+	stream := executor.PreflightStream(inv.JobID, inv.RunType)
 	if installedMutationExecutor != nil && (inv.RunType == "apply" || inv.RunType == "apply-destroy") {
-		code, err := installedMutationExecutor.Execute(ctx, inv)
+		if !client.CheckPreflight(ctx, inv.JobID, stream) {
+			return client.ExitCode("failed")
+		}
+		code, err := installedMutationExecutor.Execute(ctx, inv, client.PreflightNotices())
 		if err != nil {
 			logger.Warnf("Recovery supervisor response unavailable for job %s: %v", inv.JobID, err)
 			return executor.ExitUnreported
 		}
 		return code
+	}
+	if !client.Preflight(ctx, inv.JobID, stream) {
+		return client.ExitCode("failed")
 	}
 	return client.ExitCode(executors[executor.KindOf(inv.JobID, inv.RunType)](ctx, client, inv))
 }

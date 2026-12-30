@@ -17,8 +17,8 @@ import (
 )
 
 // What the real engine does with the limit of a constructed inventory (#1606). Stackweaver tells a
-// pattern without a match from a selection that is really empty by the engine's warning alone, so this
-// fails when an upgrade of the engine changes its words.
+// pattern without a match from a selection that is really empty by the engine's warning alone.
+// The engine must also accept the rebuild's --limit=value form when the value starts with a hyphen.
 func TestEngine_ConstructedLimit(t *testing.T) {
 	dir := t.TempDir()
 	write := func(name, content string) string {
@@ -31,6 +31,7 @@ func TestEngine_ConstructedLimit(t *testing.T) {
 	input := write("00_input.json", `{"all":{"children":{
 		"web":{"hosts":{"web1":{"env":"prod"},"web2":{"env":"dev"}}},"db":{"hosts":{"db1":{"env":"prod"}}},"empty":{"hosts":{}}}}}`)
 	none := write("01_none.json", `{"all":{"children":{"empty":{"hosts":{}}}}}`)
+	hyphen := write("02_hyphen.json", `{"all":{"hosts":{"-canary":{"env":"prod"},"web1":{"env":"prod"}}}}`)
 	rules := write("constructed.yml", "plugin: ansible.builtin.constructed\nstrict: false\ngroups:\n  prod: env == 'prod'\n")
 
 	for _, tc := range []struct {
@@ -50,6 +51,7 @@ func TestEngine_ConstructedLimit(t *testing.T) {
 		{"existing group without hosts", input, "empty", nil, nil},
 		{"exclusion of everything", input, "all:!all", nil, nil},
 		{"derived group", input, "prod", []string{"db1", "web1"}, nil},
+		{"host starting with a hyphen", hyphen, "-canary", []string{"-canary"}, nil},
 		{"inputs without hosts", none, "all", nil, nil},
 		{"missing group on inputs without hosts", none, "web", nil, []string{"web"}},
 	} {
@@ -57,7 +59,7 @@ func TestEngine_ConstructedLimit(t *testing.T) {
 			// The launcher's own setting must not silence the warning, nor may colours hide it.
 			base := append(os.Environ(), "ANSIBLE_HOST_PATTERN_MISMATCH=ignore", "ANSIBLE_FORCE_COLOR=1")
 			output, stderr, err := syncexec.RunAnsibleInventory(t.Context(),
-				[]string{"-i", tc.input, "-i", rules, "--list", "--export", "--limit", tc.limit},
+				[]string{"-i", tc.input, "-i", rules, "--list", "--export", "--limit=" + tc.limit},
 				syncexec.InventoryCommandEnv(base, ansible.ConstructedLimitEnv()), io.Discard)
 			if err != nil {
 				t.Fatalf("the engine failed: %v", err)

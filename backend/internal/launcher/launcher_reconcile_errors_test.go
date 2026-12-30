@@ -750,6 +750,7 @@ type slowStopDriver struct {
 	failures int
 	kills    int
 	ended    chan struct{}
+	exit     driver.Exit
 }
 
 func (d *slowStopDriver) Kill(context.Context, driver.Placement, time.Duration) error {
@@ -768,6 +769,9 @@ func (d *slowStopDriver) Wait(ctx context.Context, p driver.Placement) (driver.E
 	}
 	select {
 	case <-d.ended:
+		if d.exit.Confirmed {
+			return d.exit, nil
+		}
 		return driver.Exit{}, driver.ErrNotFound
 	case <-ctx.Done():
 		return driver.Exit{}, ctx.Err()
@@ -909,4 +913,326 @@ func TestReconcileRecovery_ARefusedJobFreesItsSlotWhenItEnds(t *testing.T) {
 			t.Errorf("the launcher reported the refused job: %+v", api.base.failed)
 		}
 	})
+}
+
+type retryingRemovalDriver struct {
+	*fakeDriver
+	removals []string
+	failures int
+}
+
+func (d *retryingRemovalDriver) Remove(ctx context.Context, p driver.Placement) error {
+	d.removals = append(d.removals, p.ID)
+	if len(d.removals) <= d.failures {
+		return errors.New("injected removal error")
+	}
+	return d.fakeDriver.Remove(ctx, p)
+}
+
+type refusedPlacementDriver struct {
+	*retryingRemovalDriver
+	stopDelay time.Duration
+	unproven  bool
+}
+
+func (d *refusedPlacementDriver) Kill(ctx context.Context, p driver.Placement, grace time.Duration) error {
+	if d.stopDelay > 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(d.stopDelay):
+		}
+	}
+	return d.fakeDriver.Kill(ctx, p, grace)
+}
+
+func (d *refusedPlacementDriver) Wait(ctx context.Context, p driver.Placement) (driver.Exit, error) {
+	exit, err := d.fakeDriver.Wait(ctx, p)
+	if d.unproven && err == nil {
+		return driver.Exit{}, driver.ErrNotFound
+	}
+	return exit, err
+}
+
+func TestReconcileRecovery_StopsAndSettlesRefusedClaim(t *testing.T) {
+	for _, scenario := range []struct {
+		name        string
+		code        string
+		status      int
+		stoppedCode string
+		stoppedHTTP int
+		wantKey     string
+		temporary   bool
+		ansible     bool
+		stopDelay   time.Duration
+		unproven    bool
+	}{
+		{name: "canceled while stopping", stoppedCode: "job-terminal", stoppedHTTP: http.StatusForbidden, wantKey: "runner-token"},
+		{name: "deleted while stopping", stoppedCode: "job-deleted", stoppedHTTP: http.StatusNotFound, wantKey: "runner-token", ansible: true},
+		{name: "scope lost while stopping", stoppedHTTP: http.StatusForbidden},
+		{name: "policy allows again", stoppedHTTP: http.StatusOK, wantKey: "replacement-token"},
+		{name: "long stop", stoppedHTTP: http.StatusOK, wantKey: "replacement-token", stopDelay: 3 * time.Minute},
+		{name: "unproven apply stop", unproven: true},
+		{name: "stale after reassignment", code: "job-claim-stale", status: http.StatusForbidden},
+		{name: "stale while stopping", stoppedCode: "job-claim-stale", stoppedHTTP: http.StatusConflict},
+		{name: "temporary", code: "job-token-refused", status: http.StatusServiceUnavailable, temporary: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				api := newReconciliationAPI()
+				api.base.jobOffers = []runnercontract.PendingJob{}
+				d := &refusedPlacementDriver{
+					retryingRemovalDriver: &retryingRemovalDriver{fakeDriver: newFakeDriver("container"), failures: 1},
+					stopDelay:             scenario.stopDelay, unproven: scenario.unproven,
+				}
+				d.reattach = true
+				original := restartedDestroyPlacement()
+				claim := restartedDestroyClaim()
+				if scenario.ansible {
+					claim.JobID, claim.JobType, claim.Phase, claim.RunType = "dff805d2-8c99-4c28-9faf-222494afd10e", "ansible_job", "", ""
+					original.Labels[driver.LabelJob], original.Labels[driver.LabelKind] = claim.JobID, "ansible"
+					delete(original.Labels, driver.LabelRunType)
+				}
+				api.claims = []runnercontract.ActiveClaim{claim}
+				d.listed = []driver.Placement{original}
+				probes, reports, completions := 0, 0, 0
+				launcher, cancel, done := startReconciliationLauncher(t, api, d, func(l *Launcher) {
+					l.client.controlBudget = 2 * time.Second
+					if scenario.stopDelay > 0 {
+						l.cfg.KillGrace = scenario.stopDelay
+					}
+					l.client.http.Transport = claimRecoveryRoundTrip(func(request *http.Request) (*http.Response, error) {
+						if scenario.status == http.StatusForbidden && strings.HasSuffix(request.URL.Path, "/status") {
+							return recoveryResponse(request, http.StatusForbidden, nil)
+						}
+						if strings.HasSuffix(request.URL.Path, "/complete") {
+							completions++
+							var report runnercontract.JobCompleteRequest
+							if err := json.NewDecoder(request.Body).Decode(&report); err != nil {
+								return nil, err
+							}
+							if scenario.wantKey == "" || request.Header.Get("Authorization") != "Bearer "+scenario.wantKey ||
+								request.URL.Path != "/api/v2/runner/jobs/"+claim.JobID+"/complete" ||
+								report.Attempt != claim.Attempt || report.Phase != claim.Phase || !report.Stopped ||
+								!report.ReportedByLauncher || report.Status != "failed" || len(d.removals) != 0 {
+								t.Errorf("unexpected completion of the original stopped claim: %+v", report)
+							}
+							if scenario.wantKey == "runner-token" {
+								return recoveryResponse(request, http.StatusConflict, map[string]any{"errors": []map[string]string{{"code": "job-terminal"}}})
+							}
+							return recoveryResponse(request, http.StatusOK, nil)
+						}
+						if !strings.HasSuffix(request.URL.Path, "/token") {
+							return api.roundTrip(request)
+						}
+						var body runnercontract.JobTokenRequest
+						if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
+							return nil, err
+						}
+						if body.Attempt != claim.Attempt || body.Phase != claim.Phase || body.RunType != claim.RunType || !body.Placed ||
+							request.Header.Get("Authorization") != "Bearer runner-token" {
+							t.Errorf("recovery request did not bind the original claim with the launcher key: %+v", body)
+						}
+						if body.Stopped {
+							reports++
+							if len(d.killed) != 1 {
+								t.Error("settlement was requested before the original placement stopped")
+							}
+							if reports <= 2 {
+								return recoveryResponse(request, http.StatusServiceUnavailable, nil)
+							}
+							if scenario.stoppedHTTP == http.StatusOK {
+								return recoveryResponse(request, http.StatusOK, runnercontract.JobToken{
+									JobID: claim.JobID, Attempt: claim.Attempt, Phase: claim.Phase, RunType: claim.RunType,
+									Token: "replacement-token", ContractVersion: runnercontract.Version,
+								})
+							}
+							return recoveryResponse(request, scenario.stoppedHTTP, map[string]any{"errors": []map[string]string{{"code": scenario.stoppedCode}}})
+						}
+						probes++
+						if scenario.status == 0 {
+							return recoveryResponse(request, http.StatusConflict, map[string]any{"errors": []map[string]string{{"code": "job-token-refused"}}})
+						}
+						return recoveryResponse(request, scenario.status, map[string]any{"errors": []map[string]string{{"code": scenario.code}}})
+					})
+				})
+				defer finishRecoveryLauncher(t, d.fakeDriver, cancel, done)
+				time.Sleep(scenario.stopDelay + 30*time.Second)
+				synctest.Wait()
+				if scenario.temporary {
+					if probes < 2 || reports != 0 || len(d.killed) != 0 || len(d.removals) != 0 || launcher.running() != 1 {
+						t.Errorf("temporary refusal changed the placement: probes=%d reports=%d kills=%v removals=%v reserved=%d", probes, reports, d.killed, d.removals, launcher.running())
+					}
+					return
+				}
+				if scenario.unproven {
+					if probes != 1 || reports != 0 || completions != 0 || len(d.killed) != 1 || len(d.removals) != 0 || launcher.running() != 1 {
+						t.Errorf("unproven apply: probes=%d reports=%d completions=%d kills=%v removals=%v reserved=%d", probes, reports, completions, d.killed, d.removals, launcher.running())
+					}
+					return
+				}
+				wantReports := 0
+				if scenario.stoppedHTTP != 0 {
+					wantReports = 3
+				}
+				wantCompletions := 0
+				if scenario.wantKey != "" {
+					wantCompletions = 1
+				}
+				if completions != wantCompletions {
+					t.Errorf("completion reports = %d, want %d", completions, wantCompletions)
+				}
+				if probes != 1 || reports != wantReports || len(d.killed) != 1 || len(d.removals) != 2 ||
+					len(d.removed) != 1 || d.removed[0].ID != original.ID || launcher.running() != 0 {
+					t.Errorf("refusal recovery: probes=%d reports=%d kills=%v removals=%v removed=%v reserved=%d", probes, reports, d.killed, d.removals, d.removed, launcher.running())
+				}
+			})
+		})
+	}
+}
+
+func TestReconcileRecovery_RetriesRemovalWithoutRepeatingStop(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		failures int
+		wantGone bool
+	}{
+		{name: "driver recovers", failures: 1, wantGone: true},
+		{name: "driver stays unavailable", failures: 1000},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d := &retryingRemovalDriver{fakeDriver: newFakeDriver("container"), failures: tt.failures}
+				l := New(Config{IdleBeat: time.Second, KillGrace: time.Millisecond}, d)
+				start := time.Now()
+				l.removeRecovered(t.Context(), restartedDestroyPlacement())
+				if len(d.killed) != 1 || len(d.removals) < 2 || (len(d.removed) == 1) != tt.wantGone {
+					t.Errorf("cleanup: kills=%v removals=%d removed=%d", d.killed, len(d.removals), len(d.removed))
+				}
+				if elapsed := time.Since(start); elapsed > 2*time.Minute || (!tt.wantGone && elapsed != 2*time.Minute) {
+					t.Errorf("cleanup took %s, want removal to finish within 2m", elapsed)
+				}
+			})
+		})
+	}
+}
+
+func TestReconcileRecovery_MutationProbeCleansOnlyStalePlacement(t *testing.T) {
+	for _, code := range []string{runnercontract.ErrorCodeJobClaimStale, runnercontract.ErrorCodeMutationRecovery} {
+		t.Run(code, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				api := newReconciliationAPI()
+				api.base.jobOffers = []runnercontract.PendingJob{}
+				api.base.capabilities = append(api.base.capabilities, runnercontract.CapabilityMutationRecovery)
+				api.claims[0].Attempt++
+				d := newFakeDriver("container")
+				d.reattach = true
+				p := restartedDestroyPlacement()
+				d.listed = []driver.Placement{p}
+				staleProbes := 0
+				_, cancel, done := startReconciliationLauncher(t, api, d, func(l *Launcher) {
+					l.client.http.Transport = claimRecoveryRoundTrip(func(request *http.Request) (*http.Response, error) {
+						if strings.HasSuffix(request.URL.Path, "/reattach") {
+							var body runnercontract.MutationPlacement
+							if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
+								return nil, err
+							}
+							if body.Attempt == restartedDestroyClaim().Attempt {
+								staleProbes++
+								return recoveryResponse(request, http.StatusConflict, map[string]any{"errors": []map[string]string{{"code": code}}})
+							}
+							return recoveryResponse(request, http.StatusConflict, map[string]any{"errors": []map[string]string{{"code": runnercontract.ErrorCodeMutationRecovery}}})
+						}
+						if strings.HasSuffix(request.URL.Path, "/token") || strings.HasSuffix(request.URL.Path, "/complete") {
+							t.Errorf("mutation probe unexpectedly reached %s", request.URL.Path)
+						}
+						return api.roundTrip(request)
+					})
+				})
+				defer finishRecoveryLauncher(t, d, cancel, done)
+				time.Sleep(10 * time.Second)
+				synctest.Wait()
+				_, removed := d.removal(p.Labels[driver.LabelJob])
+				wantCleanup := code == runnercontract.ErrorCodeJobClaimStale
+				if staleProbes != 1 || (len(d.killed) == 1) != wantCleanup || removed != wantCleanup {
+					t.Errorf("mutation probe: probes=%d kills=%v removed=%t, want cleanup=%t", staleProbes, d.killed, removed, wantCleanup)
+				}
+			})
+		})
+	}
+}
+
+func TestReconcileRecovery_HardDrainSettlesOrRetainsStoppedPlan(t *testing.T) {
+	for _, status := range []int{http.StatusConflict, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d := &slowStopDriver{
+					fakeDriver: newFakeDriver("container"), ended: make(chan struct{}), exit: driver.Exit{Confirmed: true},
+				}
+				l := New(Config{ServerURL: "http://control.example.test", IdleBeat: time.Second, KillGrace: time.Millisecond}, d)
+				l.client.controlBudget = time.Second
+				p := restartedDestroyPlacement()
+				p.Labels[driver.LabelRunType] = "plan-destroy"
+				claim, _ := placementClaim(p)
+				claim.Placed = true
+				jobID := p.Labels[driver.LabelJob]
+				reports := 0
+				l.client.http.Transport = claimRecoveryRoundTrip(func(request *http.Request) (*http.Response, error) {
+					var body runnercontract.JobTokenRequest
+					if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
+						return nil, err
+					}
+					if request.URL.Path != "/api/v2/runner/jobs/"+jobID+"/token" || !body.Stopped ||
+						!body.Placed || body.Attempt != claim.Attempt || body.RunType != claim.RunType || body.Phase != claim.Phase {
+						t.Errorf("unexpected stop report at %s: %+v", request.URL.Path, body)
+					}
+					reports++
+					return recoveryResponse(request, status, map[string]any{"errors": []map[string]string{{"code": runnercontract.ErrorCodeJobClaimStale}}})
+				})
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				time.AfterFunc(6*time.Second, func() { close(d.ended) })
+				l.recoverRefusedPlacement(ctx, &supervised{jobID: jobID, placement: p, expected: claim}, claim, true)
+				_, removed := d.removal(jobID)
+				if reports == 0 || removed != (status == http.StatusConflict) {
+					t.Errorf("hard drain: stop reports=%d removed=%t (settlement status %d)", reports, removed, status)
+				}
+			})
+		})
+	}
+}
+
+func TestReconcileRecovery_HardDrainDuringRefusedPlacementStop(t *testing.T) {
+	for _, scenario := range []struct {
+		name        string
+		settle      bool
+		phase       string
+		wantCleanup bool
+	}{
+		{name: "stale apply", phase: "apply", wantCleanup: true},
+		{name: "refused plan", settle: true, phase: "plan"},
+		{name: "refused apply", settle: true, phase: "apply"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d := &slowStopDriver{fakeDriver: newFakeDriver("container"), ended: make(chan struct{})}
+				l := New(Config{IdleBeat: time.Second, KillGrace: time.Millisecond}, d)
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				p := restartedDestroyPlacement()
+				if scenario.phase == "plan" {
+					p.Labels[driver.LabelRunType] = "plan-destroy"
+				}
+				request, _ := placementClaim(p)
+				l.recoverRefusedPlacement(ctx, &supervised{jobID: p.Labels[driver.LabelJob], placement: p}, request, scenario.settle)
+				wantKills := 1
+				if scenario.wantCleanup || scenario.phase == "plan" {
+					wantKills = 2
+				}
+				if _, removed := d.removal(p.Labels[driver.LabelJob]); d.kills != wantKills || removed != scenario.wantCleanup {
+					t.Errorf("hard drain: stop calls=%d removed=%t, want %d stops and removed=%t", d.kills, removed, wantKills, scenario.wantCleanup)
+				}
+			})
+		})
+	}
 }

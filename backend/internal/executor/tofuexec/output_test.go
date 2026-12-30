@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -152,7 +153,7 @@ func TestStreamWriter_ReportsFinalStateAfterOutputFailure(t *testing.T) {
 			return
 		}
 		if strings.Contains(req.Output, "Apply complete!") {
-			w.WriteHeader(http.StatusInternalServerError)
+			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		mu.Lock()
@@ -181,7 +182,10 @@ func TestStreamWriter_DrainsPastOneFailedBatch(t *testing.T) {
 		code int
 	}{
 		{"rate limit", http.StatusTooManyRequests},
-		{"uncertain storage", http.StatusInternalServerError},
+		{"internal error", http.StatusInternalServerError},
+		{"bad gateway", http.StatusBadGateway},
+		{"gateway timeout", http.StatusGatewayTimeout},
+		{"malformed chunk", http.StatusBadRequest},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			first, release := make(chan struct{}), make(chan struct{})
@@ -206,6 +210,9 @@ func TestStreamWriter_DrainsPastOneFailedBatch(t *testing.T) {
 					<-release
 				case middle:
 					attempts++
+					if req.Offset == nil || *req.Offset != int64(len(head)) {
+						t.Errorf("middle batch offset = %v, want %d", req.Offset, len(head))
+					}
 					if attempts == 1 {
 						w.WriteHeader(tt.code)
 						return
@@ -232,7 +239,7 @@ func TestStreamWriter_DrainsPastOneFailedBatch(t *testing.T) {
 			defer mu.Unlock()
 			want := head + middle + tail
 			wantAttempts := 2
-			if tt.code == http.StatusInternalServerError {
+			if tt.code == http.StatusBadRequest {
 				want = head + sendOmission + tail
 				wantAttempts = 1
 			}
@@ -393,7 +400,7 @@ func TestStreamWriter_StartsDrainWithFreshFailureBudget(t *testing.T) {
 				<-release
 			}
 			if attempts <= 3 {
-				w.WriteHeader(http.StatusInternalServerError)
+				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
 		}
@@ -521,4 +528,93 @@ func TestStreamWriter_ReportsPhaseStateWhileEngineIsQuiet(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the API did not receive the new phase state before the engine wrote again or exited")
 	}
+}
+
+func TestStreamWriter_ReplaysTheSameOffsetAfterStorageOutage(t *testing.T) {
+	var offsets []int64
+	var chunks []string
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Output string
+			Offset *int64
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if req.Output == "" {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		chunks = append(chunks, req.Output)
+		if req.Offset != nil {
+			offsets = append(offsets, *req.Offset)
+		}
+		if len(chunks) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer srv.Close()
+	streamer := newStreamWriter(t.Context(), executor.NewClient(srv.URL, "token", "runner-1"), "run-1", "apply", nil)
+	line := strings.Repeat("x", logRequestBytes-2) + "\xff\n"
+	decodedLine := strings.ToValidUTF8(line, "\uFFFD")
+	_, _ = io.WriteString(streamer, line+"after\n")
+	streamer.close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(offsets, []int64{0, 0, int64(len(decodedLine))}) {
+		t.Errorf("offsets = %v, want [0 0 %d]", offsets, len(decodedLine))
+	}
+	if len(chunks) != 3 || chunks[0] != decodedLine || chunks[1] != decodedLine || chunks[2] != "after\n" {
+		t.Errorf("sent %d chunks, want two identical attempts followed by the next batch", len(chunks))
+	}
+}
+
+func TestStreamWriter_ReplaysUnacknowledgedDiagnosticsBeforeEngineOutput(t *testing.T) {
+	transport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = transport })
+	synctest.Test(t, func(t *testing.T) {
+		var recovered bool
+		var received []runnercontract.JobOutputRequest
+		http.DefaultTransport = outputRoundTrip(func(r *http.Request) (*http.Response, error) {
+			defer func() { _ = r.Body.Close() }()
+			var req runnercontract.JobOutputRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+				return nil, err
+			}
+			rec := httptest.NewRecorder()
+			if !recovered {
+				rec.WriteHeader(http.StatusServiceUnavailable)
+			} else if req.Output != "" {
+				received = append(received, req)
+			}
+			return rec.Result(), nil
+		})
+		client := executor.NewClient("http://control.example.test", "token", "runner-1")
+		client.ReportPreflight(t.Context(), "run-1", "apply", executor.PreflightNotices{LimitsReport: "launcher notice"})
+		opening := "OpenTofu engine source\n"
+		writeLogLine(t.Context(), client, "run-1", "apply", opening, io.Discard)
+		recovered = true
+		streamer := newStreamWriter(t.Context(), client, "run-1", "apply", nil)
+		const engine = "engine output\n"
+		_, _ = io.WriteString(streamer, engine)
+		streamer.close()
+
+		want := []string{"OpenTofu\nStackweaver apply\n\nStackweaver: launcher notice\n", opening, engine}
+		if len(received) != len(want) {
+			t.Fatalf("received %d chunks, want %d: %+v", len(received), len(want), received)
+		}
+		var offset int64
+		for i, req := range received {
+			if req.Output != want[i] || req.Offset == nil || *req.Offset != offset {
+				t.Errorf("chunk %d = %+v, want %q at offset %d", i, req, want[i], offset)
+			}
+			offset += int64(len(want[i]))
+		}
+	})
 }
