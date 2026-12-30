@@ -204,6 +204,9 @@ type Placement struct {
 	// Ended is set by List for a placement that has already stopped, such as a container that died
 	// while its launcher was down.
 	Ended bool
+	// CanStart is set by List on an Ended placement whose executor can still start, such as a pod
+	// past its pull timeout whose registry can recover. It takes a stop to end it.
+	CanStart bool
 	// Canceled is set by the launcher on a placement it stopped because its job was canceled. A
 	// cancel is not a failure, so Remove deletes the placement whatever keep_failed_jobs_for says,
 	// and the container or pod is gone within the cancel's ten seconds (AC12).
