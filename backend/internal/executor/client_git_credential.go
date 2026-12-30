@@ -50,7 +50,7 @@ func (c *Client) CloseGitCredentialWindow(ctx context.Context, jobID string) err
 
 // UploadPlanModules stages the archive of the modules the plan phase installed (#1384).
 func (c *Client) UploadPlanModules(ctx context.Context, jobID string, archive []byte) error {
-	_, err := c.send(ctx, writeRequest, http.MethodPost, jobPath(jobID, "/plan-modules"), "application/octet-stream", archive, nil)
+	_, err := c.send(ctx, artifactUploadRequest, http.MethodPost, jobPath(jobID, "/plan-modules"), "application/octet-stream", archive, nil)
 	return err
 }
 
@@ -65,6 +65,6 @@ func (c *Client) UploadBoundPlanWithModules(ctx context.Context, jobID string, p
 	if modulesSHA256 != "" {
 		header.Set(runnercontract.PlanModulesHeader, modulesSHA256)
 	}
-	_, err := c.send(ctx, writeRequest, http.MethodPost, jobPath(jobID, "/plan"), "application/octet-stream", plan, header)
+	_, err := c.send(ctx, artifactUploadRequest, http.MethodPost, jobPath(jobID, "/plan"), "application/octet-stream", plan, header)
 	return err
 }

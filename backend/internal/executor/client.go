@@ -173,7 +173,12 @@ const (
 	// keepFileRequest is a checkpointRequest with a file as its body, which gets keepFileTimeout.
 	keepFileRequest
 	outputOnceRequest
+	artifactUploadRequest
 )
+
+// ArtifactUploadTimeout covers the API's five-minute upload deadline, one minute
+// to write the reply, and time for the request to reach the API.
+const ArtifactUploadTimeout = 6*time.Minute + 15*time.Second
 
 // keepFileTimeout is how long one attempt to send a state file may take: the time the API gives it.
 const keepFileTimeout = 15 * time.Minute
@@ -189,10 +194,18 @@ const requiredReadBudget = 5 * time.Minute
 // needs committed HTTP 200 headers, so a lost optional body cannot erase the acknowledgement.
 func (c *Client) do(req *http.Request, policy requestPolicy) ([]byte, http.Header, error) {
 	client := c.http
-	if policy == keepFileRequest {
+	switch policy {
+	case keepFileRequest:
 		patient := *c.http
 		patient.Timeout = keepFileTimeout
 		client = &patient
+	case artifactUploadRequest:
+		patient := *c.http
+		patient.Timeout = ArtifactUploadTimeout
+		client = &patient
+	case writeRequest, readRequest, artifactRequest, completionRequest, cacheRequest,
+		checkpointRequest, stateRequest, outputOnceRequest:
+		// These policies use the client's ordinary timeout.
 	}
 	resp, err := client.Do(req) //nolint:gosec // G704: the server URL is the operator-configured endpoint
 	if err != nil {
@@ -411,9 +424,11 @@ func (c *Client) sendBody(ctx context.Context, policy requestPolicy, method, pat
 	if policy == readRequest || policy == artifactRequest {
 		return c.readContent(ctx, path, policy, header, -1)
 	}
-	deadline := time.Now().Add(retryFor)
+	started := time.Now()
+	deadline := started.Add(retryFor)
 	checkpoint := policy == checkpointRequest || policy == stateRequest || policy == keepFileRequest
-	longWrite := policy == writeRequest || policy == outputOnceRequest || checkpoint
+	ordinaryWrite := policy == writeRequest || policy == artifactUploadRequest
+	longWrite := ordinaryWrite || policy == outputOnceRequest || checkpoint
 	if !longWrite {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, ControlRetryBudget)
@@ -446,7 +461,7 @@ func (c *Client) sendBody(ctx context.Context, policy requestPolicy, method, pat
 		for k, v := range header {
 			req.Header[k] = v
 		}
-		out, _, err := c.do(req, policy)
+		out, responseHeaders, err := c.do(req, policy)
 		cancel()
 		if err == nil || policy == outputOnceRequest {
 			return out, err
@@ -457,7 +472,7 @@ func (c *Client) sendBody(ctx context.Context, policy requestPolicy, method, pat
 		}
 		shouldRetry := retryable(err)
 		waitAgain := retryWait
-		if policy != writeRequest {
+		if !ordinaryWrite {
 			c.recordRetirement(err, policy)
 			shouldRetry = controlRetryable(err)
 			waitAgain = controlWait
@@ -465,7 +480,13 @@ func (c *Client) sendBody(ctx context.Context, policy requestPolicy, method, pat
 		if !shouldRetry {
 			return out, err
 		}
-		next, ok := waitAgain(ctx, wait, deadline)
+		retryDeadline := deadline
+		var status *StatusError
+		if policy == artifactUploadRequest && responseHeaders.Get("Retry-After") != "" &&
+			errors.As(err, &status) && status.Code == http.StatusServiceUnavailable {
+			retryDeadline = started.Add(ArtifactUploadTimeout)
+		}
+		next, ok := waitAgain(ctx, wait, retryDeadline)
 		if !ok {
 			return out, err
 		}
@@ -956,7 +977,7 @@ func (c *Client) UploadBoundPlan(ctx context.Context, jobID string, plan []byte,
 		header.Set(runnercontract.PlanInvocationHeader, invocationSHA256)
 		header.Set(runnercontract.PlanEngineHeader, engineSHA256)
 	}
-	_, err := c.send(ctx, writeRequest, http.MethodPost, jobPath(jobID, "/plan"), "application/octet-stream", plan, header)
+	_, err := c.send(ctx, artifactUploadRequest, http.MethodPost, jobPath(jobID, "/plan"), "application/octet-stream", plan, header)
 	return err
 }
 
@@ -976,7 +997,7 @@ func (c *Client) UploadSnapshot(ctx context.Context, jobID, commit, branch strin
 	if branch != "" {
 		header.Set(runnercontract.HeaderSnapshotBranch, branch)
 	}
-	if _, err := c.send(ctx, writeRequest, http.MethodPost, jobPath(jobID, "/snapshot"), "application/gzip", append(data, encoded...), header); err != nil {
+	if _, err := c.send(ctx, artifactUploadRequest, http.MethodPost, jobPath(jobID, "/snapshot"), "application/gzip", append(data, encoded...), header); err != nil {
 		return fmt.Errorf("uploading the snapshot: %w", err)
 	}
 	return nil

@@ -227,7 +227,7 @@ func uploadPlanModules(ctx context.Context, c *executor.Client, dataDir, jobID s
 	if err != nil || archive == nil {
 		return "", err
 	}
-	upCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
+	upCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), executor.ArtifactUploadTimeout)
 	defer cancel()
 	if err := c.UploadPlanModules(upCtx, jobID, archive); err != nil {
 		return "", fmt.Errorf("uploading the installed modules: %w", err)

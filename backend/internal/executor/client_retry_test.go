@@ -156,6 +156,69 @@ func TestClient_SendsAgainThroughAnUpgrade(t *testing.T) {
 	}
 }
 
+func TestClient_ArtifactUploadWaitsForTheApiReply(t *testing.T) {
+	for _, path := range []string{"snapshot", "plan", "plan-modules"} {
+		t.Run(path, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client := NewClient("http://upload.example.test", "job-token", "runner-1")
+				client.http.Transport = controlRoundTrip(func(req *http.Request) (*http.Response, error) {
+					defer func() { _ = req.Body.Close() }()
+					if req.URL.Path != jobPath("job-1", "/"+path) {
+						t.Errorf("upload path = %q", req.URL.Path)
+					}
+					// The API has five minutes for the upload and one more for the reply.
+					time.Sleep(6*time.Minute + 5*time.Second)
+					if err := req.Context().Err(); err != nil {
+						return nil, err
+					}
+					return controlAnswer(req, http.StatusOK, "{}"), nil
+				})
+				ctx := t.Context()
+				data := []byte("artifact")
+				var err error
+				switch path {
+				case "snapshot":
+					err = client.UploadSnapshot(ctx, "job-1", "abc", "", runnercontract.CaptureManifest{}, data)
+				case "plan":
+					err = client.UploadBoundPlanWithModules(ctx, "job-1", data, "invocation", "engine", "modules")
+				case "plan-modules":
+					err = client.UploadPlanModules(ctx, "job-1", data)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}
+
+func TestClient_SnapshotUploadOutlastsBusyCapacity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := NewClient("http://upload.example.test", "job-token", "runner-1")
+		started := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 11*time.Minute)
+		defer cancel()
+		client.http.Transport = controlRoundTrip(func(req *http.Request) (*http.Response, error) {
+			defer func() { _ = req.Body.Close() }()
+			if time.Since(started) < 5*time.Minute {
+				resp := controlAnswer(req, http.StatusServiceUnavailable, "{}")
+				resp.Header.Set("Retry-After", "1")
+				return resp, nil
+			}
+			// A newly admitted upload still has its own time to transfer and receive a reply.
+			time.Sleep(5 * time.Minute)
+			if err := req.Context().Err(); err != nil {
+				return nil, err
+			}
+			return controlAnswer(req, http.StatusOK, "{}"), nil
+		})
+		err := client.UploadSnapshot(ctx, "wi-1", "abc", "", runnercontract.CaptureManifest{}, []byte("tarball"))
+		if err != nil {
+			t.Fatalf("upload after %s of waiting and transferring: %v", time.Since(started), err)
+		}
+	})
+}
+
 func TestClient_DoesNotReplayAnInterruptedSnapshot(t *testing.T) {
 	fastRetry(t)
 	var attempts atomic.Int32
