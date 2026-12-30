@@ -423,13 +423,15 @@ func TestConstructedBuild_RulesCannotReadRunnerSecrets(t *testing.T) {
 const emptyInventory = `{"_meta": {"hostvars": {}}, "all": {"children": ["ungrouped"]}}`
 
 // limitAwareEngine is a stand-in that prints output for the limit it must be given ("" for none), and
-// says that the patterns of unmatched matched nothing, the way ansible-core 2.21 does
+// reports unmatched patterns the way ansible-core 2.21 does
 // (TestEngine_ConstructedLimit): a warning, or a failure when the host-pattern setting is "error".
 func limitAwareEngine(limit, output string, unmatched ...string) string {
 	script := `#!/bin/sh
 limit=""
 while [ $# -gt 0 ]; do
-	if [ "$1" = "--limit" ]; then limit="$2"; fi
+	case "$1" in
+		--limit=*) limit="${1#--limit=}" ;;
+	esac
 	shift
 done
 if [ "$limit" != "` + limit + `" ]; then

@@ -207,6 +207,8 @@ type Request struct {
 // Placement is a placed executor.
 type Placement struct {
 	pull *pullObservation
+	// podUID binds Kubernetes status to the original pod, whose name can be reused.
+	podUID string
 	// ID is the container id or pod name; empty in-process.
 	ID     string
 	Node   string

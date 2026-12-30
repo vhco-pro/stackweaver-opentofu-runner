@@ -31,6 +31,7 @@ import (
 
 	"github.com/michielvha/stackweaver/backend/internal/launcher/readbody"
 	"github.com/michielvha/stackweaver/core/runnercontract"
+	"github.com/michielvha/stackweaver/core/settings"
 )
 
 // ErrJobStopped is the cause a job's context is canceled with when the API says the job is over for
@@ -65,6 +66,11 @@ type Client struct {
 	// EnvLimitsReport.
 	limitsReport    string
 	applyLogStarted bool
+	// Log positions are scoped to one attempt and phase. A reserved chunk keeps its position on retry.
+	planLogOffset  atomic.Int64
+	applyLogOffset atomic.Int64
+	diagnosticMu   sync.Mutex
+	diagnostics    map[string][]runnercontract.JobOutputRequest
 	// reported records received committed-completion headers. retired records a terminal
 	// disposition independently, including revocation after an acknowledgement was lost.
 	reported         atomic.Bool
@@ -174,6 +180,7 @@ const (
 	keepFileRequest
 	outputOnceRequest
 	artifactUploadRequest
+	logOutputRequest
 )
 
 // ArtifactUploadTimeout covers the API's five-minute upload deadline, one minute
@@ -204,7 +211,7 @@ func (c *Client) do(req *http.Request, policy requestPolicy) ([]byte, http.Heade
 		patient.Timeout = ArtifactUploadTimeout
 		client = &patient
 	case writeRequest, readRequest, artifactRequest, completionRequest, cacheRequest,
-		checkpointRequest, stateRequest, outputOnceRequest:
+		checkpointRequest, stateRequest, outputOnceRequest, logOutputRequest:
 		// These policies use the client's ordinary timeout.
 	}
 	resp, err := client.Do(req) //nolint:gosec // G704: the server URL is the operator-configured endpoint
@@ -582,7 +589,76 @@ func (c *Client) artifacts(ctx context.Context, jobID string, out any, version f
 
 // Output streams output lines, a typed event, or both.
 func (c *Client) Output(ctx context.Context, jobID string, req runnercontract.JobOutputRequest) error {
-	return c.output(ctx, jobID, req, writeRequest)
+	if !strings.HasPrefix(jobID, "run-") || (req.Stream != "plan" && req.Stream != "apply") ||
+		req.PhaseState != nil || len(req.PrivateDiagnostics) != 0 || req.MutationProgress != nil ||
+		(req.Output == "" && req.Placement != nil) {
+		req = c.PositionOutput(jobID, req)
+		policy := writeRequest
+		if req.Offset != nil {
+			policy = logOutputRequest
+		}
+		return c.output(ctx, jobID, req, policy)
+	}
+
+	c.diagnosticMu.Lock()
+	defer c.diagnosticMu.Unlock()
+	pending := c.diagnostics[req.Stream]
+	if req.Output != "" {
+		req = c.PositionOutput(jobID, req)
+		size := len(req.Output)
+		for _, chunk := range pending {
+			size += len(chunk.Output)
+		}
+		if size > settings.DefaultJobLogMaxBytes {
+			return errors.New("retaining run diagnostics: the log buffer is full")
+		}
+		pending = append(pending, req)
+	}
+	for len(pending) > 0 {
+		err := c.output(ctx, jobID, pending[0], logOutputRequest)
+		if err != nil && controlRetryable(err) {
+			if c.diagnostics == nil {
+				c.diagnostics = make(map[string][]runnercontract.JobOutputRequest)
+			}
+			c.diagnostics[req.Stream] = pending
+			return err
+		}
+		pending[0] = runnercontract.JobOutputRequest{}
+		pending = pending[1:]
+		if err != nil && len(pending) == 0 {
+			delete(c.diagnostics, req.Stream)
+			return err
+		}
+	}
+	delete(c.diagnostics, req.Stream)
+	return nil
+}
+
+// TakePendingOutput hands the phase sender the inline diagnostics that were not acknowledged.
+func (c *Client) TakePendingOutput(phase string) []runnercontract.JobOutputRequest {
+	c.diagnosticMu.Lock()
+	defer c.diagnosticMu.Unlock()
+	pending := c.diagnostics[phase]
+	delete(c.diagnostics, phase)
+	return pending
+}
+
+// PositionOutput assigns an OpenTofu log chunk its byte position before the first send.
+func (c *Client) PositionOutput(jobID string, req runnercontract.JobOutputRequest) runnercontract.JobOutputRequest {
+	if !strings.HasPrefix(jobID, "run-") || req.Output == "" || req.Offset != nil ||
+		(req.Stream != "plan" && req.Stream != "apply") {
+		return req
+	}
+	counter := &c.planLogOffset
+	if req.Stream == "apply" {
+		counter = &c.applyLogOffset
+	}
+	// Count the bytes the API decodes even if the engine wrote invalid UTF-8.
+	req.Output = strings.ToValidUTF8(req.Output, "\uFFFD")
+	size := int64(len(req.Output))
+	position := counter.Add(size) - size
+	req.Offset = &position
+	return req
 }
 
 // OutputOnce sends one output request so the caller can decide whether replaying it is safe.
@@ -1314,27 +1390,22 @@ func (c *Client) ReportRefusal(ctx context.Context, jobID, stream string, err er
 	_ = c.Output(reportCtx, jobID, runnercontract.JobOutputRequest{Output: c.preflightLine(stream, message), Stream: stream})
 }
 
-// Preflight runs what an executor checks before it starts a job, and on a refusal reports it as
-// the job's output and failure. It reports whether the job may run.
+// Preflight runs the local checks and reports their notices before the job starts.
 func (c *Client) Preflight(ctx context.Context, jobID, stream string) bool {
+	if !c.CheckPreflight(ctx, jobID, stream) {
+		return false
+	}
+	c.ReportPreflight(ctx, jobID, stream, c.PreflightNotices())
+	return true
+}
+
+// CheckPreflight checks the launcher environment and reports a refusal if the job cannot run there.
+func (c *Client) CheckPreflight(ctx context.Context, jobID, stream string) bool {
 	err := guardUser(geteuid())
 	if err == nil {
 		err = GuardNetwork(ctx)
 	}
 	if err == nil {
-		report := c.limitsReport
-		if report == "" {
-			report = os.Getenv(EnvLimitsReport)
-		}
-		if report != "" {
-			_ = c.Output(ctx, jobID, runnercontract.JobOutputRequest{Output: c.preflightLine(stream, report), Stream: stream})
-		}
-		if notice := missingUserEntry(); notice != "" {
-			// A notice, so it never holds the job up for long.
-			noticeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			_ = c.Output(noticeCtx, jobID, runnercontract.JobOutputRequest{Output: c.preflightLine(stream, notice), Stream: stream})
-			cancel()
-		}
 		return true
 	}
 	c.ReportRefusal(ctx, jobID, stream, err)
@@ -1342,6 +1413,36 @@ func (c *Client) Preflight(ctx context.Context, jobID, stream string) bool {
 	defer cancel()
 	_ = c.Complete(reportCtx, jobID, runnercontract.JobCompleteRequest{Status: "failed", ExitCode: 1, ErrorMessage: err.Error()})
 	return false
+}
+
+// PreflightNotices describes the launcher environment on the job's log.
+type PreflightNotices struct {
+	LimitsReport string `json:"limits_report,omitempty"`
+	UserEntry    string `json:"user_entry,omitempty"`
+}
+
+// PreflightNotices gathers the notices on the launcher, even when the supervisor runs the apply.
+func (c *Client) PreflightNotices() PreflightNotices {
+	report := c.limitsReport
+	if report == "" {
+		report = os.Getenv(EnvLimitsReport)
+	}
+	return PreflightNotices{LimitsReport: report, UserEntry: missingUserEntry()}
+}
+
+// ReportPreflight sends the notices from the same client that writes the following output.
+func (c *Client) ReportPreflight(ctx context.Context, jobID, stream string, notices PreflightNotices) {
+	var output string
+	for _, message := range []string{notices.LimitsReport, notices.UserEntry} {
+		if message != "" {
+			output += c.preflightLine(stream, message)
+		}
+	}
+	if output != "" {
+		noticeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		_ = c.Output(noticeCtx, jobID, runnercontract.JobOutputRequest{Output: output, Stream: stream})
+	}
 }
 
 func (c *Client) preflightLine(stream, message string) string {

@@ -611,14 +611,16 @@ func jobConfigArgs(cfg *runnercontract.AnsibleJobConfig) ([]string, string) {
 	default:
 		return nil, fmt.Sprintf("The job type %q is not one this executor can run; update the launcher and its Ansible job image, then launch the job again", cfg.JobType)
 	}
+	// Ansible accepts host aliases and tags starting with a dash. Attach each value so the
+	// argument parser treats it as part of the selector.
 	if cfg.Limit != "" {
-		args = append(args, "-l", cfg.Limit)
+		args = append(args, "--limit="+cfg.Limit)
 	}
 	if cfg.Tags != "" {
-		args = append(args, "-t", cfg.Tags)
+		args = append(args, "--tags="+cfg.Tags)
 	}
 	if cfg.SkipTags != "" {
-		args = append(args, "--skip-tags", cfg.SkipTags)
+		args = append(args, "--skip-tags="+cfg.SkipTags)
 	}
 	for range cfg.Verbosity {
 		args = append(args, "-v")

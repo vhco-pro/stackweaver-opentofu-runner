@@ -72,7 +72,7 @@ func newStreamWriter(ctx context.Context, client *executor.Client, jobID, phase 
 		ready: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{}),
 	}
 	w.lines.Line = w.queueLine
-	go w.send(ctx)
+	go w.send(ctx, client.TakePendingOutput(phase))
 	return w
 }
 
@@ -162,19 +162,19 @@ func (w *streamWriter) close() {
 	<-w.done
 }
 
-func (w *streamWriter) send(ctx context.Context) {
+func (w *streamWriter) send(ctx context.Context, diagnostics []runnercontract.JobOutputRequest) {
 	defer close(w.done)
 	drain, cancelDrain := executor.WithStopGrace(ctx, logDrainAfterStop)
 	defer cancelDrain()
 	final, cancelFinal := executor.WithStopGrace(ctx, logFinalAfterStop)
 	defer cancelFinal()
-	w.sendBatches(drain, final)
+	w.sendBatches(drain, final, diagnostics)
 }
 
-func (w *streamWriter) sendBatches(drain, final context.Context) {
+func (w *streamWriter) sendBatches(drain, final context.Context, diagnostics []runnercontract.JobOutputRequest) {
 	ticker := time.NewTicker(logFlushInterval)
 	defer ticker.Stop()
-	var output string
+	var pending runnercontract.JobOutputRequest
 	var refusalDeadline time.Time
 	var draining, retry, stateDue, unacknowledged bool
 	failures := 0
@@ -203,32 +203,41 @@ func (w *streamWriter) sendBatches(drain, final context.Context) {
 		}
 		if drain.Err() != nil {
 			<-w.stop
-			_ = w.reportState(final, unacknowledged || output != "" || w.pendingBytes != 0)
+			_ = w.reportState(final, unacknowledged || pending.Output != "" || len(diagnostics) != 0 || w.pendingBytes != 0)
 			return
 		}
 		if !refusalDeadline.IsZero() && !time.Now().Before(refusalDeadline) {
 			_ = w.reportState(final, true)
 			return
 		}
-		if output == "" {
-			output = w.takeOutput()
+		if pending.Output == "" && len(diagnostics) != 0 {
+			pending = diagnostics[0]
+			diagnostics[0] = runnercontract.JobOutputRequest{}
+			diagnostics = diagnostics[1:]
 		}
-		if output == "" && draining {
+		if pending.Output == "" {
+			output := w.takeOutput()
+			if output != "" && unacknowledged {
+				output = sendOmission + output
+			}
+			pending = w.client.PositionOutput(w.jobID, runnercontract.JobOutputRequest{Output: output, Stream: w.phase})
+		}
+		if pending.Output == "" && draining {
 			_ = w.reportState(final, unacknowledged)
 			return
 		}
-		if output != "" {
+		if pending.Output != "" {
 			stateDue = true
-			if err := w.postOutput(drain, output, unacknowledged); err != nil {
+			if err := w.post(drain, pending); err != nil {
 				retry = true
-				if outputRefused(err) {
+				if outputRefused(err) || retryableLogChunk(err) {
 					if draining && refusalDeadline.IsZero() {
 						refusalDeadline = time.Now().Add(logDrainRefusalTime)
 					}
 					continue
 				}
 				refusalDeadline = time.Time{}
-				output = ""
+				pending = runnercontract.JobOutputRequest{}
 				unacknowledged = true
 				failures++
 				if draining && failures >= logDrainFailures {
@@ -237,7 +246,7 @@ func (w *streamWriter) sendBatches(drain, final context.Context) {
 				}
 				continue
 			}
-			output = ""
+			pending = runnercontract.JobOutputRequest{}
 			unacknowledged = false
 			refusalDeadline = time.Time{}
 		}
@@ -252,13 +261,26 @@ func (w *streamWriter) sendBatches(drain, final context.Context) {
 	}
 }
 
-// Only replay a batch when the connection was never opened or the request was refused before storage.
+// outputRefused reports whether the request was refused before it could be stored.
 func outputRefused(err error) bool {
 	if status, ok := errors.AsType[*executor.StatusError](err); ok {
 		return status.Code == http.StatusTooManyRequests || status.Code == http.StatusUnauthorized
 	}
 	op, ok := errors.AsType[*net.OpError](err)
 	return ok && op.Op == "dial" && errors.Is(err, syscall.ECONNREFUSED)
+}
+
+// A storage outage may have occurred after the append. Redis deduplicates replayed chunks.
+func retryableLogChunk(err error) bool {
+	status, ok := errors.AsType[*executor.StatusError](err)
+	if !ok {
+		return true
+	}
+	switch status.Code {
+	case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
 }
 
 func (w *streamWriter) takeOutput() string {
@@ -287,13 +309,6 @@ func (w *streamWriter) takeOutput() string {
 		output = bufferOmission + output
 	}
 	return output
-}
-
-func (w *streamWriter) postOutput(ctx context.Context, output string, unacknowledged bool) error {
-	if unacknowledged {
-		output = sendOmission + output
-	}
-	return w.post(ctx, runnercontract.JobOutputRequest{Output: output, Stream: w.phase})
 }
 
 func (w *streamWriter) reportState(ctx context.Context, unacknowledged bool) error {

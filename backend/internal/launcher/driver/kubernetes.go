@@ -70,7 +70,7 @@ type Kubernetes struct {
 	recovery         *kubernetesRecovery
 
 	mu sync.Mutex
-	// killed are the pods Kill deleted: once gone, Wait reports them stopped, not lost.
+	// killed tracks accepted deletes so Wait can distinguish a stop from a missing pod.
 	killed map[string]bool
 }
 
@@ -291,7 +291,7 @@ func (d *Kubernetes) Place(ctx context.Context, req Request) (Placement, error) 
 		}
 		return Placement{}, err
 	}
-	return Placement{pull: new(pullObservation), ID: placed.Name, Node: placed.Spec.NodeName, Labels: placementLabels(placed), Applied: podLimits(req.Resources)}, nil
+	return Placement{pull: new(pullObservation), podUID: placed.UID, ID: placed.Name, Node: placed.Spec.NodeName, Labels: placementLabels(placed), Applied: podLimits(req.Resources)}, nil
 }
 
 // clusterRefuses reports whether err is the cluster refusing every job of this launcher rather than
@@ -430,7 +430,7 @@ func exitOf(p k8s.Pod, pullTimeout time.Duration) (Exit, bool) {
 		}
 		return Exit{Code: exitCodeUnreported, Reason: reason}, true
 	}
-	if deadline, err := time.Parse(time.RFC3339, p.DeletionTimestamp); err == nil && time.Since(deadline) > lostNodeAfter && !isApply(p) {
+	if deadline, err := time.Parse(time.RFC3339, p.DeletionTimestamp); err == nil && time.Since(deadline) > lostNodeAfter && !isApply(p.Labels[k8s.LabelRunType]) {
 		return Exit{Code: exitCodeUnreported, Reason: LostNodeReason}, true
 	}
 	if c := condition(p, "PodScheduled"); p.Spec.NodeName == "" && c.Status == "False" && c.Reason == "Unschedulable" {
@@ -460,8 +460,7 @@ const lostNodeAfter = 2 * time.Minute
 // cut off.
 const LostNodeReason = "NodeLost: the pod was deleted and its node never confirmed that it stopped"
 
-func isApply(p k8s.Pod) bool {
-	runType := p.Labels[k8s.LabelRunType]
+func isApply(runType string) bool {
 	return runType == "apply" || runType == "apply-destroy"
 }
 
@@ -549,10 +548,13 @@ func (d *Kubernetes) Wait(ctx context.Context, p Placement) (exit Exit, err erro
 	for {
 		var pod k8s.Pod
 		err := d.Client.Get(ctx, k8s.Pods, d.Namespace, p.ID, &pod)
+		if err == nil && p.podUID != "" && pod.UID != p.podUID {
+			return Exit{}, ErrNotFound
+		}
 		if errors.Is(err, k8s.ErrNotFound) {
 			if d.wasKilled(p.ID) {
-				// The node confirmed the stop, unless the pod was deleted without a grace for its image.
-				return Exit{Code: exitCodeStopped, Confirmed: unpulled == nil}, nil
+				// A delete can remove the API object while a disconnected node still runs the apply.
+				return Exit{Code: exitCodeStopped, Confirmed: unpulled == nil && !isApply(p.Labels[LabelRunType])}, nil
 			}
 			if unpulled != nil {
 				unpulled.ImagePull = observed.observe(unpulled.ImagePull)
@@ -705,13 +707,32 @@ func containerImagePull(containers []k8s.Container, status k8s.ContainerStatus) 
 
 // Kill deletes the pod with grace for the executor to report.
 func (d *Kubernetes) Kill(ctx context.Context, p Placement, grace time.Duration) error {
+	if p.Ended && isApply(p.Labels[LabelRunType]) {
+		var pod k8s.Pod
+		if err := d.Client.Get(ctx, k8s.Pods, d.Namespace, p.ID, &pod); err == nil {
+			if p.podUID != "" && pod.UID != p.podUID {
+				return nil
+			}
+			// Let Wait read the terminal status before Remove deletes it.
+			if exit, done := exitOf(pod, d.placementTimeout()); done && exit.Confirmed {
+				return nil
+			}
+		}
+	}
+	err := d.Client.Delete(ctx, k8s.Pods, d.Namespace, p.ID, int(grace.Seconds()))
+	if errors.Is(err, k8s.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	d.mu.Lock()
 	if d.killed == nil {
 		d.killed = map[string]bool{}
 	}
 	d.killed[p.ID] = true
 	d.mu.Unlock()
-	return d.deletePod(ctx, p.ID, grace)
+	return nil
 }
 
 func (d *Kubernetes) deletePod(ctx context.Context, id string, grace time.Duration) error {
@@ -898,7 +919,7 @@ func (d *Kubernetes) List(ctx context.Context, selector map[string]string) ([]Pl
 		exit, ended := exitOf(pod, d.placementTimeout())
 		// A pod that is being deleted starts nothing more.
 		canStart := ended && !exit.Confirmed && !isTerminal(pod) && pod.DeletionTimestamp == ""
-		out = append(out, Placement{ID: pod.Name, Node: pod.Spec.NodeName, Labels: placementLabels(pod), Ended: ended, CanStart: canStart, pull: new(pullObservation)})
+		out = append(out, Placement{ID: pod.Name, podUID: pod.UID, Node: pod.Spec.NodeName, Labels: placementLabels(pod), Ended: ended, CanStart: canStart, pull: new(pullObservation)})
 	}
 	return out, nil
 }

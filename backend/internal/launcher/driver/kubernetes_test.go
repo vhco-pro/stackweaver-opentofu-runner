@@ -262,6 +262,76 @@ func TestKubernetesWaitAndKill(t *testing.T) {
 	}
 }
 
+func TestKubernetesApplyDisappearanceDoesNotProveStop(t *testing.T) {
+	for _, missing := range []bool{true, false} {
+		name := "delete accepted"
+		if missing {
+			name = "delete returns not found"
+		}
+		t.Run(name, func(t *testing.T) {
+			_, d := newKubeDriver(t)
+			req := kubeRequest()
+			req.RunType = "apply-destroy"
+			p, err := d.Place(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if missing {
+				if err := d.Client.Delete(t.Context(), k8s.Pods, d.Namespace, p.ID, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := d.Kill(t.Context(), p, time.Second); err != nil {
+				t.Fatal(err)
+			}
+			exit, err := d.Wait(t.Context(), p)
+			if exit.Confirmed || missing && !errors.Is(err, ErrNotFound) {
+				t.Errorf("waiting for missing apply pod = %+v, %v, want an unproven stop", exit, err)
+			}
+		})
+	}
+}
+
+func TestKubernetesRecoveredApplyRequiresOriginalPodExit(t *testing.T) {
+	for _, replaced := range []bool{false, true} {
+		name := "original pod terminated"
+		if replaced {
+			name = "same name with a different UID"
+		}
+		t.Run(name, func(t *testing.T) {
+			f, d := newKubeDriver(t)
+			req := kubeRequest()
+			req.RunType = "apply"
+			p, err := d.Place(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.finish(p.ID, exitCodeStopped, 0)
+			inventory, err := d.List(t.Context(), map[string]string{LabelJob: req.JobID})
+			if err != nil || len(inventory) != 1 || !inventory[0].Ended {
+				t.Fatalf("inventory = %+v, %v, want the ended apply", inventory, err)
+			}
+			p = inventory[0]
+			if replaced {
+				f.mu.Lock()
+				f.objects["/api/v1/namespaces/jobs/pods/"+p.ID]["metadata"].(map[string]any)["uid"] = "replacement"
+				f.mu.Unlock()
+			}
+			if err := d.Kill(t.Context(), p, time.Second); err != nil {
+				t.Fatal(err)
+			}
+			exit, err := d.Wait(t.Context(), p)
+			if replaced {
+				if exit.Confirmed || !errors.Is(err, ErrNotFound) {
+					t.Errorf("waiting for original pod = %+v, %v, want an unproven stop", exit, err)
+				}
+			} else if err != nil || exit.Code != exitCodeStopped || !exit.Confirmed {
+				t.Errorf("waiting for terminated pod = %+v, %v, want its confirmed exit", exit, err)
+			}
+		})
+	}
+}
+
 // A failed pod on a pool that keeps failures stays until its window has passed and the launcher
 // sweeps it (#933, D4, AC25).
 func TestKubernetesKeepsAFailedPodThenReapsIt(t *testing.T) {

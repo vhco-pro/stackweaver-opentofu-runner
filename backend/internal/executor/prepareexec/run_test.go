@@ -231,6 +231,53 @@ func TestPrepare_ProviderMirror(t *testing.T) {
 	}
 }
 
+func TestPrepare_NodeUsesTheJobCAUnlessConfigured(t *testing.T) {
+	const extraCA = "test operator CA"
+	const nodeCA = "NODE_EXTRA_CA_CERTS"
+	t.Setenv(nodeCA, "")
+	if err := os.Unsetenv(nodeCA); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		mirror   *runnercontract.Mirror
+		override *string
+		want     string
+	}{
+		{name: "job bundle", mirror: &runnercontract.Mirror{CACertificates: extraCA}, want: "job bundle"},
+		{name: "image override", mirror: &runnercontract.Mirror{CACertificates: extraCA}, override: new("/image/ca.pem"), want: "/image/ca.pem"},
+		{name: "empty image override", mirror: &runnercontract.Mirror{CACertificates: extraCA}, override: new("")},
+		{name: "no job bundle", want: "unset"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.override != nil {
+				t.Setenv(nodeCA, *tc.override)
+			}
+			api, res := run(t, &runnercontract.PreparationJob{
+				Tool: "test-tool", Directory: "infra", TofuVersion: "1.13.14",
+				Command: `mkdir -p out/app
+if [ -n "${SSL_CERT_FILE-}" ] && [ "${NODE_EXTRA_CA_CERTS-unset}" = "$SSL_CERT_FILE" ]; then
+    printf 'job bundle' > out/app/node-ca
+    cat "$NODE_EXTRA_CA_CERTS" > out/app/bundle
+else
+    printf '%s' "${NODE_EXTRA_CA_CERTS-unset}" > out/app/node-ca
+fi`,
+				Source: archiveOf(t, map[string]string{"infra/package.json": "{}"}),
+			}, 0, tc.mirror)
+			if res.Status != "completed" {
+				t.Fatalf("ended %q: %s\n%s", res.Status, res.ErrorMessage, api.output.String())
+			}
+			files := filesOf(t, api.archive)
+			if got := files["infra/out/app/node-ca"]; got != tc.want {
+				t.Errorf("Node CA = %q, want %q", got, tc.want)
+			}
+			if tc.want == "job bundle" && !strings.Contains(files["infra/out/app/bundle"], extraCA) {
+				t.Error("the file Node receives does not contain the operator CA")
+			}
+		})
+	}
+}
+
 func TestPrepare_Failures(t *testing.T) {
 	source := map[string]string{"infra/package.json": "{}", "infra/plain/readme": ""}
 	for name, tc := range map[string]struct {
