@@ -6,6 +6,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -129,6 +130,11 @@ func newCapture(a *gitHost, private ...string) *captureAPI {
 // fails the test when anything was left or written outside the capture's own directory.
 func (f *captureAPI) run(t *testing.T) (res Result, files map[string]string) {
 	t.Helper()
+	return f.runWithContext(t, t.Context())
+}
+
+func (f *captureAPI) runWithContext(t *testing.T, ctx context.Context) (res Result, files map[string]string) {
+	t.Helper()
 	srv := httptest.NewServer(f)
 	defer srv.Close()
 	exe, err := os.Executable()
@@ -139,7 +145,7 @@ func (f *captureAPI) run(t *testing.T) (res Result, files map[string]string) {
 	if f.stopped != nil {
 		interval = 20 * time.Millisecond
 	}
-	res = Execute(t.Context(), executor.NewClient(srv.URL, "job-token", "runner-1"), "wi-1", Options{WorkRoot: f.root, StatusInterval: interval, Askpass: exe})
+	res = Execute(ctx, executor.NewClient(srv.URL, "job-token", "runner-1"), "wi-1", Options{WorkRoot: f.root, StatusInterval: interval, Askpass: exe})
 	left := map[string]string{}
 	if err := filepath.WalkDir(f.root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || path == f.root {
@@ -659,21 +665,19 @@ func TestFetchGit_StoredData(t *testing.T) {
 // A capture that ends while a submodule's host does not answer publishes nothing and leaves nothing.
 func TestSubmodules_InterruptedFetch(t *testing.T) {
 	t.Parallel()
+	const returnLimit = 20 * time.Second
+	hang := func(ctx context.Context) { <-ctx.Done() }
 	setup := func(t *testing.T) (*gitHost, *captureAPI) {
 		a := newGitHost(t)
 		superproject(a, "../shared.git", a.commit("org/shared", map[string]string{"x.yml": "x"}, nil))
-		a.hangs["org/shared"] = true
+		a.hangs["org/shared"] = hang
 		return a, newCapture(a, "org/shared")
 	}
-	check := func(t *testing.T, a *gitHost, f *captureAPI, status, message string) {
+	check := func(t *testing.T, ctx context.Context, a *gitHost, f *captureAPI, status, message string) {
 		t.Helper()
-		start := time.Now()
-		res, _ := f.run(t)
+		res, _ := f.runWithContext(t, ctx)
 		if res.Status != status || !strings.Contains(res.ErrorMessage, message) || f.snapshot != nil {
 			t.Errorf("the capture ended %s (%s) with an archive of %d bytes, want it %s and nothing published", res.Status, res.ErrorMessage, len(f.snapshot), status)
-		}
-		if took := time.Since(start); took > 20*time.Second {
-			t.Errorf("the capture ended after %s", took)
 		}
 		if len(a.requests("org/shared")) == 0 {
 			t.Error("the capture ended before it asked the submodule's host")
@@ -682,11 +686,42 @@ func TestSubmodules_InterruptedFetch(t *testing.T) {
 	t.Run("canceled", func(t *testing.T) {
 		a, f := setup(t)
 		f.stopped = func() bool { return len(a.requests("org/shared")) > 0 }
-		check(t, a, f, "canceled", "stopped")
+		start := time.Now()
+		check(t, t.Context(), a, f, "canceled", "stopped")
+		if took := time.Since(start); took > returnLimit {
+			t.Errorf("the canceled capture ended after %s", took)
+		}
 	})
 	t.Run("out of time", func(t *testing.T) {
 		a, f := setup(t)
+		guard, cancelGuard := context.WithTimeoutCause(t.Context(), time.Minute, errors.New("capture test watchdog expired"))
+		defer cancelGuard()
+		ctx, expire := context.WithCancelCause(guard)
+		defer expire(nil)
+		requestedAt := make(chan time.Time, 1)
+		// Start the fetch deadline when the host receives the request.
+		a.hangs["org/shared"] = func(request context.Context) {
+			select {
+			case requestedAt <- time.Now():
+			default:
+			}
+			timer := time.AfterFunc(3*time.Second, func() { expire(context.DeadlineExceeded) })
+			defer timer.Stop()
+			<-request.Done()
+		}
+		check(t, ctx, a, f, "failed", executor.ErrInterrupted.Error())
+		if cause := context.Cause(ctx); cause != context.DeadlineExceeded {
+			t.Fatalf("the capture ended with context cause %v, want the stalled fetch deadline", cause)
+		}
+		if took := time.Since(<-requestedAt); took > returnLimit {
+			t.Errorf("the capture ended %s after the submodule request", took)
+		}
+	})
+	t.Run("work item time limit", func(t *testing.T) {
+		a := newGitHost(t)
+		a.hangs["org/main"] = hang
+		f := newCapture(a)
 		f.arts.TimeoutSeconds = 3
-		check(t, a, f, "failed", "exceeded its time limit of 3s")
+		f.mustFail(t, "exceeded its time limit of 3s")
 	})
 }

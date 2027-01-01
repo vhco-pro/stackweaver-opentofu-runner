@@ -10,6 +10,7 @@ package syncexec
 
 import (
 	"bytes"
+	"context"
 	"encoding/pem"
 	"errors"
 	"net/http"
@@ -213,9 +214,9 @@ type gitHost struct {
 
 	mu        sync.Mutex
 	log       []gitRequest
-	tokens    map[string]string // repository to the token it takes, user x-access-token; absent is public
-	redirects map[string]string // repository to the base URL its requests are redirected to
-	hangs     map[string]bool   // repositories whose requests get no answer until git gives up
+	tokens    map[string]string                // repository to the token it takes, user x-access-token; absent is public
+	redirects map[string]string                // repository to the base URL its requests are redirected to
+	hangs     map[string]func(context.Context) // repositories whose requests wait for Git to give up
 }
 
 // gitRequest is one request a gitHost got.
@@ -234,7 +235,7 @@ func newGitHost(t *testing.T) *gitHost {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &gitHost{t: t, root: t.TempDir(), tokens: map[string]string{}, redirects: map[string]string{}, hangs: map[string]bool{}}
+	h := &gitHost{t: t, root: t.TempDir(), tokens: map[string]string{}, redirects: map[string]string{}, hangs: map[string]func(context.Context){}}
 	backend := &cgi.Handler{Path: gitPath, Args: []string{"http-backend"}, Env: []string{"GIT_PROJECT_ROOT=" + filepath.Join(h.root, "served"), "GIT_HTTP_EXPORT_ALL=1"}}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		repo := strings.TrimPrefix(r.URL.Path, "/")
@@ -247,8 +248,8 @@ func newGitHost(t *testing.T) *gitHost {
 		want, private := h.tokens[repo]
 		redirect, hang := h.redirects[repo], h.hangs[repo]
 		h.mu.Unlock()
-		if hang {
-			<-r.Context().Done()
+		if hang != nil {
+			hang(r.Context())
 			return
 		}
 		if redirect != "" {
