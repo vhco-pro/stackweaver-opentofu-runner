@@ -13,8 +13,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
-	"time"
 
 	"github.com/michielvha/stackweaver/backend/internal/executor"
 	"github.com/michielvha/stackweaver/core/runnercontract"
@@ -222,28 +222,40 @@ func TestComparisonPathBudgets(t *testing.T) {
 	}
 }
 
+// expiringContext reaches its deadline when expired is closed.
+type expiringContext struct {
+	context.Context
+	expired chan struct{}
+}
+
+func (c *expiringContext) Done() <-chan struct{} { return c.expired }
+
+func (c *expiringContext) Err() error {
+	select {
+	case <-c.expired:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
 func TestComparisonStopsWhenFetchExceedsBudget(t *testing.T) {
 	t.Run("timeout", func(t *testing.T) {
 		server := gitfixture.NewHTTPS(t)
-		started := make(chan struct{})
+		// The deadline passes when the host has the request, so a slow start of Git cannot use it up.
+		ctx := &expiringContext{Context: t.Context(), expired: make(chan struct{})}
+		var once sync.Once
 		server.Before(func(w http.ResponseWriter, r *http.Request) bool {
-			close(started)
+			once.Do(func() { close(ctx.expired) })
 			<-r.Context().Done()
 			return true
 		})
-		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-		defer cancel()
 		cl, _ := newTestCloner(t, t.TempDir())
 		src := &runnercontract.CloneSource{URL: server.Address + "/r", Branch: "main", CheckAddress: true, PrivateHost: true, CACertificate: server.CA}
 		commit := strings.Repeat("a", 40)
 		got := cl.compare(ctx, src, &runnercontract.ComparisonRequest{BaseCommit: commit, HeadCommit: commit}, t.TempDir(), nil)
 		if got.Reason != "timeout" {
 			t.Fatalf("stalled fetch = %+v", got)
-		}
-		select {
-		case <-started:
-		default:
-			t.Fatal("the timeout elapsed before starting the fetch")
 		}
 	})
 	t.Run("disk", func(t *testing.T) {
