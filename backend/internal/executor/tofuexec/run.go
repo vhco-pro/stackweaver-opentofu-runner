@@ -30,6 +30,7 @@ import (
 	"github.com/michielvha/stackweaver/backend/internal/executor"
 	"github.com/michielvha/stackweaver/backend/internal/executor/cachedesc"
 	"github.com/michielvha/stackweaver/backend/internal/executor/identity"
+	"github.com/michielvha/stackweaver/backend/internal/executor/outputmask"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 	"github.com/michielvha/stackweaver/core/services/logparser"
 	"github.com/michielvha/stackweaver/core/tofu"
@@ -43,6 +44,8 @@ type Job struct {
 	RunType string
 	lock    *providerLockCheck
 	cache   *cacheUse
+	// mask hides the run's sensitive values in what the executor reports; nil hides nothing.
+	mask *outputmask.Mask
 }
 
 // Options tune an execution; the zero value is what production uses.
@@ -91,15 +94,16 @@ func Execute(ctx context.Context, c *executor.Client, job Job, opts Options) Res
 		if errors.Is(err, runnercontract.ErrUnknownVersion) {
 			c.ReportRefusal(ctx, job.ID, phase, err)
 		} else {
-			writeLogLine(ctx, c, job.ID, phase, failureLog(c, phase, "", fmt.Errorf("downloading the run's inputs: %w", err)), io.Discard)
+			writeLogLine(ctx, c, job, phase, failureLog(c, phase, "", fmt.Errorf("downloading the run's inputs: %w", err)), io.Discard)
 		}
 		res := Result{Status: "failed", ExitCode: 1, Err: err, Output: fmt.Sprintf("Failed to download artifacts: %v", err)}
 		complete(ctx, c, job, res, "", false, nil)
 		return res
 	}
+	job.mask = newRunMask(&arts)
 	job.lock = &providerLockCheck{assignment: arts.ProviderLock, log: func(line string) {
 		_, _, phase := phaseArgs(job.RunType, "", "", nil)
-		writeLogLine(ctx, c, job.ID, phase, line+"\n", io.Discard)
+		writeLogLine(ctx, c, job, phase, line+"\n", io.Discard)
 	}}
 	if job.lock.readonly() {
 		for _, name := range []string{"TF_CLI_CONFIG_FILE", "TF_PLUGIN_CACHE_DIR", "TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE"} {
@@ -110,7 +114,7 @@ func Execute(ctx context.Context, c *executor.Client, job Job, opts Options) Res
 	}
 	if guarded || arts.MutationClaim != nil {
 		if job.lock.readonly() && arts.Cache != nil {
-			job.cache = newCacheUse(c, opts.CacheDir, arts.Cache, "", opts.CacheRemoteExhausted)
+			job.cache = newCacheUse(c, opts.CacheDir, arts.Cache, "", opts.CacheRemoteExhausted, job.mask)
 		}
 		res := runPreparedMutation(ctx, c, job, &arts, opts.MutationSupervisor)
 		complete(ctx, c, job, res, "", false, nil)
@@ -130,7 +134,7 @@ func Execute(ctx context.Context, c *executor.Client, job Job, opts Options) Res
 
 // complete reports a phase's result, with the plan's resource counts after a successful plan.
 func complete(ctx context.Context, c *executor.Client, job Job, res Result, planJSON string, refreshOnly bool, generated *map[string]string) {
-	req := runnercontract.JobCompleteRequest{Status: res.Status, ExitCode: res.ExitCode, Output: res.Output, StateLost: res.stateLost, GeneratedTFCEnvironment: generated}
+	req := runnercontract.JobCompleteRequest{Status: res.Status, ExitCode: res.ExitCode, Output: job.mask.WrappedLines(res.Output), StateLost: res.stateLost, GeneratedTFCEnvironment: generated}
 	if job.lock != nil {
 		req.ProviderLock = job.lock.observation
 	}
@@ -145,7 +149,7 @@ func complete(ctx context.Context, c *executor.Client, job Job, res Result, plan
 				msg += "\n\nOutput:\n" + res.Output
 			}
 		}
-		req.ErrorMessage = msg
+		req.ErrorMessage = job.mask.WrappedLines(msg)
 	}
 	if planJSON != "" && res.Status == "completed" {
 		meta := parsePlanJSON(planJSON, refreshOnly)
@@ -167,6 +171,9 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	if job.lock == nil {
 		job.lock = &providerLockCheck{assignment: arts.ProviderLock}
 	}
+	if job.mask == nil {
+		job.mask = newRunMask(arts)
+	}
 	stdout, stderr := io.Writer(os.Stdout), io.Writer(os.Stderr)
 	if opts.Console != nil {
 		stdout, stderr = opts.Console, opts.Console
@@ -178,7 +185,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		return Result{Status: "failed", ExitCode: 1, Output: output, Err: err}, ""
 	}
 	failed := func(output string, err error) (Result, string) {
-		writeLogLine(ctx, c, job.ID, logPhase, failureLog(c, logPhase, "", job.lock.unreported(err)), stdout)
+		writeLogLine(ctx, c, job, logPhase, failureLog(c, logPhase, "", job.lock.unreported(err)), stdout)
 		return reported(output, err)
 	}
 	workDir, err := os.MkdirTemp("", "terraform-job-"+job.ID)
@@ -206,7 +213,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		return failed("", fmt.Errorf("creating the cache directory: %w", err))
 	}
 	defer func() { _ = os.RemoveAll(scratch) }()
-	cache := newCacheUse(c, opts.CacheDir, arts.Cache, scratch, opts.CacheRemoteExhausted)
+	cache := newCacheUse(c, opts.CacheDir, arts.Cache, scratch, opts.CacheRemoteExhausted, job.mask)
 	cache.placeProviders(ctx)
 
 	terraformDir := workDir
@@ -253,6 +260,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	// Init resolves module sources from the configuration before apply reads the saved plan.
 	initEnv := engineEnv()
 	tfEnv := initEnv
+	maskEnvironment(job.mask, initEnv)
 
 	// Only ephemeral inputs get a fresh variable file during saved-plan apply.
 	_, isPlan, _ := phaseArgs(job.RunType, "", "", nil)
@@ -317,14 +325,14 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 			opening = c.ApplyLogHeader(engine)
 		}
 	}
-	writeLogLine(ctx, c, job.ID, logPhase, opening, stdout)
+	writeLogLine(ctx, c, job, logPhase, opening, stdout)
 	if isPlan {
 		for _, typ := range ignored {
-			writeLogLine(ctx, c, job.ID, logPhase, fmt.Sprintf("Ignoring backend %q: state for this run is stored in the workspace.\n", typ), stdout)
+			writeLogLine(ctx, c, job, logPhase, fmt.Sprintf("Ignoring backend %q: state for this run is stored in the workspace.\n", typ), stdout)
 		}
 	}
 	if warning := vault.Warning(); warning != "" {
-		writeLogLine(ctx, c, job.ID, logPhase, vaultWarningLine(warning), stdout)
+		writeLogLine(ctx, c, job, logPhase, vaultWarningLine(warning), stdout)
 	}
 	if err != nil {
 		return reported("", errors.New(strings.TrimSuffix(engine, "\n")))
@@ -370,8 +378,8 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	}
 	// init fetches the module sources; private git:: modules get the credential the organization
 	// granted the workspace, through the broker, which closes before plan or apply starts (#1384).
-	logLine := func(line string) { writeLogLine(ctx, c, job.ID, logPhase, line+"\n", stdout) }
-	out, err := initWithGitCredentials(ctx, jobGitCredentials{c: c, jobID: job.ID}, secrets.Dir(), self, initEnv, logLine,
+	logLine := func(line string) { writeLogLine(ctx, c, job, logPhase, line+"\n", stdout) }
+	out, err := initWithGitCredentials(ctx, maskedCredentials{jobGitCredentials{c: c, jobID: job.ID}, job.mask}, secrets.Dir(), self, initEnv, logLine,
 		func(env []string, started func(pid int)) ([]byte, error) {
 			initArgs := []string{"init", "-no-color", "-input=false", "-reconfigure"}
 			if job.lock.readonly() {
@@ -387,7 +395,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 			return executor.CombinedOutputStarted(ctx, initCmd, started)
 		})
 	if err := job.lock.after(terraformDir, dataDir, cache, err); err != nil {
-		writeLogLine(ctx, c, job.ID, logPhase, failureLog(c, logPhase, string(out), job.lock.unreported(err)), stdout)
+		writeLogLine(ctx, c, job, logPhase, failureLog(c, logPhase, string(out), job.lock.unreported(err)), stdout)
 		return reported(string(out), fmt.Errorf("initializing OpenTofu: %w", err))
 	}
 	if err := verifyInitializedBackend(dataDir); err != nil {
@@ -405,7 +413,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 
 	var planned []logparser.PlannedResource
 	if !isPlan {
-		planned = plannedResources(ctx, tfBinary, terraformDir, tfEnv, planPath)
+		planned = plannedResources(ctx, tfBinary, terraformDir, tfEnv, planPath, job.mask)
 	}
 
 	if err := verifyPlanningStateFile(arts.StateInput, terraformDir); err != nil {
@@ -450,7 +458,8 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	fullOutput := executor.NewTail(executor.MaxReportedOutput)
 	// API cancellation stops the engine. Log delivery uses the placement's grace.
 	streamer := newStreamWriter(ctx, c, job.ID, logPhase, planned)
-	cmd.Stdout, cmd.Stderr = jobOutputWriters(streamer, fullOutput, stdout, stderr)
+	output := newEngineOutput(job.mask, streamer, fullOutput, stdout, stderr)
+	cmd.Stdout, cmd.Stderr = output.stdout, output.stderr
 	// The log opens with what the organization's cache supplied (AC33).
 	if line := cache.summary(); line != "" {
 		_, _ = cmd.Stdout.Write([]byte(line))
@@ -461,6 +470,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		restored = readRestoredState(terraformDir)
 	}
 	runErr := executor.Run(runCtx, cmd)
+	output.flush()
 
 	// Fix the command's outcome before delivering state and logs. A stop during that delivery
 	// cannot interrupt an apply that already succeeded.
@@ -480,6 +490,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	var stateErr error
 	if !isPlan {
 		logState := func(line string) {
+			line = job.mask.WrappedLines(line)
 			_, _ = io.WriteString(stdout, line)
 			streamer.writeDiagnostic(line)
 		}
@@ -1043,12 +1054,13 @@ func keptStateError(kept *executor.StateKeptError) error {
 		"Compare this log with your infrastructure before the next run", kept.Reason)
 }
 
-// writeLogLine copies executor output to the console and the run's phase log.
-func writeLogLine(ctx context.Context, c *executor.Client, jobID, phase, line string, console io.Writer) {
+// writeLogLine copies executor output, masked, to the console and the run's phase log.
+func writeLogLine(ctx context.Context, c *executor.Client, job Job, phase, line string, console io.Writer) {
+	line = job.mask.WrappedLines(line)
 	_, _ = io.WriteString(console, line)
 	sendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	if err := c.Output(sendCtx, jobID, runnercontract.JobOutputRequest{Output: line, Stream: phase}); err != nil {
+	if err := c.Output(sendCtx, job.ID, runnercontract.JobOutputRequest{Output: line, Stream: phase}); err != nil {
 		logger.Warnf("Failed to send job output: %v", err)
 	}
 }
@@ -1124,11 +1136,11 @@ func restorePlanLockFile(planPath, terraformDir string) {
 	}
 }
 
-func plannedResources(ctx context.Context, tfBinary, dir string, env []string, planPath string) []logparser.PlannedResource {
+func plannedResources(ctx context.Context, tfBinary, dir string, env []string, planPath string, mask *outputmask.Mask) []logparser.PlannedResource {
 	planJSON, err := extractPlanJSON(ctx, tfBinary, dir, env, planPath)
 	if err != nil {
 		// Only the apply's progress starts from these; the apply itself reads the plan.
-		logger.Warnf("Listing the planned resources: %v", err)
+		logger.Warnf("Listing the planned resources: %s", mask.WrappedLines(err.Error()))
 		return nil
 	}
 	var plan map[string]any

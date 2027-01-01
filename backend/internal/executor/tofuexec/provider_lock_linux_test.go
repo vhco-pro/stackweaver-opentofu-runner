@@ -110,7 +110,7 @@ func TestGuardedProviderLockCache(t *testing.T) {
 		artifacts:  h.api.artifacts,
 	}
 	job := Job{ID: h.api.artifacts.JobID, lock: &providerLockCheck{assignment: assignment}}
-	job.cache = newCacheUse(h.client, "", h.api.artifacts.Cache, "", false)
+	job.cache = newCacheUse(h.client, "", h.api.artifacts.Cache, "", false, nil)
 	fetch := func(_ context.Context, _ runnercontract.BlobRef, _, dest string, _ int64) error {
 		return os.WriteFile(dest, []byte("plan"), 0o600)
 	}
@@ -225,7 +225,7 @@ func TestProviderLockEngineGuarded(t *testing.T) {
 					reserve:    retention.Reservation{Backing: backing.Backing}, scope: scope, artifacts: *artifacts,
 				}
 				job := Job{ID: artifacts.JobID, lock: &providerLockCheck{assignment: artifacts.ProviderLock}}
-				job.cache = newCacheUse(h.client, "", artifacts.Cache, "", false)
+				job.cache = newCacheUse(h.client, "", artifacts.Cache, "", false, nil)
 				var marker string
 				fetch := func(_ context.Context, _ runnercontract.BlobRef, _, dest string, _ int64) error {
 					_, marker = lockOverride(t, filepath.Dir(dest))

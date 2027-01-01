@@ -13,6 +13,7 @@ import (
 	"github.com/michielvha/logger"
 	"github.com/michielvha/stackweaver/backend/internal/executor"
 	"github.com/michielvha/stackweaver/backend/internal/executor/cachedesc"
+	"github.com/michielvha/stackweaver/backend/internal/executor/outputmask"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 	"github.com/michielvha/stackweaver/core/tofu"
 )
@@ -34,6 +35,7 @@ type cacheUse struct {
 	tofuVersion string
 	// supplied are the providers placed from the cache, "source version", in order.
 	supplied []string
+	mask     *outputmask.Mask // for what it logs
 	// fromAPI counts the entries fetched through the blob route rather than the launcher's
 	// node-local copy.
 	fromAPI int
@@ -41,8 +43,8 @@ type cacheUse struct {
 
 func jobPlatform() string { return runtime.GOOS + "_" + runtime.GOARCH }
 
-func newCacheUse(c *executor.Client, dir string, desc *runnercontract.CacheDescriptor, scratch string, remoteExhausted bool) *cacheUse {
-	return &cacheUse{cache: executor.NewCache(c, dir, remoteExhausted), desc: desc, scratch: scratch, fromCache: map[string]bool{}}
+func newCacheUse(c *executor.Client, dir string, desc *runnercontract.CacheDescriptor, scratch string, remoteExhausted bool, mask *outputmask.Mask) *cacheUse {
+	return &cacheUse{cache: executor.NewCache(c, dir, remoteExhausted), desc: desc, scratch: scratch, fromCache: map[string]bool{}, mask: mask}
 }
 
 // entries are the descriptor's entries of kind for this platform.
@@ -118,7 +120,7 @@ func (u *cacheUse) tofuBinary(ctx context.Context, version, releases string) (st
 		from, err := u.cache.Fetch(ctx, e, zip)
 		if err != nil || from == executor.SourceNone {
 			if err != nil {
-				logger.Warnf("The cached tofu %s could not be used: %v", version, err)
+				logger.Warnf("The cached tofu %s could not be used: %s", version, u.mask.Text(err.Error()))
 			}
 			continue
 		}
@@ -132,11 +134,11 @@ func (u *cacheUse) tofuBinary(ctx context.Context, version, releases string) (st
 			}
 			return path, engineSource{kind: sourceCache}, nil
 		}
-		logger.Warnf("Installing the cached tofu %s failed: %v", version, err)
+		logger.Warnf("Installing the cached tofu %s failed: %s", version, u.mask.Text(err.Error()))
 	}
 	path, dl, err := tofu.ResolveBinaryReporting(version, releases) //nolint:contextcheck // core/tofu resolves once per job with its own deadline
 	if err != nil {
-		logger.Errorf("Could not get opentofu %s: %v", version, err)
+		logger.Errorf("Could not get opentofu %s: %s", version, u.mask.Text(err.Error()))
 		return "", src, err
 	}
 	if dl == nil {

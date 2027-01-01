@@ -21,11 +21,11 @@ import (
 	"github.com/michielvha/stackweaver/core/settings"
 )
 
-// TestJobOutputWritersConcurrentStreams pins AUD-028: os/exec copies stdout and stderr on two
+// TestEngineOutputConcurrentStreams pins AUD-028: os/exec copies stdout and stderr on two
 // goroutines when the writers differ, so both must be able to write the shared streamer and
 // output buffer at once. Run with -race to catch a regression; without it the byte counts below
 // still catch lost writes.
-func TestJobOutputWritersConcurrentStreams(t *testing.T) {
+func TestEngineOutputConcurrentStreams(t *testing.T) {
 	var (
 		mu       sync.Mutex
 		received strings.Builder
@@ -46,13 +46,13 @@ func TestJobOutputWritersConcurrentStreams(t *testing.T) {
 	streamer := newStreamWriter(t.Context(), executor.NewClient(srv.URL, "token", "runner-1"), "run-1", "plan", nil)
 	fullOutput := &bytes.Buffer{}
 
-	stdout, stderr := jobOutputWriters(streamer, fullOutput, io.Discard, io.Discard)
+	out := newEngineOutput(nil, streamer, fullOutput, io.Discard, io.Discard)
 
 	const writesPerStream = 500
 	line := strings.Repeat("x", 63) + "\n" // 64 bytes: crosses the 4KB flush threshold repeatedly
 
 	var wg sync.WaitGroup
-	for _, w := range []io.Writer{stdout, stderr} {
+	for _, w := range []io.Writer{out.stdout, out.stderr} {
 		wg.Go(func() {
 			for range writesPerStream {
 				if _, err := w.Write([]byte(line)); err != nil {
@@ -639,7 +639,7 @@ func TestStreamWriter_ReplaysUnacknowledgedDiagnosticsBeforeEngineOutput(t *test
 		client := executor.NewClient("http://control.example.test", "token", "runner-1")
 		client.ReportPreflight(t.Context(), "run-1", "apply", executor.PreflightNotices{LimitsReport: "launcher notice"})
 		opening := "OpenTofu engine source\n"
-		writeLogLine(t.Context(), client, "run-1", "apply", opening, io.Discard)
+		writeLogLine(t.Context(), client, Job{ID: "run-1"}, "apply", opening, io.Discard)
 		recovered = true
 		streamer := newStreamWriter(t.Context(), client, "run-1", "apply", nil)
 		const engine = "engine output\n"

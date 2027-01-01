@@ -79,6 +79,9 @@ func runPreparedMutation(ctx context.Context, client *executor.Client, job Job, 
 			return fail(errors.New("mutation admission returned an unrequested variable"))
 		}
 	}
+	if job.mask != nil {
+		maskSensitiveValues(job.mask, receipt.SensitiveValues)
+	}
 	runCtx, cancel := context.WithDeadline(ctx, receipt.ExecutionDeadline)
 	defer cancel()
 	if err := runCtx.Err(); err != nil {
@@ -89,7 +92,7 @@ func runPreparedMutation(ctx context.Context, client *executor.Client, job Job, 
 	defer func() {
 		opening := client.ApplyLogHeader("")
 		if result.warning != "" {
-			opening += vaultWarningLine(result.warning)
+			opening += job.mask.Text(vaultWarningLine(result.warning))
 		}
 		logCtx, finishLog := context.WithTimeout(context.WithoutCancel(ctx), min(10*time.Second, time.Until(receipt.ReportDeadline)/2))
 		defer finishLog()
