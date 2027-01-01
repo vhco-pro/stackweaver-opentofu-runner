@@ -17,7 +17,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -40,6 +42,10 @@ const (
 type Mask struct {
 	mu    sync.RWMutex
 	forms []string // every form of every value, longest first
+	// starts holds the first bytes of every form, for a quick look at a text that holds none of them.
+	starts startSet
+	// wraps are the ways to break a form of one line at a space, by the last byte before the break.
+	wraps [256][]wrap
 	// short is the values Add leaves visible in the output. Only Holds knows them.
 	short []string
 	// derived is the short values that are masked where they are the whole of a text (AddDerived).
@@ -246,6 +252,70 @@ func (m *Mask) AddSecrets(values ...string) {
 		return cmp.Or(cmp.Compare(len(b), len(a)), cmp.Compare(a, b))
 	})
 	m.forms = slices.Compact(m.forms)
+	m.starts, m.wraps = startSet{}, [256][]wrap{}
+	for _, form := range m.forms {
+		m.starts.add(form)
+		if strings.Contains(form, "\n") {
+			continue // its lines are forms of their own
+		}
+		for i := range len(form) {
+			// The engine drops all the white space at which it breaks a line.
+			if head, rest := form[:i], form[i:]; i > 0 && strings.TrimRightFunc(head, unicode.IsSpace) == head {
+				if rest = strings.TrimLeftFunc(rest, unicode.IsSpace); len(rest) < len(form)-i {
+					m.wraps[form[i-1]] = append(m.wraps[form[i-1]], wrap{head, rest})
+				}
+			}
+		}
+	}
+}
+
+// wrap is a form broken at white space.
+type wrap struct{ head, rest string }
+
+// startSet is the set of the first four bytes of texts.
+type startSet struct {
+	starts map[uint32]struct{}
+	bits   [1 << 10]uint64 // a hash of each start, which rules out nearly every other quickly
+	all    bool            // a text is shorter than four bytes, so that the set cannot tell
+}
+
+func startBit(start uint32) (word, bit uint32) {
+	hash := start * 2654435761 >> 16
+	return hash >> 6, hash & 63
+}
+
+func (s *startSet) add(text string) {
+	if len(text) < 4 {
+		s.all = true
+		return
+	}
+	start := uint32(text[0])<<24 | uint32(text[1])<<16 | uint32(text[2])<<8 | uint32(text[3])
+	if s.starts == nil {
+		s.starts = map[uint32]struct{}{}
+	}
+	s.starts[start] = struct{}{}
+	word, bit := startBit(start)
+	s.bits[word] |= 1 << bit
+}
+
+// mayOccur reports whether one of the texts can be in s.
+func (s *startSet) mayOccur(in string) bool {
+	if s.all {
+		return true
+	}
+	var start uint32
+	for i := range len(in) {
+		start = start<<8 | uint32(in[i])
+		if i < 3 {
+			continue
+		}
+		if word, bit := startBit(start); s.bits[word]&(1<<bit) != 0 {
+			if _, ok := s.starts[start]; ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Text returns s with every masked value replaced, and the start of one that Ansible cut off. A nil
@@ -256,6 +326,9 @@ func (m *Mask) Text(s string) string {
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if !m.starts.mayOccur(s) {
+		return s
+	}
 	for _, form := range m.forms {
 		s = strings.ReplaceAll(s, form, maskedValue)
 	}
@@ -346,6 +419,79 @@ func (m *Mask) StderrLine(s string, rests []string) (string, []string) {
 	}
 	return masked + newline, next
 }
+
+// WrappedLine masks a line of text that OpenTofu can have wrapped, which it does at white space only. rests is what
+// may follow of a value the previous line ended in; the second result is that for the next line.
+func (m *Mask) WrappedLine(s string, rests []string) (string, []string) {
+	if m.hidesNothing() {
+		return s, nil
+	}
+	body := strings.TrimRight(s, "\r\n")
+	newline := s[len(body):]
+	masked := m.whole(body)
+	// The line starts with the rest of the value, or is a piece from its middle.
+	if text := strings.TrimLeft(body, " "); text != "" {
+		var next []string
+		for _, rest := range rests {
+			if after, ok := strings.CutPrefix(text, rest); ok && !startsWord(after) {
+				masked = body[:len(body)-len(text)] + maskedValue + m.whole(after)
+				next = nil
+				break
+			}
+			if after, ok := strings.CutPrefix(rest, strings.TrimRightFunc(text, unicode.IsSpace)); ok {
+				if shown := strings.TrimLeftFunc(after, unicode.IsSpace); shown != "" && shown != after {
+					next = append(next, shown)
+				}
+			}
+		}
+		if len(next) > 0 {
+			return maskedValue + newline, next
+		}
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if masked == "" {
+		return s, nil
+	}
+	var next []string
+	longest := 0
+	for _, w := range m.wraps[masked[len(masked)-1]] {
+		before, ok := strings.CutSuffix(masked, w.head)
+		if !ok || endsWord(before) {
+			continue
+		}
+		next = append(next, w.rest)
+		longest = max(longest, len(w.head))
+	}
+	// A shorter piece is as likely an ordinary word. It stays, and the rest is masked.
+	if longest >= minMaskedLen {
+		masked = masked[:len(masked)-longest] + maskedValue
+	}
+	if masked == body {
+		return s, next
+	}
+	return masked + newline, next
+}
+
+// WrappedLines masks text of several lines as WrappedLine does.
+func (m *Mask) WrappedLines(s string) string {
+	if m.hidesNothing() {
+		return s
+	}
+	var out strings.Builder
+	var rests []string
+	for line := range strings.Lines(s) {
+		line, rests = m.WrappedLine(line, rests)
+		out.WriteString(line)
+	}
+	return out.String()
+}
+
+func isWord(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
+
+func startsWord(s string) bool { r, _ := utf8.DecodeRuneInString(s); return isWord(r) }
+
+func endsWord(s string) bool { r, _ := utf8.DecodeLastRuneInString(s); return isWord(r) }
 
 // Line masks one line of output. In a structured event of the callback the text values are masked, and in
 // what a task returned the names too, so that the event still parses and keeps its own names. A line without
@@ -653,7 +799,7 @@ func numberTexts(literal string) []string {
 
 // printedForms is value as it is, and as it appears inside a JSON string, a Python string, a YAML
 // string and a shell-quoted argument, which is how Ansible prints the arguments of a task and of a
-// command.
+// command, and inside a Go string and an HCL string, which is how OpenTofu prints a value.
 func printedForms(value string) []string {
 	forms := []string{value}
 	for _, escapeHTML := range []bool{false, true} {
@@ -667,7 +813,10 @@ func printedForms(value string) []string {
 		}
 	}
 	python := strings.NewReplacer(`\`, `\\`, `'`, `\'`, "\n", `\n`, "\r", `\r`, "\t", `\t`)
+	quoted := strconv.Quote(value)
+	quoted = quoted[1 : len(quoted)-1]
 	return append(forms,
+		quoted, strings.NewReplacer("${", "$${", "%{", "%%{").Replace(quoted),
 		python.Replace(value),
 		strings.NewReplacer(`\`, `\\`, "\n", `\n`, "\r", `\r`, "\t", `\t`).Replace(value),
 		strings.ReplaceAll(value, `'`, `''`),

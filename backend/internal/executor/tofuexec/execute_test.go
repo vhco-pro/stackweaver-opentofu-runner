@@ -50,6 +50,9 @@ rec="$STUB_RECORD"
 sub="$1"
 echo "$@" >> "$rec/calls"
 env > "$rec/$sub.env"
+[ -f "$rec/$sub-stderr" ] && cat "$rec/$sub-stderr" >&2
+[ -f "$rec/$sub-stdout" ] && cat "$rec/$sub-stdout"
+[ -f "$rec/$sub-fails" ] && exit 1
 case "$sub" in
 version)
   echo '{"terraform_version":"0.0.0-executetest"}' ;;
@@ -106,6 +109,7 @@ plan)
   echo "Plan: 1 to add, 0 to change, 0 to destroy."
   ;;
 show)
+  [ -f "$rec/show-stdout" ] && exit 0
   echo '{"resource_changes":[{"address":"null_resource.a","change":{"actions":["create"]}}]}'
   ;;
 apply)
@@ -120,7 +124,7 @@ apply)
   echo "null_resource.a: Creation complete after 0s [id=1]"
   echo ""
   echo "Apply complete! Resources: 1 added, 0 changed, 0 destroyed."
-  echo '{"version":4,"serial":2}' > terraform.tfstate
+  if [ -f "$rec/state" ]; then cat "$rec/state" > terraform.tfstate; else echo '{"version":4,"serial":2}' > terraform.tfstate; fi
   ;;
 esac
 exit 0

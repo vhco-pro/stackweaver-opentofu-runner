@@ -27,6 +27,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/michielvha/stackweaver/backend/internal/executor"
 	"github.com/michielvha/stackweaver/backend/internal/executor/identity"
+	"github.com/michielvha/stackweaver/backend/internal/executor/outputmask"
 	"github.com/michielvha/stackweaver/backend/internal/executor/retention"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 	"github.com/michielvha/stackweaver/core/tofu"
@@ -216,6 +217,7 @@ type linuxMutation struct {
 	temp       string // the engine's TMPDIR, empty where it uses /tmp
 	plan       string
 	artifacts  runnercontract.TofuArtifacts
+	mask       *outputmask.Mask
 	applyTFC   map[string]string
 	uid        uint32
 	gid        uint32
@@ -277,7 +279,7 @@ func (s *LinuxSupervisor) Prepare(ctx context.Context, job Job, artifacts *runne
 		scope.Close()
 		return nil, retention.ErrIsolationUnconfirmed
 	}
-	p := &linuxMutation{supervisor: s, scope: scope, reserve: reservation, artifacts: *artifacts, uid: uid, gid: gid}
+	p := &linuxMutation{supervisor: s, scope: scope, reserve: reservation, artifacts: *artifacts, uid: uid, gid: gid, mask: job.mask}
 	p.proof = runnercontract.MutationPreparation{
 		HoldID: holdID.String(), OrganizationID: claim.OrganizationID, PoolID: claim.PoolID, LauncherID: claim.LauncherID,
 		ReporterID: claim.ReporterID, WorkspaceID: claim.WorkspaceID, RunID: claim.RunID, Attempt: claim.Attempt, RunType: claim.RunType,
@@ -624,6 +626,11 @@ func (p *linuxMutation) Execute(ctx context.Context, receipt runnercontract.Muta
 	fail = func(err error) (Result, *RetainedMutationState) {
 		return Result{Status: "failed", ExitCode: 1, Err: err, warning: vault.Warning()}, nil
 	}
+	if p.mask == nil {
+		p.mask = newRunMask(&p.artifacts)
+	}
+	maskSensitiveValues(p.mask, receipt.SensitiveValues)
+	maskEnvironment(p.mask, environment)
 	args, err := p.applyArguments(secrets, receipt)
 	if err != nil {
 		return fail(err)
@@ -646,7 +653,7 @@ func (p *linuxMutation) Execute(ctx context.Context, receipt runnercontract.Muta
 	frameErr := <-finished
 	captureCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), p.supervisor.config.StopBudget)
 	defer finish()
-	private := diagnosticExcerpt(diagnosticStdout, diagnosticStderr)
+	private := diagnosticExcerpt(p.mask, diagnosticStdout, diagnosticStderr)
 	verifiedProgress := progress.signed(receipt, p.proof, p.supervisor.config.Signer)
 	var diagnosticErr error
 	for _, stream := range []struct {

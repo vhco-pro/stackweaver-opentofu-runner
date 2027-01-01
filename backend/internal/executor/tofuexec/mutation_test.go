@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/michielvha/stackweaver/backend/internal/executor"
+	"github.com/michielvha/stackweaver/backend/internal/executor/outputmask"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 )
 
@@ -215,6 +216,7 @@ func guardedOutput(t *testing.T, warning string) string {
 		case strings.HasSuffix(r.URL.Path, "/admit-mutation"):
 			_ = json.NewEncoder(w).Encode(runnercontract.MutationAdmissionResponse{Meta: runnercontract.MutationAdmissionReceipt{
 				HoldID: uuid.NewString(), PreparationSHA256: hex.EncodeToString(func() []byte { d := sha256.Sum256(raw); return d[:] }()), ExecutionDeadline: deadline, ReportDeadline: deadline,
+				SensitiveValues: []string{"hidden-in-warning"},
 			}})
 		case strings.HasSuffix(r.URL.Path, "/output"):
 			var req runnercontract.JobOutputRequest
@@ -225,9 +227,16 @@ func guardedOutput(t *testing.T, warning string) string {
 		}
 	}))
 	defer server.Close()
-	runPreparedMutation(t.Context(), executor.NewClient(server.URL, "test-reporter", ""), Job{ID: "run-test", RunType: "apply"}, &runnercontract.TofuArtifacts{
+	runPreparedMutation(t.Context(), executor.NewClient(server.URL, "test-reporter", ""), Job{ID: "run-test", RunType: "apply", mask: &outputmask.Mask{}}, &runnercontract.TofuArtifacts{
 		Plan: &runnercontract.PlanDescriptor{SHA256: proof.PlanSHA256, InvocationSHA256: proof.InvocationSHA256, StateInput: &state}, StateInput: &state,
 		MutationClaim: &runnercontract.MutationClaim{RunID: "run-test", RunType: "apply", Attempt: 1, ExecutionDeadline: deadline, ReportDeadline: deadline, PublicationProfile: profile},
 	}, &admissionSupervisor{request: runnercontract.MutationAdmissionRequest{Preparation: raw}, warning: warning})
 	return output.String()
+}
+
+func TestGuardedWarningIsMasked(t *testing.T) {
+	got := guardedOutput(t, "Warning: Vault answered hidden-in-warning.")
+	if strings.Contains(got, "hidden-in-warning") || !strings.Contains(got, "Vault answered ***.") {
+		t.Errorf("the apply log = %q", got)
+	}
 }

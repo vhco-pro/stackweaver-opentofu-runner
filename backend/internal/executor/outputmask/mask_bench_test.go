@@ -74,3 +74,38 @@ func BenchmarkLine(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkRunLog masks the lines of a run's log as the OpenTofu executor does, with as many values as a
+// large workspace has: 40 passwords, two keys of 50 lines and a sentence.
+func BenchmarkRunLog(b *testing.B) {
+	mask := &Mask{}
+	for i := range 40 {
+		mask.Add(fmt.Sprintf("%x-password-%02d", i*7919, i))
+	}
+	for key := range 2 {
+		var pem strings.Builder
+		pem.WriteString("-----BEGIN PRIVATE KEY-----\n")
+		for i := range 50 {
+			fmt.Fprintf(&pem, "%02d%s%d\n", i, strings.Repeat("QkFzZTY0", 7), key)
+		}
+		mask.Add(pem.String() + "-----END PRIVATE KEY-----\n")
+	}
+	mask.Add("a sentence of words that is secret as a whole")
+	var lines []string
+	size := 0
+	for i := 0; size < 1<<20; i++ {
+		line := fmt.Sprintf("      + tags_%d = \"environment-%d owner team-platform\" # forces replacement\n", i, i%9)
+		if i%3 == 0 {
+			line = fmt.Sprintf("module.network[%d].aws_subnet.private: Still creating... [%ds elapsed]\n", i, i%600)
+		}
+		lines, size = append(lines, line), size+len(line)
+	}
+	b.SetBytes(int64(size))
+	b.ReportAllocs()
+	for b.Loop() {
+		var rests []string
+		for _, line := range lines {
+			_, rests = mask.WrappedLine(line, rests)
+		}
+	}
+}

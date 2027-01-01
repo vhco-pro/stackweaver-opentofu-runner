@@ -5,6 +5,7 @@ package outputmask
 import (
 	"encoding/json"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -270,6 +271,87 @@ func TestLeafTexts_NumbersAsPythonPrintsThem(t *testing.T) {
 	} {
 		if got := LeafTexts(map[string]any{"n": []any{json.Number(literal)}}); !slices.Equal(got, want) {
 			t.Errorf("LeafTexts(%s) = %q, want %q", literal, got, want)
+		}
+	}
+}
+
+// OpenTofu wraps the text of an error at spaces, and drops the space it breaks at.
+func TestMask_WrappedLine(t *testing.T) {
+	mask := &Mask{}
+	mask.Add("one two three four", "abcdefghijklmnop", "wide  gap and\ttab")
+	for name, tc := range map[string]struct{ in, want []string }{
+		"at a space":               {[]string{"with one two\n", "three four, sorry\n"}, []string{"with ***\n", "***, sorry\n"}},
+		"over three lines":         {[]string{"with one two\n", "three\n", "four end\n"}, []string{"with ***\n", "***\n", "*** end\n"}},
+		"after a short piece":      {[]string{"with one\n", "two three four end\n"}, []string{"with one\n", "*** end\n"}},
+		"whole on one line":        {[]string{"with one two three four\n", "next\n"}, []string{"with ***\n", "next\n"}},
+		"without a last newline":   {[]string{"with one two\n", "three four"}, []string{"with ***\n", "***"}},
+		"at two spaces":            {[]string{"with wide  gap\n", "and\ttab end\n"}, []string{"with ***\n", "*** end\n"}},
+		"at a run of spaces":       {[]string{"with wide\n", "gap and\ttab end\n"}, []string{"with ***\n", "*** end\n"}},
+		"at a tab":                 {[]string{"with wide  gap and\n", "tab end\n"}, []string{"with ***\n", "*** end\n"}},
+		"a middle before a tab":    {[]string{"with wide\n", "gap and\n", "tab end\n"}, []string{"with ***\n", "***\n", "*** end\n"}},
+		"never inside a word":      {[]string{"with abcdefgh\n", "next\n"}, []string{"with abcdefgh\n", "next\n"}},
+		"the end of another word":  {[]string{"with someone two\n", "next\n"}, []string{"with someone two\n", "next\n"}},
+		"the start of other words": {[]string{"with one two\n", "three fourteen\n"}, []string{"with ***\n", "three fourteen\n"}},
+		"other text":               {[]string{"the plan\n", "\n", "failed\n"}, []string{"the plan\n", "\n", "failed\n"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var rests []string
+			for i, line := range tc.in {
+				var got string
+				if got, rests = mask.WrappedLine(line, rests); got != tc.want[i] {
+					t.Errorf("line %d = %q, want %q", i, got, tc.want[i])
+				}
+			}
+			if got, want := mask.WrappedLines(strings.Join(tc.in, "")), strings.Join(tc.want, ""); got != want {
+				t.Errorf("WrappedLines = %q, want %q", got, want)
+			}
+		})
+	}
+	if got, rests := (*Mask)(nil).WrappedLine("one two\n", nil); got != "one two\n" || rests != nil {
+		t.Errorf("a nil mask changed the line: %q %q", got, rests)
+	}
+}
+
+// OpenTofu prints a string in quotes with Go's escapes, and a template marker twice as an HCL literal.
+func TestMask_TofuForms(t *testing.T) {
+	for _, value := range []string{"tab\there-1", "bell\x07here-1", `quote"back\slash`, "a${b}c%{d}e", "snow\u00a0man-1", "line one-long\nline two-long"} {
+		mask := &Mask{}
+		mask.Add(value)
+		quoted := strconv.Quote(value)
+		for name, printed := range map[string]string{
+			"plain": value, "quoted": quoted,
+			"HCL literal": strings.NewReplacer("${", "$${", "%{", "%%{").Replace(quoted),
+		} {
+			want := `"***"`
+			if name == "plain" {
+				want = "***"
+			}
+			if got := mask.Text(printed); got != want {
+				t.Errorf("%s form of %q = %q, want %s", name, value, got, want)
+			}
+		}
+	}
+}
+
+// A text that holds no value takes a shorter route, which must find everything the full one finds.
+func TestMask_TextFindsValuesAnywhere(t *testing.T) {
+	values := []string{"abcd", "zz-secret-9", "ünïcode-1"}
+	for _, short := range []string{"", "xy"} { // AddSecrets takes values shorter than the shorter route looks for
+		mask := &Mask{}
+		mask.AddSecrets(append(values, short)...)
+		for _, value := range append(values, short) {
+			if value == "" {
+				continue
+			}
+			for pad := range 9 {
+				in := strings.Repeat(".", pad) + value + strings.Repeat("-", 8-pad)
+				if got, want := mask.Text(in), strings.Repeat(".", pad)+"***"+strings.Repeat("-", 8-pad); got != want {
+					t.Errorf("Text(%q) = %q, want %q", in, got, want)
+				}
+			}
+		}
+		if got := mask.Text("zz-sec... ab"); got != "***... ab" {
+			t.Errorf("a cut value = %q", got)
 		}
 	}
 }

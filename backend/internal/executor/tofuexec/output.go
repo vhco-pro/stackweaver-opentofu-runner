@@ -76,11 +76,19 @@ func newStreamWriter(ctx context.Context, client *executor.Client, jobID, phase 
 	return w
 }
 
+// Write queues output that holds nothing to mask.
 func (w *streamWriter) Write(p []byte) (int, error) {
+	w.writeMasked(string(p), string(p))
+	return len(p), nil
+}
+
+// writeMasked queues masked. The resources' states are read from both texts: a masked value can be a part of
+// the engine's own words.
+func (w *streamWriter) writeMasked(raw, masked string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	_, _ = w.log.Write(p)
-	return w.lines.Write(p)
+	w.log.write(raw, masked)
+	_, _ = w.lines.Write([]byte(masked))
 }
 
 // writeDiagnostic queues an executor message after the engine's output, including any last fragment.
@@ -317,17 +325,17 @@ func (w *streamWriter) reportState(ctx context.Context, unacknowledged bool) err
 	}
 	began := time.Now()
 	w.mu.Lock()
-	var phaseOutput string
+	var phaseOutput, maskedOutput string
 	select {
 	case <-w.stop:
-		phaseOutput = w.log.String()
+		phaseOutput, maskedOutput = w.log.raw.String(), w.log.masked.String()
 	default:
-		phaseOutput = w.log.completeLines()
+		phaseOutput, maskedOutput = w.log.raw.completeLines(), w.log.masked.completeLines()
 	}
 	w.mu.Unlock()
 
 	req := runnercontract.JobOutputRequest{Stream: w.phase}
-	if parsed, err := logparser.ParseApplyLogs(phaseOutput, w.planned); err == nil {
+	if parsed, err := logparser.ParseMaskedApplyLogs(phaseOutput, maskedOutput, w.planned); err == nil {
 		req.PhaseState = &runnercontract.PhaseState{Phase: w.phase, Resources: parsed.Resources, Summary: parsed.Summary}
 	}
 	// A long log takes a while to parse, so also wait ten times as long as this parse took.
