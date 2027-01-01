@@ -1030,3 +1030,27 @@ func TestControlArtifacts_StandardTransportReleasesCanceledAcquisition(t *testin
 		})
 	}
 }
+
+func TestGitCredentialRetriesServiceUnavailable(t *testing.T) {
+	fastRetry(t)
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req runnercontract.GitCredentialRequest
+		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/git-credential") ||
+			json.NewDecoder(r.Body).Decode(&req) != nil || req.Host != "git.example.test" || req.Path != "org/repo" {
+			t.Error("the retry did not send the original credential request")
+		}
+		if calls.Add(1) == 1 {
+			http.Error(w, "record unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(runnercontract.GitCredentialAnswer{Username: "git", Password: "synthetic-credential"}) //nolint:gosec // G117: synthetic broker response for the test.
+	}))
+	t.Cleanup(server.Close)
+
+	req := runnercontract.GitCredentialRequest{Protocol: "https", Host: "git.example.test", Path: "org/repo"}
+	answer, ok, err := NewClient(server.URL, "job-token", "runner-1").GitCredential(t.Context(), "run-1", req)
+	if err != nil || !ok || answer.Password != "synthetic-credential" || calls.Load() != 2 {
+		t.Fatal("the Git credential read did not recover from the record failure")
+	}
+}
