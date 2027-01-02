@@ -686,8 +686,16 @@ func (c *Client) Event(ctx context.Context, jobID string, ev runnercontract.JobE
 
 // Complete reports the job's outcome.
 func (c *Client) Complete(ctx context.Context, jobID string, req runnercontract.JobCompleteRequest) error {
-	req.RunnerID = c.runnerID
-	_, err := c.postJSON(ctx, completionRequest, jobPath(jobID, "/complete"), req)
+	body, err := c.encodeReport(req)
+	if err != nil {
+		return err
+	}
+	return c.complete(ctx, jobID, body)
+}
+
+// complete is Complete for an encoded report.
+func (c *Client) complete(ctx context.Context, jobID string, body []byte) error {
+	_, err := c.send(ctx, completionRequest, http.MethodPost, jobPath(jobID, "/complete"), "application/json", body, nil)
 	if err == nil {
 		c.reported.Store(true)
 	}
@@ -799,9 +807,16 @@ func (r *countingReader) Read(p []byte) (int, error) {
 func (c *Client) Deliver(ctx context.Context, jobID string, req runnercontract.JobCompleteRequest) error {
 	report, cancel := WithStopGrace(ctx, outcomeAfterStop)
 	defer cancel()
+	body, err := c.encodeReport(req)
+	if err != nil {
+		return err
+	}
+	if len(body) >= largeReportBytes {
+		return c.deliverLarge(report, jobID, req, body)
+	}
 	for {
 		round, stop := context.WithTimeout(report, ControlRetryBudget)
-		err := c.Complete(round, jobID, req)
+		err := c.complete(round, jobID, body)
 		stop()
 		if err == nil || report.Err() != nil || !unreachable(err) {
 			return err
