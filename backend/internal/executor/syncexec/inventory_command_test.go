@@ -205,6 +205,28 @@ func TestRunAnsibleInventory_UnreadableOutputIsAnError(t *testing.T) {
 	}
 }
 
+// The engine reads a configuration, variables and plugins beside its working directory, so it gets an empty
+// one. A module path that the operator passes through stays, behind the rules.
+func TestRunAnsibleInventory_DirectoryAndModulePath(t *testing.T) {
+	fakeAnsibleInventory(t, "#!/bin/sh\necho \"files: $(ls -A)\" >&2\necho \"path: $PYTHONPATH\" >&2\necho '{}'\n")
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile("ansible.cfg", []byte("[defaults]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for passed, want := range map[string]string{"/opt/lib": ":/opt/lib\n", "": "\n"} {
+		_, stderr, err := RunAnsibleInventory(t.Context(), []string{"--list"}, []string{"PATH=" + os.Getenv("PATH"), "PYTHONPATH=" + passed}, &bytes.Buffer{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(stderr, "files: \n") {
+			t.Errorf("the working directory is not empty:\n%s", stderr)
+		}
+		if !strings.HasSuffix(stderr, want) || strings.Contains(stderr, "::") || strings.HasSuffix(stderr, ":\n") {
+			t.Errorf("with %q the module path is:\n%s", passed, stderr)
+		}
+	}
+}
+
 func TestRunAnsibleInventory_MissingEngineIsAnError(t *testing.T) {
 	// Nothing on PATH: what a process sees when Ansible is not installed beside it.
 	t.Setenv("PATH", t.TempDir())

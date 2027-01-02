@@ -2,8 +2,8 @@
 
 // Package syncexec is the sync executor (#933, D2, decision 18): it runs one work item, a sync of
 // the platform's control plane, in the platform image with the platform identity for the
-// project-update class. It starts no program of a repository or an inventory; a plugin configuration
-// may still evaluate templates, so a sync gets no identity its tenant's jobs do not get. It is the only executor that clones from a VCS host: a
+// project-update class. It starts no program of a repository or an inventory, and the templates of
+// a plugin configuration only compute (inventoryRules). A sync still gets no identity its tenant's jobs do not get. It is the only executor that clones from a VCS host: a
 // playbook or configuration snapshot is captured here and every job starts from it. A token or an
 // SSH deploy key is held in memory and handed to git without an argument, an environment variable
 // or a file of the work directory.
