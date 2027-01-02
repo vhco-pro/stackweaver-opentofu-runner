@@ -171,6 +171,14 @@ func initArgs(readonly bool) []string {
 	return args
 }
 
+// Show writes the saved plan as JSON under the same boundary as Init, before Run.
+func (s *LinuxScope) Show(ctx context.Context, dir, plan string, environment []string, stdout, stderr io.Writer) error {
+	if s.used.Load() {
+		return ErrIsolationUnconfirmed
+	}
+	return s.command(ctx, dir, []string{"show", "-json", plan}, environment, stdout, stderr)
+}
+
 // Run consumes the prepared scope. Only fd 0–2 are provided to the engine.
 // The installed supervisor profile must transition the pinned path to its
 // engine profile, which separately confines providers and provisioners.

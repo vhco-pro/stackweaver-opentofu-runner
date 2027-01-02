@@ -21,7 +21,7 @@ import (
 // executed only after the kernel reports that this process is in that child.
 func EnterOCIScope(args []string) error {
 	if len(args) < 6 || os.Geteuid() == 0 || !filepath.IsAbs(args[0]) || !strings.HasPrefix(args[1], "/") ||
-		strings.ContainsAny(args[1], "\r\n") || (args[5] != "init" && args[5] != "plan" && args[5] != "apply" && args[5] != "version") {
+		strings.ContainsAny(args[1], "\r\n") || !ociEngineCommand(args[5:]) {
 		return ErrIsolationUnconfirmed
 	}
 	group, expectedMembership, bootID, engine, digest := args[0], args[1], args[2], args[3], args[4]
@@ -36,6 +36,18 @@ func EnterOCIScope(args []string) error {
 		return err
 	}
 	return unix.Exec(engine, append([]string{engine}, args[5:]...), os.Environ())
+}
+
+// ociEngineCommand reports whether the supervisor runs this command. Of show it only runs the one
+// LinuxScope.Show builds, which reads the saved plan.
+func ociEngineCommand(args []string) bool {
+	switch args[0] {
+	case "init", "plan", "apply", "version":
+		return true
+	case "show":
+		return len(args) == 3 && args[1] == "-json" && filepath.IsAbs(args[2])
+	}
+	return false
 }
 
 func enterDelegatedOCIGroup(group, expectedMembership string) error {
