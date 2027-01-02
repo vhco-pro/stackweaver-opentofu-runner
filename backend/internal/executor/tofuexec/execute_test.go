@@ -37,6 +37,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/michielvha/stackweaver/backend/internal/executor"
+	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 	"github.com/michielvha/stackweaver/core/tofu"
 )
@@ -58,6 +59,10 @@ version)
   echo '{"terraform_version":"0.0.0-executetest"}' ;;
 init)
   printf '%s\n' '{"backend":{"type":"local","config":{"path":null,"workspace_dir":null}}}' > "$TF_DATA_DIR/terraform.tfstate"
+  if [ -f "$rec/large-module" ]; then
+    mkdir -p "$TF_DATA_DIR/modules/m"
+    truncate -s 65M "$TF_DATA_DIR/modules/m/unused-a" "$TF_DATA_DIR/modules/m/unused-b" || exit 1
+  fi
   if [ -f "$rec/module-links" ]; then
     mkdir -p "$TF_DATA_DIR/modules/m"
     touch "$TF_DATA_DIR/modules/m/main.tf"
@@ -419,6 +424,35 @@ func TestExecute_PlanOnlyUploadsNoSavedPlan(t *testing.T) {
 	}
 	if h.api.plan != nil {
 		t.Errorf("a plan-only run uploaded a saved plan (%q)", h.api.plan)
+	}
+}
+
+func TestExecute_NonApplyablePlanSkipsLargeModules(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		operation models.RunOperation
+	}{
+		{"plan only", models.RunOperationPlanOnly},
+		{"speculative destroy", models.RunOperationDestroy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTofuHarness(t, "run-large-module-preview")
+			h.api.artifacts.PlanOnly = true
+			writeTree(t, h.record, map[string]string{"large-module": ""})
+			runType := runnercontract.ExecutableRunType(tc.operation, "plan")
+			if res := h.execute(t, runType); res.Status != "completed" {
+				t.Fatalf("%s = %s: %v", runType, res.Status, res.Err)
+			}
+			if tc.operation == models.RunOperationDestroy && !strings.Contains(h.read(t, "calls"), "plan -destroy") {
+				t.Error("the destroy preview did not plan a destroy")
+			}
+			if h.api.plan != nil || h.api.planModules != nil {
+				t.Error("the preview uploaded apply artifacts")
+			}
+			if h.api.completed == nil || h.api.completed.ResourceAdditions != 1 {
+				t.Error("the preview did not publish its plan result")
+			}
+		})
 	}
 }
 

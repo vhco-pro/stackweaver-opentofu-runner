@@ -156,3 +156,65 @@ func TestRunAnsiblePlaybook_GCPCredentialProject(t *testing.T) {
 		})
 	}
 }
+
+// The variables modules older than the google.cloud collection read, and a key whose metadata no
+// environment can hold: a NUL in one of them must not stop the play or take the others with it (#928).
+func TestRunAnsiblePlaybook_GCPCredentialDefaults(t *testing.T) {
+	const fileVar = "GCE_CREDENTIALS_FILE_PATH"
+	for name, tc := range map[string]struct {
+		key  string
+		vars map[string]any
+		want map[string]string
+	}{
+		"project and email of the key": {
+			`{"project_id": "project-of-the-key", "client_email": "robot@example.invalid"}`,
+			map[string]any{},
+			map[string]string{"GCP_PROJECT": "project-of-the-key", "GCE_PROJECT": "project-of-the-key", "GCE_EMAIL": "robot@example.invalid"},
+		},
+		"variables of the job win": {
+			`{"project_id": "project-of-the-key", "client_email": "robot@example.invalid"}`,
+			map[string]any{"GCE_PROJECT": "project-of-the-job", "GCE_EMAIL": "job@example.invalid", fileVar: "/of/the/job"},
+			map[string]string{"GCP_PROJECT": "project-of-the-key", "GCE_PROJECT": "project-of-the-job", "GCE_EMAIL": "job@example.invalid", fileVar: "/of/the/job"},
+		},
+		"a NUL in the project": {
+			`{"project_id": "a\u0000b", "client_email": "robot@example.invalid"}`,
+			map[string]any{},
+			map[string]string{"GCP_PROJECT": "", "GCE_PROJECT": "", "GCE_EMAIL": "robot@example.invalid"},
+		},
+		"an email longer than an address can be": {
+			`{"project_id": "project-of-the-key", "client_email": "` + strings.Repeat("a", 200_000) + `"}`,
+			map[string]any{},
+			map[string]string{"GCP_PROJECT": "project-of-the-key", "GCE_PROJECT": "project-of-the-key", "GCE_EMAIL": ""},
+		},
+		"a project longer than an id can be": {
+			`{"project_id": "` + strings.Repeat("a", 200_000) + `", "client_email": "robot@example.invalid"}`,
+			map[string]any{},
+			map[string]string{"GCP_PROJECT": "", "GCE_PROJECT": "", "GCE_EMAIL": "robot@example.invalid"},
+		},
+		"a project that is no text": {
+			`{"project_id": 7, "client_email": "robot@example.invalid"}`,
+			map[string]any{},
+			map[string]string{"GCP_PROJECT": "", "GCE_PROJECT": "", "GCE_EMAIL": "robot@example.invalid"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stubs := newJobStubs(t)
+			cp := &fakeControlPlane{artifacts: map[string]any{
+				"playbook_path": "site.yml", "playbook_content": "- hosts: all\n",
+				"gcp_service_account": tc.key, "environment_vars": tc.vars,
+			}}
+			if run := runJob(t, cp, Options{}); run.result.Status != "completed" {
+				t.Fatalf("result = %+v, want completed", run.result)
+			}
+			got := cloudEnv(stubs, t)
+			if _, set := tc.want[fileVar]; !set {
+				tc.want[fileVar] = got["GOOGLE_APPLICATION_CREDENTIALS"]
+			}
+			for name, want := range tc.want {
+				if got[name] != want {
+					t.Errorf("%s = %q, want %q", name, got[name], want)
+				}
+			}
+		})
+	}
+}

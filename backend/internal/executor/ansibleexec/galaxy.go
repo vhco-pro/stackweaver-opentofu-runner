@@ -259,8 +259,14 @@ func (in GalaxyInstall) env() []string {
 	return in.Env
 }
 
-// prepareGalaxyAuth installs the per-job origin guard and the wrappers that keep credentials
-// from version control programs started by ansible-galaxy.
+// noMercurial stands in for hg in an install that is given Galaxy servers.
+const noMercurial = `#!/bin/sh
+echo "Mercurial sources are not installed in a job that is given Galaxy servers. Use a Git source." >&2
+exit 1
+`
+
+// prepareGalaxyAuth installs the per-job origin guard, the wrapper that keeps credentials from the Git
+// that ansible-galaxy starts, and the one that stands in for Mercurial.
 func (in GalaxyInstall) prepareGalaxyAuth(dir string) (GalaxyInstall, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return in, fmt.Errorf("creating the Galaxy authentication directory: %w", err)
@@ -291,18 +297,17 @@ func (in GalaxyInstall) prepareGalaxyAuth(dir string) (GalaxyInstall, error) {
 		name, _, _ := strings.Cut(kv, "=")
 		script += " " + name
 	}
-	for _, program := range []string{"git", "hg"} {
-		path, err := exec.LookPath(program)
-		if err != nil {
-			continue // ansible-galaxy does not find it either
-		}
+	if path, err := exec.LookPath("git"); err == nil { // without one ansible-galaxy does not find it either
 		if path, err = filepath.Abs(path); err != nil {
-			return in, fmt.Errorf("locating %s: %w", program, err)
+			return in, fmt.Errorf("locating git: %w", err)
 		}
 		quoted := "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
-		if err := os.WriteFile(filepath.Join(dir, program), []byte(script+"\nexec "+quoted+" \"$@\"\n"), 0o700); err != nil { //nolint:gosec // G306: ansible-galaxy executes it
-			return in, fmt.Errorf("writing the script for %s: %w", program, err)
+		if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script+"\nexec "+quoted+" \"$@\"\n"), 0o700); err != nil { //nolint:gosec // G306: ansible-galaxy executes it
+			return in, fmt.Errorf("writing the script for git: %w", err)
 		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "hg"), []byte(noMercurial), 0o700); err != nil { //nolint:gosec // G306: ansible-galaxy executes it
+		return in, fmt.Errorf("writing the script for hg: %w", err)
 	}
 	in.AuthEnv = append(in.AuthEnv, "PATH="+dir+string(os.PathListSeparator)+envLookup(in.env(), "PATH"))
 	return in, nil

@@ -236,11 +236,11 @@ func TestLsRemoteRunsWithoutTheInstallConfiguration(t *testing.T) {
 }
 
 // The version control programs ansible-galaxy starts inherit its environment without a server's
-// credential, and run with their own arguments.
+// credential. Git runs with its own arguments, and Mercurial is not started.
 func TestExecute_InstallerGivesGitNoCredential(t *testing.T) {
 	stubs := newJobStubs(t)
 	child := "#!/bin/sh\nrec=\"$(dirname \"$0\")\"\nname=\"$(basename \"$0\")\"\nenv > \"$rec/$name.env\"\nfor a in \"$@\"; do echo \"<$a>\"; done > \"$rec/$name.args\"\n"
-	installer := "#!/bin/sh\nenv > \"$(dirname \"$0\")/galaxy.env\"\ngit clone 'an address' \"it's here\"\nhg clone 'an address' \"it's here\"\n"
+	installer := "#!/bin/sh\nenv > \"$(dirname \"$0\")/galaxy.env\"\ngit clone 'an address' \"it's here\"\nhg clone 'an address' \"it's here\" 2> \"$(dirname \"$0\")/hg.refusal\" || true\n"
 	// The programs are in a directory whose name a shell would take apart.
 	dir := filepath.Join(t.TempDir(), "it's $HOME")
 	for name, content := range map[string]string{"git": child, "hg": child, "ansible-galaxy": installer} {
@@ -263,21 +263,22 @@ func TestExecute_InstallerGivesGitNoCredential(t *testing.T) {
 		}
 		return string(data)
 	}
-	for _, program := range []string{"git", "hg"} {
-		if got, want := read(program+".args"), "<clone>\n<an address>\n<it's here>\n"; got != want {
-			t.Errorf("%s ran with %q, want %q", program, got, want)
+	if _, err := os.Stat(filepath.Join(dir, "hg.env")); err == nil || !strings.Contains(read("hg.refusal"), "Mercurial") {
+		t.Errorf("Mercurial was started, or its refusal does not say so: %q", read("hg.refusal"))
+	}
+	if got, want := read("git.args"), "<clone>\n<an address>\n<it's here>\n"; got != want {
+		t.Errorf("git ran with %q, want %q", got, want)
+	}
+	env := read("git.env")
+	if !strings.Contains(env, "ANSIBLE_CONFIG=") {
+		t.Errorf("git lost the rest of the installer's environment:\n%s", env)
+	}
+	for name, value := range storedCredentials {
+		if !strings.Contains(read("galaxy.env"), value) {
+			t.Fatalf("the installer has no %s, so this proves nothing", name)
 		}
-		env := read(program + ".env")
-		if !strings.Contains(env, "ANSIBLE_CONFIG=") {
-			t.Errorf("%s lost the rest of the installer's environment:\n%s", program, env)
-		}
-		for name, value := range storedCredentials {
-			if !strings.Contains(read("galaxy.env"), value) {
-				t.Fatalf("the installer has no %s, so this proves nothing", name)
-			}
-			if strings.Contains(env, value) {
-				t.Errorf("%s holds the stored %s", program, name)
-			}
+		if strings.Contains(env, value) {
+			t.Errorf("git holds the stored %s", name)
 		}
 	}
 }

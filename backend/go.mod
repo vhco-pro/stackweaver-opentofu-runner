@@ -23,7 +23,7 @@ require (
 	github.com/hashicorp/jsonapi v1.5.0
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/michielvha/logger v0.1.3
-	github.com/michielvha/stackweaver/core v0.714.0
+	github.com/michielvha/stackweaver/core v0.716.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3

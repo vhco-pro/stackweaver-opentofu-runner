@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -167,6 +168,7 @@ func (in GalaxyInstall) seedFromCache(ctx context.Context, files []requirementsF
 		}
 	}
 
+	tarballs = withDependencies(tarballs, tarballFor)
 	if len(tarballs) > 0 {
 		args := append([]string{"collection", "install", "--offline", "--no-deps", "-p", stageCollections}, tarballs...)
 		if output, err := executor.CombinedOutput(ctx, in.galaxyCommand(ctx, args...)); err != nil {
@@ -217,6 +219,75 @@ func (in GalaxyInstall) seedFromCache(ctx context.Context, files []requirementsF
 		}
 	}
 	return out
+}
+
+// withDependencies leaves out the collections that need one the tarballs do not supply.
+// ansible-galaxy treats an installed collection as done and never looks at what it needs, so such a
+// collection has to come from its source, which brings its dependencies along. versionFor holds each
+// tarball's "ns.name version".
+func withDependencies(tarballs []string, versionFor map[string]string) []string {
+	needs := map[string][]string{}
+	for _, p := range tarballs {
+		names, err := collectionDependencies(p)
+		if err != nil {
+			// What the install cannot read either, it reports.
+			logger.Debugf("Reading what the cached collection %s needs: %v", versionFor[p], err)
+		}
+		needs[p] = names
+	}
+	for {
+		supplied := map[string]bool{}
+		for _, p := range tarballs {
+			name, _, _ := strings.Cut(versionFor[p], " ")
+			supplied[name] = true
+		}
+		var kept []string
+		for _, p := range tarballs {
+			if slices.ContainsFunc(needs[p], func(name string) bool { return !supplied[name] }) {
+				logger.Infof("The cached collection %s needs collections the cache does not supply, installing it from its source", versionFor[p])
+				continue
+			}
+			kept = append(kept, p)
+		}
+		if len(kept) == len(tarballs) {
+			return kept
+		}
+		tarballs = kept
+	}
+}
+
+// collectionDependencies are the names of the collections that the one in the tarball at path needs.
+func collectionDependencies(path string) ([]string, error) {
+	f, err := os.Open(path) //nolint:gosec // G304: the job's own cache scratch
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = gz.Close() }()
+	tr := tar.NewReader(gz)
+	for {
+		h, err := tr.Next()
+		if err != nil {
+			return nil, fmt.Errorf("finding MANIFEST.json: %w", err)
+		}
+		if filepath.Clean(h.Name) != "MANIFEST.json" {
+			continue
+		}
+		var manifest struct {
+			CollectionInfo struct {
+				Dependencies map[string]any `json:"dependencies"`
+			} `json:"collection_info"`
+		}
+		const maxManifestBytes = 1 << 20
+		if err := json.NewDecoder(io.LimitReader(tr, maxManifestBytes)).Decode(&manifest); err != nil {
+			return nil, fmt.Errorf("reading MANIFEST.json: %w", err)
+		}
+		return slices.Sorted(maps.Keys(manifest.CollectionInfo.Dependencies)), nil
+	}
 }
 
 // severalVersions are the names that reqs asks for at more than one version.
