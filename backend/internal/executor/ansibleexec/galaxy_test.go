@@ -372,6 +372,81 @@ func TestInstallGalaxyRequirements_InstallsFromTheVerifiedCacheFirst(t *testing.
 	}
 }
 
+// collectionTarball builds a collection as ansible-galaxy does, with the collections it needs.
+func collectionTarball(t *testing.T, dependencies string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	manifest := `{"collection_info":{"dependencies":` + dependencies + `}}`
+	if err := tw.WriteHeader(&tar.Header{Name: "MANIFEST.json", Mode: 0o644, Size: int64(len(manifest))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(tw, manifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(tw.Close(), gz.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// ansible-galaxy does not look at the dependencies of a collection that is already installed. A
+// cached collection is therefore used only when the cache supplies what it needs as well.
+func TestInstallGalaxyRequirements_ACachedCollectionComesWithItsDependencies(t *testing.T) {
+	const needsB, needsC, needsNothing = `{"acme.b":">=1.0.0"}`, `{"acme.c":"*"}`, `{}`
+	for _, tt := range []struct {
+		name   string
+		cached map[string]string
+		want   []string
+	}{
+		{"a dependency the cache does not supply", map[string]string{"a": needsB}, nil},
+		{"a dependency the cache supplies", map[string]string{"a": needsB, "b": needsNothing}, []string{"acme-a-1.0.0", "acme-b-1.0.0"}},
+		{"a dependency whose own dependency is missing", map[string]string{"a": needsB, "b": needsC, "d": needsNothing}, []string{"acme-d-1.0.0"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			stub := newGalaxyStub(t)
+			playbookDir := t.TempDir()
+			blobs := map[string][]byte{}
+			var entries []runnercontract.CacheEntryRef
+			requirements := "collections:\n"
+			for _, name := range []string{"a", "b", "d"} {
+				dependencies, ok := tt.cached[name]
+				if !ok {
+					continue
+				}
+				body := collectionTarball(t, dependencies)
+				entry := cachedEntry(runnercontract.CacheKindCollection, "acme."+name, "1.0.0", body)
+				// Collections without dependencies have the same bytes here, so each gets its own path.
+				entry.Path += "-" + name
+				blobs[entry.Path] = body
+				entries = append(entries, entry)
+				requirements += "  - name: acme." + name + "\n    version: 1.0.0\n"
+			}
+			writeFile(t, playbookDir, "requirements.yml", requirements)
+			reader, _ := cacheReader(t, blobs)
+			in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: playbookDir, Cache: &GalaxyCache{Reader: reader, Entries: entries}}
+			if _, _, err := InstallGalaxyRequirements(t.Context(), &recordingSink{}, in); err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, line := range stub.lines(t, "cached.log") {
+				for field := range strings.FieldsSeq(line) {
+					if strings.HasSuffix(field, ".tar.gz") {
+						got = append(got, strings.TrimSuffix(filepath.Base(field), ".tar.gz"))
+					}
+				}
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("installed from the cache = %q, want %q", got, tt.want)
+			}
+			if calls := stub.lines(t, "calls.log"); len(calls) == 0 {
+				t.Error("the requirements were not installed from their sources")
+			}
+		})
+	}
+}
+
 // An entry that does not verify is never installed: the requirements install it from its source.
 func TestInstallGalaxyRequirements_AnAlteredEntryIsLeftToItsSource(t *testing.T) {
 	stub := newGalaxyStub(t)

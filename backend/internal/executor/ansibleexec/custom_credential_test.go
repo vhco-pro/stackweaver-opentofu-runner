@@ -348,13 +348,18 @@ printf %s "$KEY" > "$rec/env"
 	}
 }
 
-// The project of a Google Cloud key is a default, so a custom credential beside the key may set another.
-func TestCustomCredential_WinsOverTheProjectOfAGoogleCloudKey(t *testing.T) {
-	cp, record := customCredentialJob(t, []runnercontract.CustomCredential{{
-		Name: "billing", Type: "Project", Values: map[string]any{"project": "project-of-the-credential"},
-		Injectors: runnercontract.CredentialInjectors{Env: map[string]string{"GCP_PROJECT": "{{ project }}"}},
-	}}, map[string]any{"gcp_service_account": `{"project_id": "project-of-the-key"}`}, nil, nil, "")
-	if got := runInjected(t, cp, record).Env["GCP_PROJECT"]; got != "project-of-the-credential" {
-		t.Errorf("GCP_PROJECT = %q, want the custom credential's", got)
+// What a job takes from a Google Cloud key beside the key itself is a default, so a custom credential may
+// set another.
+func TestCustomCredential_WinsOverTheDefaultsOfAGoogleCloudKey(t *testing.T) {
+	for _, name := range []string{"GCP_PROJECT", "GCE_PROJECT", "GCE_EMAIL", "GCE_CREDENTIALS_FILE_PATH"} {
+		t.Run(name, func(t *testing.T) {
+			cp, record := customCredentialJob(t, []runnercontract.CustomCredential{{
+				Name: "billing", Type: "Project", Values: map[string]any{"value": "of-the-credential"},
+				Injectors: runnercontract.CredentialInjectors{Env: map[string]string{name: "{{ value }}"}},
+			}}, map[string]any{"gcp_service_account": `{"project_id": "project-of-the-key", "client_email": "robot@example.invalid"}`}, nil, nil, "")
+			if got := runInjected(t, cp, record).Env[name]; got != "of-the-credential" {
+				t.Errorf("%s = %q, want the custom credential's", name, got)
+			}
+		})
 	}
 }

@@ -574,9 +574,9 @@ func playEnv(ctx context.Context, arts *runnercontract.AnsibleArtifacts, stages 
 		for k, v := range gcpEnv {
 			env = append(env, k+"="+v)
 		}
-		if !setsVariable(arts, ansible.GCPProjectVar) {
-			if project := ansible.GCPCredentialProject(arts.GCPServiceAccount); project != "" {
-				env = append(env, ansible.GCPProjectVar+"="+project)
+		for k, v := range ansible.GCPCredentialDefaults(arts.GCPServiceAccount, gcpEnv) {
+			if !setsVariable(arts, k) {
+				env = append(env, k+"="+v)
 			}
 		}
 	}

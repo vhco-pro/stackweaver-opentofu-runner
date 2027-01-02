@@ -148,9 +148,10 @@ func Execute(ctx context.Context, c *executor.Client, job Job, opts Options) Res
 		complete(ctx, c, job, res, "", false, nil)
 		return res
 	}
+	arts.PlanOnly = arts.PlanOnly || job.RunType == "plan-only"
 	res, planJSON := run(ctx, c, job, &arts, opts)
 	var generated *map[string]string
-	if isPlan && job.RunType != "plan-only" && res.Status == "completed" {
+	if isPlan && !arts.PlanOnly && res.Status == "completed" {
 		if arts.GeneratedTFCEnvironment == nil {
 			arts.GeneratedTFCEnvironment = map[string]string{}
 		}
@@ -577,7 +578,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 			return failed(fullOutput.String(), err)
 		}
 		// The saved plan waits in the API for the apply phase; a plan-only run is never applied.
-		if job.RunType != "plan-only" {
+		if !arts.PlanOnly {
 			if err := verifyInitializedBackend(dataDir); err != nil {
 				return failed(fullOutput.String(), err)
 			}

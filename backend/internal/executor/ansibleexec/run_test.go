@@ -284,7 +284,7 @@ echo "$playbook" > "$rec/playbook_path"
 cat "$playbook" > "$rec/playbook_content"
 env | sort > "$rec/full_env"
 env | grep '^ANSIBLE_' | sort > "$rec/env"
-env | grep -E '^(AWS|AZURE|GCP|GOOGLE|VMWARE)_' | sort > "$rec/cloud_env"
+env | grep -E '^(AWS|AZURE|GCE|GCP|GOOGLE|VMWARE)_' | sort > "$rec/cloud_env"
 if [ -n "$GOOGLE_APPLICATION_CREDENTIALS" ]; then cat "$GOOGLE_APPLICATION_CREDENTIALS" > "$rec/gcp_credentials"; fi
 echo "stub play ok"
 if [ -f "$rec/fail" ]; then exit 2; fi

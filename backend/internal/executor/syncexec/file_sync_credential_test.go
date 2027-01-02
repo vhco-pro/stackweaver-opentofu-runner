@@ -357,7 +357,10 @@ func TestExecute_FileSyncCredentialPluginList(t *testing.T) {
 	}
 	t.Run("an INI inventory", func(t *testing.T) { refused(t, "aws", "[web]\nweb1\n", "no plugin") })
 	t.Run("a plugin named twice", func(t *testing.T) {
-		refused(t, "aws", "plugin: aws_ec2\nplugin: ansible.builtin.constructed\n", "no plugin")
+		ran, res := run(t, "aws", "plugin: ansible.builtin.constructed\nplugin: aws_ec2\n")
+		if want := "its file can be read in more than one way: line 2 gives a setting for the second time"; ran || res.Status != "failed" || !strings.Contains(res.ErrorMessage, want) {
+			t.Errorf("started = %t, the sync ended %q: %s\nwant a failure before the plugin starts that says %q", ran, res.Status, res.ErrorMessage, want)
+		}
 	})
 	t.Run("a credential of an unknown type", func(t *testing.T) {
 		if ran, res := run(t, "ssh", "plugin: aws_ec2\n"); ran || res.Status != "failed" {
