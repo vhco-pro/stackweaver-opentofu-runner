@@ -5,9 +5,13 @@ package syncexec
 import (
 	"bytes"
 	"context"
+	_ "embed"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/michielvha/stackweaver/backend/internal/executor"
 	"github.com/michielvha/stackweaver/core/jsonexact"
@@ -36,13 +40,53 @@ const enabledInventoryPlugins = "ANSIBLE_INVENTORY_ENABLED=host_list,auto,yaml,i
 // Keep verbose diagnostics off the JSON stream that RunAnsibleInventory decodes.
 const verboseToStderr = "ANSIBLE_VERBOSE_TO_STDERR=true"
 
+// An image or a launcher can set a cache for its jobs. A sync reads the source itself and the inventory rules
+// refuse every other cache, so for a sync both settings are memory.
+const (
+	factsInMemory     = "ANSIBLE_CACHE_PLUGIN=memory"
+	inventoryInMemory = "ANSIBLE_INVENTORY_CACHE_PLUGIN=memory"
+)
+
 // InventoryCommandEnv is the environment for an ansible-inventory run whose output will be
 // reconciled into the database: base (ansible.InheritedEnv, never the launcher's whole
 // environment) without a pod identity that would replace the credentials' own (ansible.WithoutPodAzureToken),
 // then the source credentials, then the executor's settings. os/exec keeps the
 // last value of a duplicated key, so neither the launcher nor a credential can override them.
 func InventoryCommandEnv(base, credentials []string) []string {
-	return slices.Concat(ansible.WithoutPodAzureToken(base, credentials), credentials, []string{enabledInventoryPlugins, verboseToStderr, failOnUnparsedSource})
+	return slices.Concat(ansible.WithoutPodAzureToken(base, credentials), credentials, []string{enabledInventoryPlugins, verboseToStderr, factsInMemory, inventoryInMemory, failOnUnparsedSource})
+}
+
+// inventoryRules keeps the templates of a plugin configuration to data and the plugins from starting
+// programs. It is part of the executor and not of the image, so a custom job image has it too.
+//
+//go:embed inventory_rules.py
+var inventoryRules []byte
+
+// rulesEnv writes the rules into dir and returns env with what makes Python load them. Ansible refuses
+// the value of ANSIBLE_FORKS, so an image whose Python skips them gets no inventory; the rules put
+// the setting back.
+func rulesEnv(env []string, dir string) ([]string, error) {
+	if err := os.WriteFile(filepath.Join(dir, "sitecustomize.py"), inventoryRules, 0o600); err != nil {
+		return nil, fmt.Errorf("writing the inventory rules: %w", err)
+	}
+	var forks string
+	pythonPath := dir
+	for _, kv := range env {
+		if value, ok := strings.CutPrefix(kv, "ANSIBLE_FORKS="); ok {
+			forks = value
+		}
+		if value, ok := strings.CutPrefix(kv, "PYTHONPATH="); ok {
+			pythonPath = dir
+			if value != "" {
+				pythonPath += string(os.PathListSeparator) + value
+			}
+		}
+	}
+	return slices.Concat(env, []string{
+		"PYTHONPATH=" + pythonPath,
+		"STACKWEAVER_INVENTORY_ORIGINAL_FORKS=" + forks,
+		"ANSIBLE_FORKS=the inventory rules were not loaded",
+	}), nil
 }
 
 // RunAnsibleInventory runs ansible-inventory with args and returns the inventory it printed. The
@@ -57,8 +101,22 @@ func InventoryCommandEnv(base, credentials []string) []string {
 // This executor is the one place the engine is run (#885): the API ships no Ansible, and a scan
 // in core (TestNoEngineExecOutsideTheExecutor) keeps any other caller from appearing.
 func RunAnsibleInventory(ctx context.Context, args, env []string, diagnostics io.Writer) (inventory map[string]any, stderr string, err error) {
+	dir, err := os.MkdirTemp("", "inventory-rules-")
+	if err != nil {
+		return nil, "", fmt.Errorf("creating the directory of the inventory rules: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	if env, err = rulesEnv(env, dir); err != nil {
+		return nil, "", err
+	}
 	cmd := executor.AuxiliaryCommand(ctx, "ansible-inventory", args...)
 	cmd.Env = env
+	// Ansible reads files beside its working directory: a configuration, variables and plugins. A sync
+	// has an empty one.
+	cmd.Dir = filepath.Join(dir, "work")
+	if err := os.Mkdir(cmd.Dir, 0o700); err != nil {
+		return nil, "", fmt.Errorf("creating the working directory of ansible-inventory: %w", err)
+	}
 
 	var stdout, captured bytes.Buffer
 	cmd.Stdout = &stdout
