@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -412,6 +413,9 @@ func executeApplyUntil(t *testing.T, watch func(ctx context.Context, record stri
 	if prior {
 		h.api.artifacts.StateJSON = base64.StdEncoding.EncodeToString([]byte(priorState))
 	}
+	if ownLimitSlack == 0 {
+		h.api.artifacts.TimeLimitSeconds = 1
+	}
 	h.prepare(t)
 	api := &stateAPI{fakeTofuAPI: h.api, refusals: refusals}
 	srv := httptest.NewServer(api)
@@ -704,4 +708,100 @@ func executePlan(t *testing.T, runID, runType, show string) (Result, *fakeTofuAP
 	h := newTofuHarness(t, runID)
 	installStub(t, stubTofuVersion, strings.Replace(stubTofu, "show)\n", "show)\n  "+show+"\n", 1))
 	return h.execute(t, runType), h.api
+}
+
+// An apply whose launcher is gone ends at its run timeout on its own, the way a cancel ends it: OpenTofu is
+// asked to stop, and the state it leaves is stored before the end is reported.
+func TestExecute_ApplyStopsItselfAtItsTimeLimit(t *testing.T) {
+	slack := ownLimitSlack
+	ownLimitSlack = 0
+	t.Cleanup(func() { ownLimitSlack = slack })
+	const left = `{"version":4,"serial":2,"lineage":"l"}`
+	script := "trap 'echo '\"'\"'" + left + "'\"'\"' > terraform.tfstate; exit 1' INT\nwhile :; do sleep 0.1; done\n"
+	res, api := executeApplyUntil(t, func(ctx context.Context, _ string) { <-ctx.Done() }, "run-own-limit", script, true, http.StatusServiceUnavailable)
+	if got := strings.TrimSpace(string(api.state)); got != left {
+		t.Errorf("stored state = %q, want the one the apply left", got)
+	}
+	if got := strings.Join(api.order, ","); got != "state,complete" {
+		t.Errorf("order %q, want the state before the completion", got)
+	}
+	if res.Status != "failed" || !errors.Is(res.Err, errTimeLimit) || !strings.Contains(api.completed.ErrorMessage, errTimeLimit.Error()) {
+		t.Errorf("status %q, error %v, want failed by the time limit", res.Status, res.Err)
+	}
+}
+
+// An OpenTofu that was killed had no chance to write down the resource it was creating. Whatever state it left
+// can miss that resource, so the report says so and no delivery is marked final, also when its state arrived.
+func TestExecute_KilledApplyMayMissAResource(t *testing.T) {
+	grace, slack := stopGrace, ownLimitSlack
+	t.Cleanup(func() { stopGrace, ownLimitSlack = grace, slack })
+	stopGrace = 200 * time.Millisecond
+	const left = `{"version":4,"serial":2,"lineage":"l"}`
+	write, ignore := "echo '"+left+"' > terraform.tfstate\n", "trap '' INT\nwhile :; do sleep 0.1; done\n"
+	for name, tc := range map[string]struct {
+		script  string
+		limited bool
+		state   string // the state that is delivered
+		final   string
+		lost    bool
+	}{
+		"killed at once, state unchanged":             {"kill -KILL $$\n", false, "", "", true},
+		"killed at once, some resources in the state": {write + "kill -KILL $$\n", false, left, "", true},
+		"ignores the interrupt, state unchanged":      {ignore, true, "", "", true},
+		"ignores the interrupt, some in the state":    {write + ignore, true, left, "", true},
+		"ends by itself, state unchanged":             {"exit 1\n", false, "", "", false},
+		"ends by itself, some in the state":           {write + "exit 1\n", false, left, "true", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ownLimitSlack = slack
+			if tc.limited {
+				ownLimitSlack = 0
+			}
+			res, api := executeApply(t, "run-killed", tc.script, true)
+			if res.Status != "failed" || api.completed == nil || api.completed.StateLost != tc.lost {
+				t.Fatalf("status %q, completion %+v; want failed with state_lost %t", res.Status, api.completed, tc.lost)
+			}
+			var got stateUpload
+			if len(api.sent) > 0 {
+				got = api.sent[len(api.sent)-1]
+			}
+			if want := (stateUpload{tc.state, tc.final}); got != want {
+				t.Errorf("delivered %+v, want %+v", got, want)
+			}
+			var log strings.Builder
+			for _, o := range api.outputs {
+				log.WriteString(o.Output)
+			}
+			if strings.Contains(log.String(), "OpenTofu was killed") != tc.lost {
+				t.Errorf("the log says %q; want it to name the kill: %t", log.String(), tc.lost)
+			}
+		})
+	}
+}
+
+// The same with a real OpenTofu that is killed while it creates its first resource.
+func TestExecute_RealOpenTofuKilledDuringItsFirstCreate(t *testing.T) {
+	tofu, err := exec.LookPath("tofu")
+	if err != nil {
+		t.Skip("needs OpenTofu on PATH")
+	}
+	const config = `resource "terraform_data" "first" {
+  provisioner "local-exec" { command = "kill -KILL $PPID" }
+}`
+	script := "mkdir real && cd real || exit 9\ncat > main.tf <<'TF'\n" + config + "\nTF\nunset TF_DATA_DIR\n" + tofu + " init -input=false >/dev/null || exit 9\n" +
+		"cp ../terraform.tfstate . 2>/dev/null\nexec " + tofu + " apply -auto-approve -no-color -input=false -state-out=../terraform.tfstate\n"
+	for name, prior := range map[string]bool{"on a prior state": true, "on no state": false} {
+		t.Run(name, func(t *testing.T) {
+			res, api := executeApply(t, "run-real-kill", script, prior)
+			if res.Status != "failed" || api.completed == nil || !api.completed.StateLost {
+				t.Fatalf("status %q, completion %+v; want failed with the state lost", res.Status, api.completed)
+			}
+			for _, sent := range api.sent {
+				if sent.final != "" {
+					t.Errorf("a state was delivered as final: %+v", sent)
+				}
+			}
+			t.Logf("delivered %+v, reported %q", api.sent, api.completed.ErrorMessage)
+		})
+	}
 }

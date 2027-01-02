@@ -123,7 +123,10 @@ func (c *cloner) cloneTree(ctx context.Context, src *runnercontract.CloneSource,
 		}
 		_, _ = fmt.Fprintf(out, "The host refused a fetch of %s by id; fetching %s with its history\n", src.Commit, ref)
 		if err := fetch("--unshallow", "origin", ref); err != nil {
-			if _, limited := errors.AsType[checkoutLimitError](err); src.CheckAddress && !limited && ctx.Err() == nil {
+			if _, limited := errors.AsType[checkoutLimitError](err); limited {
+				return "", nil, fmt.Errorf("fetching the history of %s after the host refused to fetch the single commit %s: %w", ref, src.Commit, err)
+			}
+			if src.CheckAddress && ctx.Err() == nil {
 				return "", nil, remoteFailure(err.Error())
 			}
 			return "", nil, fmt.Errorf("fetching %s for commit %s: %w", ref, src.Commit, err)
@@ -151,6 +154,9 @@ func (c *cloner) cloneObservedTag(ctx context.Context, remote gitRemote, src *ru
 	stderr, err := c.fetchGit(ctx, remote, dest, dest, out, "fetch", "--no-tags", "--depth=1", "--", src.URL, src.Commit)
 	if _, limited := errors.AsType[checkoutLimitError](err); err != nil && !limited && ctx.Err() == nil {
 		stderr, err = c.fetchGit(ctx, remote, dest, dest, out, "fetch", "--no-tags", "--", src.URL, src.FetchRef)
+		if _, limited := errors.AsType[checkoutLimitError](err); limited {
+			return "", nil, fmt.Errorf("fetching the history of %s after the host refused to fetch the single commit %s: %w", src.FetchRef, src.Commit, err)
+		}
 	}
 	if err != nil {
 		if _, limited := errors.AsType[checkoutLimitError](err); limited || ctx.Err() != nil {

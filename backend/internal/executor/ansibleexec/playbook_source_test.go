@@ -48,6 +48,26 @@ func TestPlaybookSourceMessage(t *testing.T) {
 	}
 }
 
+// A fresh run may use a snapshot that an earlier launch captured, within the playbook's cache timeout, so
+// its banner gives the capture time and does not say that this launch captured it.
+func TestFreshSourceMessage(t *testing.T) {
+	captured := time.Date(2026, 10, 11, 14, 5, 59, 0, time.FixedZone("CEST", 2*60*60))
+	for name, tt := range map[string]struct {
+		commit     string
+		capturedAt *time.Time
+		want       string
+	}{
+		"commit and capture time": {"0123456789abcdef", &captured, "Source: fresh - running commit 0123456, updated from Git 2026-10-11 12:05 UTC.\n"},
+		"no capture time":         {"", nil, "Source: fresh - running commit unknown, updated from Git.\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := FreshSourceMessage(tt.commit, tt.capturedAt); got != tt.want {
+				t.Errorf("FreshSourceMessage() =\n%q\nwant\n%q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestPlaybookSourceEvent(t *testing.T) {
 	want := Event{Event: "playbook_source", Task: "Playbook source", Stdout: "banner\n"}
 	if got := PlaybookSourceEvent("banner\n"); got != want {

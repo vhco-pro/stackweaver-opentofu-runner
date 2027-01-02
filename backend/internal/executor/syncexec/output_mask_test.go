@@ -3,9 +3,14 @@
 package syncexec
 
 import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -127,4 +132,93 @@ func TestOutputStream_BoundsALine(t *testing.T) {
 	if got := api.output.String(); got != "before\n"+executor.LongLine+"after\nlast" {
 		t.Errorf("sent %d bytes, starting %.80q", len(got), got)
 	}
+}
+
+func TestOutputStream_FitsTheEncodedOutputBody(t *testing.T) {
+	line := strings.Repeat("<", 1<<20) + "\n"
+	shortLines := strings.Repeat("inventory diagnostic\n", (4<<20)/len("inventory diagnostic\n")+1)
+	for _, tc := range []struct {
+		name   string
+		writes []string
+		want   string
+	}{
+		{"HTML characters", []string{line, "next\n"}, line + "next\n"},
+		{"many short lines in one write", []string{shortLines + "last\n"}, shortLines + "last\n"},
+		{"short lines around an oversized line", []string{"before\n" + strings.Repeat("\\", 3<<20) + "\nafter\n"}, "before\n[output was omitted because it exceeded the 4 MiB request limit]\nafter\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var got strings.Builder
+			var rejected, placements int
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<20))
+				if err != nil {
+					rejected++
+					w.WriteHeader(http.StatusRequestEntityTooLarge)
+					return
+				}
+				var req runnercontract.JobOutputRequest
+				if err := json.Unmarshal(body, &req); err != nil {
+					t.Errorf("decoding output: %v", err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if req.Placement != nil {
+					placements++
+					if got.Len() != 0 || req.Placement.Node != "test-node" {
+						t.Errorf("placement = %+v after %d output bytes, want test-node on the first request", req.Placement, got.Len())
+					}
+				}
+				got.WriteString(req.Output)
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(srv.Close)
+			client := executor.NewClient(srv.URL, "job-token", "runner")
+			client.SetPlacement(&runnercontract.Placement{Node: "test-node"})
+			out := &outputStream{ctx: t.Context(), client: client, jobID: "wi-test", last: time.Now()}
+			for _, write := range tc.writes {
+				_, _ = io.WriteString(out, write)
+			}
+			out.Close(t.Context())
+			mu.Lock()
+			defer mu.Unlock()
+			if rejected != 0 || placements != 1 {
+				t.Errorf("got %d oversized requests and %d placement reports, want 0 and 1", rejected, placements)
+			}
+			if got.String() != tc.want {
+				t.Errorf("received %d bytes starting %.85q, want %d bytes starting %.85q", got.Len(), got.String(), len(tc.want), tc.want)
+			}
+		})
+	}
+}
+
+// What a sync printed is sent while it is quiet, before it writes again or ends, and a secret split
+// over two writes stays hidden in it.
+func TestOutputStream_SendsWhileTheSyncIsQuiet(t *testing.T) {
+	t.Parallel()
+	api := &fakeAPI{}
+	srv := api.serve(t)
+	mask := &outputmask.Mask{}
+	mask.Add("s3cret-value")
+	out := &outputStream{ctx: t.Context(), client: executor.NewClient(srv.URL, "job-token", "runner"), jobID: "wi", mask: mask, last: time.Now()}
+	defer out.Close(t.Context())
+	sent := func() string {
+		api.mu.Lock()
+		defer api.mu.Unlock()
+		return api.output.String()
+	}
+	wait := func(want string) {
+		t.Helper()
+		for deadline := time.Now().Add(20 * time.Second); sent() != want; time.Sleep(20 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("while the sync is quiet the API has %q, want %q", sent(), want)
+			}
+		}
+	}
+	_, _ = out.Write([]byte("cloning\ntoken s3cret"))
+	wait("cloning\n")
+	_, _ = out.Write([]byte("-value used\n"))
+	wait("cloning\ntoken *** used\n")
 }

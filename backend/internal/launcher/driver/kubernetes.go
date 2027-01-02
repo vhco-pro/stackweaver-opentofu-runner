@@ -743,9 +743,6 @@ func (d *Kubernetes) deletePod(ctx context.Context, id string, grace time.Durati
 	return err
 }
 
-// removeGrace is the grace of a pod removed while its executor still runs, the job pod's own.
-const removeGrace = 60 * time.Second
-
 // Remove deletes an ended pod (and with it its Secret and ServiceAccount), except a failed one
 // kept for inspection, which Reap removes later (AC25).
 func (d *Kubernetes) Remove(ctx context.Context, p Placement) error {
@@ -756,7 +753,7 @@ func (d *Kubernetes) Remove(ctx context.Context, p Placement) error {
 	}
 	if err != nil {
 		// Whether it has ended is not known: with grace it can finish if it still runs.
-		return d.deletePod(ctx, p.ID, removeGrace)
+		return d.deletePod(ctx, p.ID, runnercontract.StopGrace)
 	}
 	exit, done := exitOf(pod, d.placementTimeout())
 	switch {
@@ -767,7 +764,7 @@ func (d *Kubernetes) Remove(ctx context.Context, p Placement) error {
 	case !done && pod.DeletionTimestamp != "":
 		return nil // already being deleted with its grace
 	case !done:
-		return d.deletePod(ctx, p.ID, removeGrace) // a stop that did not reach it
+		return d.deletePod(ctx, p.ID, runnercontract.StopGrace) // a stop that did not reach it
 	}
 	return d.deletePod(ctx, p.ID, 0)
 }
@@ -824,10 +821,11 @@ func keptFor(p k8s.Pod) time.Duration {
 // leave answers for, such as one whose watch reports how it ended, stays.
 func (d *Kubernetes) Reap(ctx context.Context, selector map[string]string, leave func(Placement) bool) error {
 	var list k8s.PodList
-	if err := d.Client.List(ctx, k8s.Pods, d.Namespace, podSelector(selector), &list); err != nil {
-		return err
-	}
 	var errs []error
+	if err := d.Client.List(ctx, k8s.Pods, d.Namespace, podSelector(selector), &list); err != nil {
+		errs = append(errs, err)
+		list.Items = nil
+	}
 	// Read once, and only if a pod needs them: every retained pod and the unowned sweep share it.
 	secrets := sync.OnceValues(func() ([]k8s.ObjectMeta, error) {
 		return d.listMeta(ctx, k8s.Secrets, podSelector(selector))
@@ -860,7 +858,8 @@ func (d *Kubernetes) Reap(ctx context.Context, selector map[string]string, leave
 			objs, err = d.listMeta(ctx, res, podSelector(selector))
 		}
 		if err != nil {
-			return errors.Join(append(errs, err)...)
+			errs = append(errs, err)
+			continue
 		}
 		for _, o := range objs {
 			created, err := time.Parse(time.RFC3339, o.CreationTimestamp)

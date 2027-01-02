@@ -867,7 +867,7 @@ func TestRunAnsiblePlaybook_FreshModeRunsTheSnapshotTakenAtLaunch(t *testing.T) 
 		t.Errorf("git was invoked (%q), want no clone for a fresh-mode run", log)
 	}
 	events := cp.recorded()
-	want := PlaybookSourceEvent(FreshSourceMessage(commit))
+	want := PlaybookSourceEvent(FreshSourceMessage(commit, &capturedAt))
 	if len(events) != 2 || events[0] != want || events[1] != ansibleCfgEvent("ansible.cfg: none\n") {
 		t.Errorf("events = %+v, want %+v and the configuration's line", events, want)
 	}
@@ -1341,6 +1341,38 @@ func TestStreamWriterBoundsALine(t *testing.T) {
 	w.flush()
 	if len(got) != 3 || !strings.Contains(got[0], "omitted") || got[1] != "next\n" || got[2] != "last" {
 		t.Errorf("sent %d lines, the first %.80q; want a note, next and last", len(got), got)
+	}
+}
+
+func TestStreamWriterFitsTheEncodedOutputBody(t *testing.T) {
+	var mu sync.Mutex
+	var got []string
+	var rejected int
+	client, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		var req runnercontract.JobOutputRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil {
+			rejected++
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			return
+		}
+		got = append(got, req.Output)
+		w.WriteHeader(http.StatusOK)
+	}))
+	w := &streamWriter{client: client, jobID: testJobID, stream: "stdout"}
+	event := `{"_event":"v2_runner_on_ok","hosts":{"localhost":{"action":"debug","msg":"` + strings.Repeat("<", 1<<20) + `"}}}` + "\n"
+	_, _ = io.WriteString(w, event)
+	// Every backslash needs another byte in the request, even with HTML escaping disabled.
+	_, _ = io.WriteString(w, strings.Repeat(`\`, 3<<20)+"\n")
+	_, _ = io.WriteString(w, "next\n")
+	mu.Lock()
+	defer mu.Unlock()
+	if rejected != 0 {
+		t.Errorf("the API rejected %d output requests with HTTP 413", rejected)
+	}
+	if len(got) != 3 || got[0] != event || !strings.Contains(got[1], "omitted") || got[2] != "next\n" {
+		t.Errorf("received %d lines, want the original task result, an omission notice and the next line", len(got))
 	}
 }
 

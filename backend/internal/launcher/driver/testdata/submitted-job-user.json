@@ -102,7 +102,7 @@
         "emptyDir": {}
       }
     ],
-    "terminationGracePeriodSeconds": 60
+    "terminationGracePeriodSeconds": 150
   },
   "status": {}
 }

@@ -19,6 +19,9 @@ import (
 	k8s "github.com/michielvha/stackweaver/core/runnerdriver/kubernetes"
 )
 
+// stopGraceSeconds is the grace every stop of a pod that may still run gives it.
+const stopGraceSeconds = int(runnercontract.StopGrace / time.Second)
+
 // lostPeerCluster is a job namespace whose pods and ServiceAccounts the test sets, and every delete
 // it was asked for. A deleted running pod terminates: it stays, with its deletion time.
 type lostPeerCluster struct {
@@ -241,8 +244,8 @@ func TestLostPeerSweepStopsAConfirmedOrphanWithTheKillGrace(t *testing.T) {
 		release <- struct{}{}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if g, _ := c.grace("run-orphan"); g != 60 {
-		t.Errorf("stopped with a shortest grace of %ds, want 60s", g)
+	if g, _ := c.grace("run-orphan"); g != stopGraceSeconds {
+		t.Errorf("stopped with a shortest grace of %ds, want %d", g, stopGraceSeconds)
 	}
 }
 
@@ -374,8 +377,8 @@ func TestLostPeerSweepStopsATimedOutPullThatCanStillStart(t *testing.T) {
 			c.set(pulling(second))
 			l.confirmOrphans(listed, peers)
 			l.reapOrphans(t.Context(), d, <-l.orphans)
-			if got := c.graces("sw-job-run-orphan-1"); !slices.Equal(got, []int{60}) {
-				t.Errorf("deleted with graces %v, want one stop with 60s", got)
+			if got := c.graces("sw-job-run-orphan-1"); !slices.Equal(got, []int{stopGraceSeconds}) {
+				t.Errorf("deleted with graces %v, want one stop with %d", got, stopGraceSeconds)
 			}
 		})
 	}
@@ -472,8 +475,8 @@ func TestRemoveGivesARunningPodItsGrace(t *testing.T) {
 		if err := d.Remove(t.Context(), driver.Placement{ID: "sw-job-run-apply-1"}); err != nil {
 			t.Fatal(err)
 		}
-		if g := c.graces("sw-job-run-apply-1"); !slices.Equal(g, []int{60}) {
-			t.Errorf("deleted with graces %v, want 60: it may still run, or may have ended and be left for good", g)
+		if g := c.graces("sw-job-run-apply-1"); !slices.Equal(g, []int{stopGraceSeconds}) {
+			t.Errorf("deleted with graces %v, want %d: it may still run, or may have ended and be left for good", g, stopGraceSeconds)
 		}
 	})
 	t.Run("it still runs", func(t *testing.T) {
@@ -482,8 +485,8 @@ func TestRemoveGivesARunningPodItsGrace(t *testing.T) {
 		if err := d.Remove(t.Context(), driver.Placement{ID: "sw-job-run-apply-1"}); err != nil {
 			t.Fatal(err)
 		}
-		if g := c.graces("sw-job-run-apply-1"); !slices.Equal(g, []int{60}) {
-			t.Errorf("deleted with graces %v, want 60", g)
+		if g := c.graces("sw-job-run-apply-1"); !slices.Equal(g, []int{stopGraceSeconds}) {
+			t.Errorf("deleted with graces %v, want %d", g, stopGraceSeconds)
 		}
 	})
 	t.Run("it has ended", func(t *testing.T) {

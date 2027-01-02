@@ -70,6 +70,7 @@ type Client struct {
 	serverURL         string
 	registrationToken string
 	http              *http.Client
+	metrics           *launcherMetrics
 	backoff           Backoff
 	// controlBudget bounds each control call (a job token, a failure report, a pull credential)
 	// across its retries; a test shortens it with the backoff.
@@ -251,8 +252,14 @@ func (c *Client) Heartbeat(ctx context.Context, req runnercontract.HeartbeatRequ
 		req.Inventory = inventory.entries
 		req.InventoryAge = new(time.Since(inventory.startedAt))
 	}
+	if c.metrics != nil {
+		c.metrics.offered.Set(float64(req.AvailableCapacity))
+	}
 	var resp runnercontract.HeartbeatResponse
-	err := c.call(ctx, http.MethodPost, "/api/v2/runner/heartbeat", c.token(), req, &resp, wait+runnercontract.HeartbeatRequestOverhead)
+	status, err := c.callStatus(ctx, http.MethodPost, "/api/v2/runner/heartbeat", c.token(), req, &resp, wait+runnercontract.HeartbeatRequestOverhead, false)
+	if c.metrics != nil {
+		c.metrics.heartbeat(status, err)
+	}
 	return resp, err
 }
 

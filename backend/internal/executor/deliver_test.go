@@ -158,8 +158,9 @@ func TestDeliverAndSaveState_WaitOutTheRateLimit(t *testing.T) {
 	}
 }
 
-// The launcher kills a stopped placement after a grace of 60 seconds, so what the executor still sends
-// after a stop has to fit in it, also when a request never gets an answer.
+// A stopped placement is killed after StopGrace, and OpenTofu can use all of EngineStopGrace. What the
+// executor still waits for and sends after that has to fit in the rest, also when a request never gets an
+// answer: a state that is not delivered by then is lost.
 func TestDeliverAndSaveState_FitTheKillGraceAfterAStop(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client := NewClient("http://control.example.test", "job-token", "runner-1")
@@ -169,15 +170,15 @@ func TestDeliverAndSaveState_FitTheKillGraceAfterAStop(t *testing.T) {
 		})
 		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 		defer cancel()
-		start := time.Now()
+		start, left := time.Now(), runnercontract.StopGrace-runnercontract.EngineStopGrace-orphanPipeWait
 		if err := client.SaveState(ctx, "run-1", []byte(`{"version":4}`), true, nil); err == nil {
 			t.Error("reported a state stored that never was")
 		}
 		if err := client.Deliver(ctx, "run-1", runnercontract.JobCompleteRequest{Status: "canceled"}); err == nil {
 			t.Error("reported a delivery that never happened")
 		}
-		if took := time.Since(start) - 90*time.Second; took <= 0 || took >= 60*time.Second {
-			t.Errorf("went on for %s after the stop, want less than the kill grace of a minute", took)
+		if took := time.Since(start) - 90*time.Second; took <= 0 || took >= left {
+			t.Errorf("went on for %s after OpenTofu had to be killed, want less than the %s that are left", took, left)
 		}
 	})
 }

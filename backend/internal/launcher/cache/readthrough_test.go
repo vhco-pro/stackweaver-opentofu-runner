@@ -8,9 +8,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -227,6 +229,67 @@ func TestReadThrough_EvictsLeastRecentlyUsedOverTheLimit(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(dir, "tofu", digest(b))); err != nil {
 			t.Errorf("a recent entry was evicted: %v", err)
 		}
+	}
+}
+
+func TestReadThrough_BoundsEntriesOfTheCurrentJob(t *testing.T) {
+	const limit = 1 << 20
+	for _, sizes := range [][]int{{limit, 2 * limit}, {3 * limit / 4, 3 * limit / 4}} {
+		t.Run(fmt.Sprint(sizes), func(t *testing.T) {
+			src := &fakeSource{objects: map[string][]byte{}}
+			rt := &ReadThrough{Dir: t.TempDir(), Source: src, Limit: limit}
+			var entries []runnercontract.CacheEntry
+			for i, size := range sizes {
+				body := bytes.Repeat([]byte{byte('a' + i)}, size)
+				entry := runnercontract.CacheEntry{Kind: runnercontract.CacheKindCollection, SHA256: digest(body)}
+				src.objects[orgA+"/collection/"+entry.SHA256] = body
+				entries = append(entries, entry)
+			}
+			dir, err := rt.Prepare(t.Context(), descriptor(orgA, entries...))
+			if err != nil {
+				t.Fatal(err)
+			}
+			files, err := os.ReadDir(filepath.Join(dir, "collection"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(files) != 1 {
+				t.Fatalf("the %d-byte cache retained %d files of sizes %v, want one", limit, len(files), sizes)
+			}
+			file, err := files[0].Info()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if file.Size() > limit {
+				t.Errorf("the %d-byte cache retained a %d-byte file", limit, file.Size())
+			}
+		})
+	}
+}
+
+func TestReadThrough_LogsAnEntryOverTheLimit(t *testing.T) {
+	const limit = 123
+	oversized := bytes.Repeat([]byte("x"), limit+1)
+	sum := digest(oversized)
+	src := &fakeSource{objects: map[string][]byte{orgA + "/collection/" + sum: oversized}}
+	var log strings.Builder
+	rt := &ReadThrough{Dir: t.TempDir(), Source: src, Limit: limit, Logf: func(format string, args ...any) {
+		fmt.Fprintf(&log, format, args...)
+	}}
+	prepared, err := rt.PrepareJob(t.Context(), descriptor(orgA, runnercontract.CacheEntry{Kind: runnercontract.CacheKindCollection, SHA256: sum}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := os.ReadDir(filepath.Join(prepared.Dir, "collection"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 0 || prepared.RemoteExhausted || src.fetches != 1 {
+		t.Errorf("got %d files, exhausted = %t and %d fetches, want no files, remote access and one fetch",
+			len(files), prepared.RemoteExhausted, src.fetches)
+	}
+	if got := log.String(); !strings.Contains(got, sum) || !strings.Contains(got, "123 bytes") {
+		t.Errorf("cache log = %q, want the skipped digest and the limit in bytes", got)
 	}
 }
 

@@ -517,11 +517,19 @@ func jobPath(jobID, rest string) string {
 // reports it canceled, refuses the token with job-token-revoked or job-terminal, or answers 404
 // with job-deleted. Every other failure is returned as an error to retry.
 func (c *Client) Status(ctx context.Context, jobID string) (stop bool, err error) {
+	return c.status(ctx, jobID, false)
+}
+
+// status is Status. stopping tells the API that the executor is stopping the run it was told to stop.
+func (c *Client) status(ctx context.Context, jobID string, stopping bool) (stop bool, err error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	req, err := c.newRequest(reqCtx, http.MethodGet, jobPath(jobID, "/status"), "", nil)
 	if err != nil {
 		return false, err
+	}
+	if stopping {
+		req.Header.Set(runnercontract.StoppingHeader, "true")
 	}
 	body, _, err := c.do(req, readRequest)
 	if err != nil {
@@ -545,7 +553,7 @@ func (c *Client) Status(ctx context.Context, jobID string) (stop bool, err error
 
 // WatchCancellation polls the job's status every interval until ctx ends, and cancels the job with
 // ErrJobStopped once the API says it is over. Errors are retried: the job's own timeout bounds how
-// long an executor runs without an answer.
+// long an executor runs without an answer. For a run it then tells the API that it is stopping.
 func (c *Client) WatchCancellation(ctx context.Context, jobID string, interval time.Duration, cancel context.CancelCauseFunc) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -556,8 +564,32 @@ func (c *Client) WatchCancellation(ctx context.Context, jobID string, interval t
 		case <-ticker.C:
 			if stop, err := c.Status(ctx, jobID); err == nil && stop {
 				cancel(ErrJobStopped)
+				if strings.HasPrefix(jobID, "run-") {
+					c.confirmStopping(context.WithoutCancel(ctx), jobID, interval)
+				}
 				return
 			}
+		}
+	}
+}
+
+// stoppingBudget is how long an executor tries to tell the API that it is stopping. Its report at the end
+// says more, so there is no need to go on for longer.
+const stoppingBudget = 30 * time.Second
+
+// confirmStopping tells the API that the executor is stopping its run, until an answer shows that the API
+// heard it. The workspace of a lost apply is free sooner then. Without it the apply's own time limit counts.
+func (c *Client) confirmStopping(ctx context.Context, jobID string, interval time.Duration) {
+	ctx, cancel := context.WithTimeout(ctx, stoppingBudget)
+	defer cancel()
+	for {
+		if _, err := c.status(ctx, jobID, true); err == nil {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(interval):
 		}
 	}
 }
@@ -674,7 +706,51 @@ func (c *Client) output(ctx context.Context, jobID string, req runnercontract.Jo
 			req.Placement = placement()
 		}
 	})
-	_, err := c.postJSON(ctx, policy, jobPath(jobID, "/output"), req)
+	path := jobPath(jobID, "/output")
+	if strings.HasPrefix(jobID, "run-") || req.Output == "" {
+		_, err := c.postJSON(ctx, policy, path, req)
+		return err
+	}
+
+	return c.sendOutput(ctx, policy, path, req, strings.HasPrefix(jobID, runnercontract.WorkItemPrefix))
+}
+
+// sendOutput checks the complete encoded request, including the placement metadata.
+// Work items can batch several lines. Split an oversized batch at a newline before
+// deciding whether an individual line needs an omission notice.
+func (c *Client) sendOutput(ctx context.Context, policy requestPolicy, path string, req runnercontract.JobOutputRequest, batched bool) error {
+	var body bytes.Buffer
+	enc := json.NewEncoder(&body)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(req); err != nil {
+		return fmt.Errorf("encoding %s: %w", path, err)
+	}
+	if body.Len() > MaxLineBytes {
+		if batched {
+			// Ignore a trailing newline and split near the middle to keep the number
+			// of requests small even when a write holds many short lines.
+			lines := strings.TrimSuffix(req.Output, "\n")
+			mid := len(lines) / 2
+			at := strings.LastIndexByte(lines[:mid], '\n')
+			if at < 0 {
+				if next := strings.IndexByte(lines[mid:], '\n'); next >= 0 {
+					at = mid + next
+				}
+			}
+			if at >= 0 {
+				first := req
+				first.Output = req.Output[:at+1]
+				err := c.sendOutput(ctx, policy, path, first, batched)
+				req.Output = req.Output[at+1:]
+				req.Placement = nil
+				return errors.Join(err, c.sendOutput(ctx, policy, path, req, batched))
+			}
+		}
+		req.Output = "[output was omitted because it exceeded the 4 MiB request limit]\n"
+		_, err := c.postJSON(ctx, policy, path, req)
+		return err
+	}
+	_, err := c.send(ctx, policy, http.MethodPost, path, "application/json", body.Bytes(), nil)
 	return err
 }
 
@@ -702,8 +778,8 @@ func (c *Client) complete(ctx context.Context, jobID string, body []byte) error 
 	return err
 }
 
-// What an executor still sends after its placement was stopped fits in the launcher's kill grace of 60
-// seconds: first the state, then the outcome. The state gets most of it, because only the executor has
+// What an executor still sends after its placement was stopped fits in what runnercontract.StopGrace
+// leaves after OpenTofu had to be killed: first the state, then the outcome. The state gets most of it, because only the executor has
 // it, while the launcher can report the outcome in its place.
 const (
 	stateAfterStop   = 45 * time.Second
@@ -893,8 +969,8 @@ const (
 // SaveState delivers a state an apply left: the executor holds the only copy, so it goes on until
 // the API has stored the state, has kept it, or refuses both for good. Once ctx ends it goes on for
 // a moment, and has the state kept rather than wait for a workspace that something else holds or for a
-// request that hangs. final marks the state sent after the engine exited when nothing else the attempt
-// left follows it. retrying is called once, when the first round of attempts has failed.
+// request that hangs. final marks the state sent after the engine exited by itself when nothing else the
+// attempt left follows it. retrying is called once, when the first round of attempts has failed.
 //
 // Every snapshot gets the next sequence number, which its retries and its keep request carry too,
 // and is sent with its SHA-256. What follows an answer is runnercontract.ClassifyStateUpload: a

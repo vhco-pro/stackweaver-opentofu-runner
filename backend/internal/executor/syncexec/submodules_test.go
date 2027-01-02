@@ -446,6 +446,7 @@ func TestSubmodules_HostRule(t *testing.T) {
 }
 
 func TestSubmodules_Refusals(t *testing.T) {
+	const unsupportedAddress = "Submodule `roles/shared` has an unsupported address format. Use an HTTPS address, or one relative to the repository's own."
 	type repo struct {
 		modules  string            // .gitmodules
 		gitlinks []string          // paths that record the child's commit
@@ -485,12 +486,12 @@ func TestSubmodules_Refusals(t *testing.T) {
 		".gitmodules as a symbolic link":   {repo{gitlinks: []string{"roles/shared"}, links: map[string]string{".gitmodules": "site.yml"}}, ".gitmodules"},
 		"an address with a password":       {repo{gitlinks: []string{"roles/shared"}, modules: entry("roles/shared", "https://user:pw-canary@HOST/org/child.git")}, "`roles/shared` has an address with a user name or a password"},
 		"an ssh address with a password":   {repo{gitlinks: []string{"roles/shared"}, modules: entry("roles/shared", "ssh://git:pw-canary@127.0.0.1/org/child.git")}, "`roles/shared`"},
-		"a file address":                   {repo{gitlinks: []string{"roles/shared"}, modules: entry("roles/shared", "file:///etc")}, "`roles/shared`"},
-		"a local path":                     {repo{gitlinks: []string{"roles/shared"}, modules: entry("roles/shared", "/etc")}, "`roles/shared`"},
-		"an ext address":                   {repo{gitlinks: []string{"roles/shared"}, modules: entry("roles/shared", "ext::sh -c id")}, "`roles/shared`"},
-		"a git address":                    {repo{gitlinks: []string{"roles/shared"}, modules: entry("roles/shared", "git://HOST/org/child.git")}, "`roles/shared`"},
-		"an http address":                  {repo{gitlinks: []string{"roles/shared"}, modules: entry("roles/shared", "http://HOST/org/child.git")}, "`roles/shared`"},
-		"an option in place of an address": {repo{gitlinks: []string{"roles/shared"}, modules: entry("roles/shared", "--upload-pack=id")}, "`roles/shared`"},
+		"a file address":                   {repo{gitlinks: []string{"roles/shared"}, modules: entry("roles/shared", "file://LOCAL_REPO")}, unsupportedAddress},
+		"a local path":                     {repo{gitlinks: []string{"roles/shared"}, modules: entry("roles/shared", "LOCAL_REPO")}, unsupportedAddress},
+		"an ext address":                   {repo{gitlinks: []string{"roles/shared"}, modules: entry("roles/shared", "ext::sh -c id")}, unsupportedAddress},
+		"a git address":                    {repo{gitlinks: []string{"roles/shared"}, modules: entry("roles/shared", "git://HOST/org/child.git")}, unsupportedAddress},
+		"an http address":                  {repo{gitlinks: []string{"roles/shared"}, modules: entry("roles/shared", "http://HOST/org/child.git")}, unsupportedAddress},
+		"an option in place of an address": {repo{gitlinks: []string{"roles/shared"}, modules: entry("roles/shared", "--upload-pack=id")}, unsupportedAddress},
 		"an address above the host":        {repo{gitlinks: []string{"roles/shared"}, modules: entry("roles/shared", "../../../../child.git")}, "`roles/shared`"},
 		"an address with dot segments":     {repo{gitlinks: []string{"roles/shared"}, modules: entry("roles/shared", "https://HOST/org/allowed/../child.git")}, "`roles/shared`"},
 		"an address with encoded dots":     {repo{gitlinks: []string{"roles/shared"}, modules: entry("roles/shared", "https://HOST/org/allowed/%2e%2e/child.git")}, "`roles/shared`"},
@@ -505,7 +506,8 @@ func TestSubmodules_Refusals(t *testing.T) {
 			child := a.commit("org/child", map[string]string{"x.yml": "x"}, nil)
 			files, gitlinks := map[string]string{"site.yml": "- hosts: all\n"}, map[string]string{}
 			if tc.repo.modules != "" {
-				files[".gitmodules"] = strings.NewReplacer("HOST", a.addr, "OUTSIDE", f.outside).Replace(tc.repo.modules)
+				bareRepo := filepath.Join(a.root, "served", "org", "child.git")
+				files[".gitmodules"] = strings.NewReplacer("HOST", a.addr, "OUTSIDE", f.outside, "LOCAL_REPO", bareRepo).Replace(tc.repo.modules)
 			}
 			for _, path := range tc.repo.gitlinks {
 				gitlinks[path] = child
@@ -660,6 +662,52 @@ func TestFetchGit_StoredData(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestClone_HistoryExceedsStoredDataLimit(t *testing.T) {
+	// Use a server protocol that refuses a shallow fetch of an unadvertised commit.
+	config, limit, overhead := gitConfig, playbookCheckoutLimit, fetchOverhead
+	gitConfig = append(slices.Clone(config), "-c", "protocol.version=0")
+	playbookCheckoutLimit, fetchOverhead = 1<<20, 0
+	t.Cleanup(func() {
+		gitConfig, playbookCheckoutLimit, fetchOverhead = config, limit, overhead
+	})
+	a := newGitHost(t)
+	want := a.commit("org/main", map[string]string{"site.yml": "- hosts: all\n"}, nil)
+	history := make([]byte, 2<<20)
+	if _, err := rand.Read(history); err != nil {
+		t.Fatal(err)
+	}
+	a.commit("org/main", map[string]string{"old.bin": string(history)}, nil)
+	a.git("org/main", "rm", "old.bin")
+	a.commit("org/main", nil, nil)
+
+	f := newCapture(a)
+	f.arts.Clone.Commit = want
+	t.Run("branch", func(t *testing.T) {
+		f.mustFail(t, "the host refused to fetch the single commit", "fetching the history of main", "Git's data")
+	})
+	t.Run("observed tag", func(t *testing.T) {
+		const ref = "refs/tags/v1.0.0"
+		// The tag moved after the API observed it. The observed commit is only in its history.
+		a.git("org/main", "tag", "v1.0.0")
+		a.git("org/main", "push", filepath.Join(a.root, "served", "org", "main.git"), ref)
+		src := *f.arts.Clone
+		src.Branch, src.FetchRef = "v1.0.0", ref
+		src.CheckAddress, src.PrivateHost = true, true
+		src.CACertificate = f.arts.Mirror.CACertificates
+		c, _ := newTestCloner(t, t.TempDir())
+		c.budget = &checkoutBudget{limitBytes: playbookCheckoutLimit}
+		var out lockedLog
+		_, err := c.clone(t.Context(), &src, filepath.Join(t.TempDir(), "repo"), &out)
+		if _, limited := errors.AsType[checkoutLimitError](err); !limited {
+			t.Fatalf("tag capture returned %v, want the Git data limit error", err)
+		}
+		message := "fetching the history of " + ref + " after the host refused to fetch the single commit " + want
+		if !strings.Contains(err.Error(), message) {
+			t.Errorf("the failure reads %q, want it to say %q", err, message)
+		}
+	})
 }
 
 // A capture that ends while a submodule's host does not answer publishes nothing and leaves nothing.

@@ -50,6 +50,9 @@ func (l *Launcher) HealthHandler() http.Handler {
 		}
 		_, _ = w.Write([]byte("ready\n"))
 	})
+	if l.metrics != nil {
+		mux.Handle("GET /metrics", l.metrics.handler)
+	}
 	return mux
 }
 
@@ -63,7 +66,7 @@ func (l *Launcher) serveHealth(ctx context.Context, addr string) (func(), error)
 	if l.onHealthListen != nil {
 		l.onHealthListen(ln.Addr())
 	}
-	srv := &http.Server{Handler: l.HealthHandler(), ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Handler: l.HealthHandler(), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second}
 	go func() { _ = srv.Serve(ln) }()
 	return func() {
 		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)

@@ -95,6 +95,44 @@ func TestWatchCancellation(t *testing.T) {
 	}
 }
 
+// An executor that was told to stop its run says so, until an answer shows that the API heard it: the API
+// counts the time an apply has to stop from then. Other jobs hold no workspace.
+func TestWatchCancellation_SaysThatItStops(t *testing.T) {
+	for jobID, want := range map[string]int32{"run-1": 2, "job-1": 0} {
+		t.Run(jobID, func(t *testing.T) {
+			var said atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get(runnercontract.StoppingHeader) == "true" {
+					if said.Add(1) == 1 {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+				}
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"errors":[{"status":"403","code":"job-token-revoked"}]}`))
+			}))
+			defer srv.Close()
+			ctx, cancel := context.WithCancelCause(t.Context())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				NewClient(srv.URL, "token", "runner-1").WatchCancellation(ctx, jobID, 10*time.Millisecond, cancel)
+			}()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the watcher did not end")
+			}
+			if !errors.Is(context.Cause(ctx), ErrJobStopped) {
+				t.Errorf("stopped with cause %v, want ErrJobStopped", context.Cause(ctx))
+			}
+			if got := said.Load(); got != want {
+				t.Errorf("it said %d times that it stops, want %d", got, want)
+			}
+		})
+	}
+}
+
 // A placed executor reports where it runs with its first output, once (#933, D4, AC77).
 func TestOutputReportsThePlacementOnce(t *testing.T) {
 	t.Setenv(EnvPlaced, "1")

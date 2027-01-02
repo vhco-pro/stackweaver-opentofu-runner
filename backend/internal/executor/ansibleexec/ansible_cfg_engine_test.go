@@ -404,6 +404,7 @@ type sshServer struct {
 	privateKey string
 	// clientKey is the private key's file, hostKey the public key of the server.
 	clientKey, hostKey string
+	certificate        string // the key's, for a job that has one
 }
 
 // knownHosts is a file that holds the server's key.
@@ -420,7 +421,7 @@ func (s sshServer) knownHosts(t *testing.T) string {
 func newSSHServer(t *testing.T, others ...string) sshServer {
 	t.Helper()
 	dir := t.TempDir()
-	for _, name := range []string{"host", "client"} {
+	for _, name := range []string{"host", "client", "ca"} {
 		if out, err := exec.CommandContext(t.Context(), "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", filepath.Join(dir, name)).CombinedOutput(); err != nil { //nolint:gosec // G204: the test's own names
 			t.Fatalf("ssh-keygen: %v: %s", err, out)
 		}
@@ -432,8 +433,8 @@ func newSSHServer(t *testing.T, others ...string) sshServer {
 	}
 	port := spare.Addr().(*net.TCPAddr).Port
 	_ = spare.Close()
-	cfg := fmt.Sprintf("Port %d\nListenAddress 127.0.0.1\nHostKey %s/host\nAuthorizedKeysFile %s/client.pub\nStrictModes no\nUsePAM no\nPidFile none\n"+
-		"PasswordAuthentication no\nKbdInteractiveAuthentication no\nSubsystem sftp internal-sftp\n", port, dir, dir)
+	cfg := fmt.Sprintf("Port %d\nListenAddress 127.0.0.1\nHostKey %s/host\nAuthorizedKeysFile %s/client.pub\nTrustedUserCAKeys %s/ca.pub\nStrictModes no\nUsePAM no\nPidFile none\n"+
+		"PasswordAuthentication no\nKbdInteractiveAuthentication no\nSubsystem sftp internal-sftp\n", port, dir, dir, dir)
 	for _, address := range others {
 		cfg += "ListenAddress " + address + "\n"
 	}
@@ -492,9 +493,44 @@ func (s sshServer) job(t *testing.T, address string, port int, cfg string, callb
 	}
 	return runCfgJob(t, nestedPlaybookJob(t, map[string]any{
 		"inventory_content": fmt.Sprintf(`{"all": {"hosts": {"managed": {"ansible_host": %q, "ansible_port": %d}}}}`, address, port),
-		"credential":        map[string]any{"type": "ssh", "username": s.user, "ssh_key": s.privateKey},
+		"credential":        map[string]any{"type": "ssh", "username": s.user, "ssh_key": s.privateKey, "ssh_certificate": s.certificate},
 		"job_config":        map[string]any{"provisioning_callback": callback},
 	}, files))
+}
+
+// signed is the server for a new key that it accepts only together with its certificate, which it returns.
+func (s sshServer) signed(t *testing.T) (sshServer, string) {
+	t.Helper()
+	dir := filepath.Dir(s.clientKey)
+	path := filepath.Join(dir, "signed")
+	for _, args := range [][]string{
+		{"-q", "-t", "ed25519", "-N", "", "-f", path},
+		{"-q", "-s", filepath.Join(dir, "ca"), "-I", "deploy", "-n", s.user, path + ".pub"},
+	} {
+		if out, err := exec.CommandContext(t.Context(), "ssh-keygen", args...).CombinedOutput(); err != nil { //nolint:gosec // G204: the test's own names
+			t.Fatalf("ssh-keygen: %v: %s", err, out)
+		}
+	}
+	key, err := os.ReadFile(path) //nolint:gosec // G304: the test's own file
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificate, err := os.ReadFile(path + "-cert.pub") //nolint:gosec // G304: the test's own file
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.privateKey, s.clientKey = string(key), path
+	return s, strings.TrimSpace(string(certificate))
+}
+
+// A host that trusts a certificate authority lets the play in with the credential's certificate, and not with
+// its key alone.
+func TestEngine_CertificateConnects(t *testing.T) {
+	t.Setenv("ANSIBLE_HOST_KEY_CHECKING", "")
+	server, certificate := newSSHServer(t).signed(t)
+	server.job(t, "127.0.0.1", server.port, "", false).refused(t, "permission denied")
+	server.certificate = certificate
+	server.job(t, "127.0.0.1", server.port, "", false).connected(t)
 }
 
 func (r cfgRun) connected(t *testing.T) {

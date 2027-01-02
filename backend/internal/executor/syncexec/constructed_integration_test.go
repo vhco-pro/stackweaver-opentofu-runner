@@ -316,7 +316,7 @@ func TestConstructedCommand_NullRulesPrepareInputInventory(t *testing.T) {
 	}
 
 	inventory := f.storedInventory(t)
-	cmd, err := ansible.ConstructedCommand(f.inventories, f.export, &inventory)
+	cmd, err := ansible.ConstructedCommand(t.Context(), f.inventories, f.export, &inventory)
 	if err != nil {
 		t.Fatalf("preparing the constructed command: %v", err)
 	}

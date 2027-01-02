@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -436,6 +437,10 @@ func TestInstallGalaxyRequirements_CachedGitSourceInstallsFromItsArchive(t *test
 	var archive bytes.Buffer
 	gz := gzip.NewWriter(&archive)
 	tw := tar.NewWriter(gz)
+	// git archive writes the commit as a global PAX comment.
+	if err := tw.WriteHeader(&tar.Header{Name: "pax_global_header", Typeflag: tar.TypeXGlobalHeader, PAXRecords: map[string]string{"comment": commit}}); err != nil {
+		t.Fatal(err)
+	}
 	_ = tw.WriteHeader(&tar.Header{Name: "source/galaxy.yml", Mode: 0o644, Size: 8, Typeflag: tar.TypeReg})
 	_, _ = tw.Write([]byte("name: c\n"))
 	_ = tw.Close()
@@ -452,6 +457,97 @@ func TestInstallGalaxyRequirements_CachedGitSourceInstallsFromItsArchive(t *test
 	}
 	if len(in.Cache.Manifest) != 0 {
 		t.Errorf("a git source from the cache was reported: %+v", in.Cache.Manifest)
+	}
+}
+
+func TestInstallGalaxyRequirements_CachedGitLinkFallsBackToGit(t *testing.T) {
+	stub := newGalaxyStub(t)
+	playbookDir := t.TempDir()
+	const commit = "0123456789abcdef0123456789abcdef01234567"
+	const repo = "https://github.com/example/c.git"
+	writeFile(t, playbookDir, "requirements.yml", "collections:\n  - name: "+repo+"\n    type: git\n    version: "+commit+"\n")
+
+	var archive bytes.Buffer
+	gz := gzip.NewWriter(&archive)
+	tw := tar.NewWriter(gz)
+	for _, entry := range []struct {
+		header tar.Header
+		body   string
+	}{
+		{tar.Header{Name: "pax_global_header", Typeflag: tar.TypeXGlobalHeader, PAXRecords: map[string]string{"comment": commit}}, ""},
+		{tar.Header{Name: "source/galaxy.yml", Mode: 0o644, Size: 8, Typeflag: tar.TypeReg}, "name: c\n"},
+		{tar.Header{Name: "source/plugins/modules/implementation.py", Mode: 0o644, Size: 7, Typeflag: tar.TypeReg}, "# code\n"},
+		{tar.Header{Name: "source/plugins/modules/example.py", Linkname: "implementation.py", Mode: 0o777, Typeflag: tar.TypeSymlink}, ""},
+	} {
+		if err := tw.WriteHeader(&entry.header); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(tw, entry.body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(tw.Close(), gz.Close()); err != nil {
+		t.Fatal(err)
+	}
+
+	git := cachedEntry(runnercontract.CacheKindGit, repo, commit, archive.Bytes())
+	reader, _ := cacheReader(t, map[string][]byte{git.Path: archive.Bytes()})
+	in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: playbookDir, Cache: &GalaxyCache{Reader: reader, Entries: []runnercontract.CacheEntryRef{git}}}
+	sink := &recordingSink{}
+	if _, _, err := InstallGalaxyRequirements(t.Context(), sink, in); err != nil {
+		t.Fatal(err)
+	}
+	req := strings.Join(stub.lines(t, "req.collection"), "\n")
+	if !strings.Contains(req, "type: git") || !strings.Contains(req, repo) || !strings.Contains(req, commit) {
+		t.Errorf("installed from %q, want the original pinned Git requirement", req)
+	}
+	if slices.Contains(sink.names(), "galaxy_cache_seeded") {
+		t.Error("the archive with a symbolic link was reported as a verified cache hit")
+	}
+}
+
+func TestInstallGalaxyRequirements_OversizedCachedGitFileFallsBackToGit(t *testing.T) {
+	stub := newGalaxyStub(t)
+	playbookDir := t.TempDir()
+	const commit = "0123456789abcdef0123456789abcdef01234567"
+	const repo = "https://github.com/example/c.git"
+	writeFile(t, playbookDir, "requirements.yml", "collections:\n  - name: "+repo+"\n    type: git\n    version: "+commit+"\n")
+
+	var archive bytes.Buffer
+	gz, err := gzip.NewWriterLevel(&archive, gzip.BestSpeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(gz)
+	if err := tw.WriteHeader(&tar.Header{Name: "source/data", Mode: 0o644, Size: 256<<20 + 1, Typeflag: tar.TypeReg}); err != nil {
+		t.Fatal(err)
+	}
+	chunk := make([]byte, 1<<20)
+	for range 256 {
+		if _, err := tw.Write(chunk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := tw.Write([]byte("!")); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(tw.Close(), gz.Close()); err != nil {
+		t.Fatal(err)
+	}
+
+	git := cachedEntry(runnercontract.CacheKindGit, repo, commit, archive.Bytes())
+	reader, _ := cacheReader(t, map[string][]byte{git.Path: archive.Bytes()})
+	in := GalaxyInstall{JobDir: t.TempDir(), RepoDir: playbookDir, Cache: &GalaxyCache{Reader: reader, Entries: []runnercontract.CacheEntryRef{git}}}
+	sink := &recordingSink{}
+	if _, _, err := InstallGalaxyRequirements(t.Context(), sink, in); err != nil {
+		t.Fatal(err)
+	}
+	req := strings.Join(stub.lines(t, "req.collection"), "\n")
+	if !strings.Contains(req, "type: git") || !strings.Contains(req, repo) || !strings.Contains(req, commit) {
+		t.Errorf("installed from %q, want the original pinned Git requirement", req)
+	}
+	if slices.Contains(sink.names(), "galaxy_cache_seeded") {
+		t.Error("the incomplete archive was reported as a verified cache hit")
 	}
 }
 

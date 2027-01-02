@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/pem"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/cgi" //nolint:gosec // G504: the test serves git over HTTP on this host only
 	"net/http/httptest"
@@ -163,7 +164,7 @@ func TestClone_TokenThroughOneShotAskpass(t *testing.T) {
 			work := t.TempDir()
 			c, seen := newTestCloner(t, secrets, "GIT_SSL_CAINFO="+ca)
 
-			var log bytes.Buffer
+			var log lockedLog
 			got, err := c.clone(t.Context(), &runnercontract.CloneSource{URL: url, Branch: "main", Username: user, Token: token}, filepath.Join(work, "repo"), &log)
 			if err != nil {
 				t.Fatalf("clone: %v\n%s", err, log.String())
@@ -198,7 +199,7 @@ func TestClone_RefusesURLsAndBranchesGitWouldParseAsOptions(t *testing.T) {
 		{URL: "https://gitlab.com/acme/repo.git", Branch: "--upload-pack=evil"},
 		{URL: "ext::sh -c touch% /tmp/pwned"},
 	} {
-		if _, err := c.clone(t.Context(), &src, filepath.Join(t.TempDir(), "r"), &bytes.Buffer{}); err == nil {
+		if _, err := c.clone(t.Context(), &src, filepath.Join(t.TempDir(), "r"), io.Discard); err == nil {
 			t.Errorf("cloned %+v", src)
 		}
 	}
@@ -430,7 +431,7 @@ func TestSubmodules_ClosedGitConfiguration(t *testing.T) {
 	c, _ := newTestCloner(t, t.TempDir(), append(env, "GIT_SSL_CAINFO="+a.caFile)...)
 
 	repo := filepath.Join(t.TempDir(), "repo")
-	var log bytes.Buffer
+	var log lockedLog
 	got, err := c.clone(t.Context(), &runnercontract.CloneSource{URL: a.url("org/main"), Branch: "main", Username: gitHostUser, Token: "parent-token"}, repo, &log)
 	if err != nil {
 		t.Fatalf("clone: %v\n%s", err, log.String())
