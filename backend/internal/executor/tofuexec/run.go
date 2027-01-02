@@ -46,6 +46,8 @@ type Job struct {
 	cache   *cacheUse
 	// mask hides the run's sensitive values in what the executor reports; nil hides nothing.
 	mask *outputmask.Mask
+	// stopAt is when the executor stops the apply itself; zero leaves that to the launcher and the API.
+	stopAt time.Time
 }
 
 // Options tune an execution; the zero value is what production uses.
@@ -72,10 +74,33 @@ type Result struct {
 	Manifest           *runnercontract.CacheManifest
 	privateDiagnostics []byte
 	mutationProgress   *runnercontract.SignedMutationProgress
-	// stateLost says that a state the apply left was neither stored nor kept.
+	// stateLost says that a state the apply left was neither stored nor kept, or that OpenTofu was killed, so
+	// its state can miss what it did last.
 	stateLost bool
 	warning   string // a line for the job's log, from a supervisor that has no client
 }
+
+// stopGrace is how long OpenTofu has to end after its interrupt before it is killed. A variable so tests
+// need not wait for it.
+var stopGrace = runnercontract.EngineStopGrace
+
+// ownLimitSlack is how long after the run timeout an executor stops an apply itself. Its launcher does so at
+// the timeout and reports it; the executor acts only when no launcher did. repository.LostApplyGrace counts on it. A variable so tests can shorten it.
+var ownLimitSlack = 30 * time.Second
+
+// errKilled is the end of an OpenTofu that a signal ended: one that ignored its interrupt, or that the system
+// killed. It wrote down nothing of the resources it was creating at that moment.
+var errKilled = errors.New("OpenTofu was killed before it had finished, so a resource it was creating can be missing from the state. Compare this log with your infrastructure before the next run")
+
+func endedBySignal(state *os.ProcessState) bool {
+	if state == nil {
+		return false
+	}
+	status, ok := state.Sys().(syscall.WaitStatus)
+	return ok && status.Signaled()
+}
+
+var errTimeLimit = errors.New("the apply reached its run timeout and was stopped")
 
 // Execute runs one phase of an OpenTofu run end to end: it fetches the artifacts, runs the engine
 // and reports the completion, and returns what it reported.
@@ -99,6 +124,9 @@ func Execute(ctx context.Context, c *executor.Client, job Job, opts Options) Res
 		res := Result{Status: "failed", ExitCode: 1, Err: err, Output: fmt.Sprintf("Failed to download artifacts: %v", err)}
 		complete(ctx, c, job, res, "", false, nil)
 		return res
+	}
+	if arts.TimeLimitSeconds > 0 {
+		job.stopAt = time.Now().Add(time.Duration(arts.TimeLimitSeconds)*time.Second + ownLimitSlack)
 	}
 	job.mask = newRunMask(&arts)
 	job.lock = &providerLockCheck{assignment: arts.ProviderLock, log: func(line string) {
@@ -453,6 +481,9 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		interval = 2 * time.Second
 	}
 	go c.WatchCancellation(runCtx, job.ID, interval, cancelRun)
+	if !isPlan && !job.stopAt.IsZero() {
+		defer time.AfterFunc(time.Until(job.stopAt), func() { cancelRun(errTimeLimit) }).Stop()
+	}
 
 	cmd := executor.AuxiliaryCommand(runCtx, tfBinary, args...)
 	cmd.Dir = terraformDir
@@ -464,7 +495,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		}
 		return nil
 	}
-	cmd.WaitDelay = 60 * time.Second
+	cmd.WaitDelay = stopGrace
 
 	fullOutput := executor.NewTail(executor.MaxReportedOutput)
 	// API cancellation stops the engine. Log delivery uses the placement's grace.
@@ -505,8 +536,13 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 			_, _ = io.WriteString(stdout, line)
 			streamer.writeDiagnostic(line)
 		}
+		killed := endedBySignal(cmd.ProcessState)
 		var lost bool
-		if lost, stateErr = saveState(ctx, c, job.ID, terraformDir, restored, runErr == nil, logState); stateErr != nil {
+		lost, stateErr = saveState(ctx, c, job.ID, terraformDir, restored, runErr == nil, !killed, logState)
+		if killed {
+			lost, stateErr = true, errors.Join(errKilled, stateErr)
+		}
+		if stateErr != nil {
 			logState("Stackweaver: " + stateErr.Error() + "\n")
 		}
 		defer func() { res.stateLost = lost }()
@@ -518,6 +554,10 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 			return reported(fullOutput.String(), executor.ErrInterrupted)
 		}
 		return Result{Status: "canceled", ExitCode: 1, Output: fullOutput.String(), Err: runErr}, ""
+	}
+
+	if runErr != nil && errors.Is(cause, errTimeLimit) {
+		return reported(fullOutput.String(), errors.Join(errTimeLimit, stateErr))
 	}
 
 	exitCode := 0
@@ -995,10 +1035,11 @@ func leftState(dir string, restored restoredState, succeeded bool) ([]byte, erro
 
 // saveState delivers everything an apply left as its state, and holds on to it until the API has stored
 // it, has kept it, refuses both or the job is stopped. The state that can become current goes first. The
-// last delivery is marked final only when nothing the engine left is missing, because the API then takes
-// no other state of this apply. lost reports that something is. The error is written for the person
+// last delivery is marked final only when nothing the engine left is missing and whole says that the engine
+// ended by itself, because the API then takes the state as all that this apply did. lost reports that
+// something the engine left is missing. The error is written for the person
 // reading the run.
-func saveState(ctx context.Context, c *executor.Client, jobID, dir string, restored restoredState, succeeded bool, logLine func(string)) (lost bool, err error) {
+func saveState(ctx context.Context, c *executor.Client, jobID, dir string, restored restoredState, succeeded, whole bool, logLine func(string)) (lost bool, err error) {
 	data, unusable := leftState(dir, restored, succeeded)
 	if data == nil && unusable == nil {
 		return false, nil
@@ -1006,7 +1047,7 @@ func saveState(ctx context.Context, c *executor.Client, jobID, dir string, resto
 	all := true
 	var kept *executor.StateKeptError
 	if data != nil {
-		err = c.SaveState(ctx, jobID, data, unusable == nil, func(err error) {
+		err = c.SaveState(ctx, jobID, data, whole && unusable == nil, func(err error) {
 			logLine(fmt.Sprintf("Stackweaver: storing the state failed and is being retried until this run is stopped: %v\n", err))
 		})
 		switch {
@@ -1034,7 +1075,7 @@ func saveState(ctx context.Context, c *executor.Client, jobID, dir string, resto
 	}
 	all = all && opened
 
-	keepErr := c.KeepStateFiles(ctx, jobID, files, all)
+	keepErr := c.KeepStateFiles(ctx, jobID, files, whole && all)
 	allKept := all && (keepErr == nil || errors.As(keepErr, &kept))
 	if keepErr == nil || allKept {
 		keepErr = unusable

@@ -194,12 +194,15 @@ func awxCredential(t *testing.T, fields, injectors string, values map[string]any
 	return credential
 }
 
-// AWX's documented examples give a job the values its documentation describes. The example with several files
+// AWX's documented examples give a job the values its documentation describes, and the types AWX brings along
+// those its own injectors set. The example with several files
 // has a typing error, one closing brace too few, with which AWX does not render it either: this renders the
 // copy that has the brace (multiple_files_closed).
 func TestCustomCredential_AWXExamples(t *testing.T) {
-	for injectors, fields := range map[string]string{
+	for injectors, fields := range map[string]string{ //nolint:gosec // G101: names of example files
 		"environment": "environment", "extra_vars": "extra_vars", "single_file": "single_file", "multiple_files_closed": "multiple_files",
+		"insights": "insights", "rhv": "rhv", "controller": "controller",
+		"kubernetes_bearer_token": "kubernetes_bearer_token", "openstack": "openstack", "terraform": "terraform",
 	} {
 		t.Run(injectors, func(t *testing.T) {
 			var want struct {
@@ -342,5 +345,16 @@ printf %s "$KEY" > "$rec/env"
 		if string(got) != want {
 			t.Errorf("%s holds %q, want %q", name, got, want)
 		}
+	}
+}
+
+// The project of a Google Cloud key is a default, so a custom credential beside the key may set another.
+func TestCustomCredential_WinsOverTheProjectOfAGoogleCloudKey(t *testing.T) {
+	cp, record := customCredentialJob(t, []runnercontract.CustomCredential{{
+		Name: "billing", Type: "Project", Values: map[string]any{"project": "project-of-the-credential"},
+		Injectors: runnercontract.CredentialInjectors{Env: map[string]string{"GCP_PROJECT": "{{ project }}"}},
+	}}, map[string]any{"gcp_service_account": `{"project_id": "project-of-the-key"}`}, nil, nil, "")
+	if got := runInjected(t, cp, record).Env["GCP_PROJECT"]; got != "project-of-the-credential" {
+		t.Errorf("GCP_PROJECT = %q, want the custom credential's", got)
 	}
 }

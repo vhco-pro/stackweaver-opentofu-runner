@@ -322,7 +322,7 @@ func (s *submodules) resolve(base repoAddress, raw, shown string) (repoAddress, 
 		}
 	}
 	if !gitargs.HTTPSCloneURLRe.MatchString(raw) {
-		return repoAddress{}, unusable
+		return repoAddress{}, submoduleErrorf("Submodule `%s` has an unsupported address format. Use an HTTPS address, or one relative to the repository's own.", shown)
 	}
 	u, err := url.Parse(raw)
 	if err != nil {

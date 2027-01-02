@@ -39,7 +39,7 @@ const (
 )
 
 // Budget from the stop signal, including any log requests running during state upload.
-// Leave time for the final phase state and for the outcome within the 60-second kill grace.
+// Leave time for the final phase state and for the outcome within the stop grace, also when OpenTofu ends at once.
 var (
 	logDrainAfterStop = 40 * time.Second
 	logFinalAfterStop = 45 * time.Second

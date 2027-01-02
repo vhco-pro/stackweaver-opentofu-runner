@@ -536,6 +536,45 @@ func TestKubernetesReapReportsRefusedRemovalsAndContinues(t *testing.T) {
 	}
 }
 
+func TestKubernetesReapContinuesWhenAnObjectListIsRefused(t *testing.T) {
+	for blockedResource, availableResources := range map[string][]string{
+		"pods":            {"secrets", "serviceaccounts"},
+		"secrets":         {"serviceaccounts"},
+		"serviceaccounts": {"secrets"},
+	} {
+		t.Run(blockedResource, func(t *testing.T) {
+			f, d := newKubeDriver(t)
+			const namespace = "/api/v1/namespaces/jobs/"
+			const name = "abandoned-job-object"
+			for _, resource := range availableResources {
+				f.put(namespace+resource+"/"+name, map[string]any{"metadata": map[string]any{
+					"name": name, "creationTimestamp": time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+					"labels": map[string]any{k8s.LabelManagedBy: k8s.ManagedByLauncher, k8s.LabelRole: k8s.RoleJob, k8s.LabelRunner: "runner-1"},
+				}})
+			}
+			base := d.Client.HTTP.Transport
+			d.Client.HTTP.Transport = kubeRoundTrip(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodGet && r.URL.Path == namespace+blockedResource {
+					return &http.Response{StatusCode: http.StatusForbidden, Body: io.NopCloser(strings.NewReader(
+						`{"kind":"Status","reason":"Forbidden","code":403}`))}, nil
+				}
+				return base.RoundTrip(r)
+			})
+
+			err := d.Reap(t.Context(), map[string]string{LabelRunner: "runner-1"}, nil)
+			var refusal *k8s.StatusError
+			if !errors.As(err, &refusal) || refusal.Code != http.StatusForbidden || !strings.Contains(err.Error(), blockedResource) {
+				t.Errorf("Reap = %v, want the refused %s list", err, blockedResource)
+			}
+			for _, resource := range availableResources {
+				if f.get(namespace+resource+"/"+name) != nil {
+					t.Errorf("the sweep left an abandoned object in %s after the %s list was refused", resource, blockedResource)
+				}
+			}
+		})
+	}
+}
+
 // A canceled job is not a failure: its stopped pod is removed at once even on a pool that keeps
 // failures, so the cancel removes it within its ten seconds (#933, AC12).
 func TestKubernetesRemovesACanceledPodDespiteTheKeepWindow(t *testing.T) {

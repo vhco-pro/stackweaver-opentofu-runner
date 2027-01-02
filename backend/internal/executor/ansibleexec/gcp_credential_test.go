@@ -124,3 +124,35 @@ func TestRunAnsiblePlaybook_GCPCredentialThatCannotBeWritten(t *testing.T) {
 		t.Errorf("ansible-playbook ran in %q, want it not to run without the credential the job names", ran)
 	}
 }
+
+// A task that names no project runs in the project of the key, as under AWX, unless the job has a
+// GCP_PROJECT of its own.
+func TestRunAnsiblePlaybook_GCPCredentialProject(t *testing.T) {
+	const withProject = `{"project_id": "project-of-the-key"}`
+	for name, tc := range map[string]struct {
+		key  string
+		vars map[string]any
+		want string
+	}{
+		"the project of the key":        {withProject, map[string]any{}, "project-of-the-key"},
+		"a variable of the job wins":    {withProject, map[string]any{"GCP_PROJECT": "project-of-the-job"}, "project-of-the-job"},
+		"a key that names no project":   {testServiceAccount, map[string]any{}, ""},
+		"a key that is not JSON at all": {"not JSON", map[string]any{}, ""},
+		"no key, a variable of the job": {"", map[string]any{"GCP_PROJECT": "project-of-the-job"}, "project-of-the-job"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("GCP_PROJECT", "")
+			stubs := newJobStubs(t)
+			cp := &fakeControlPlane{artifacts: map[string]any{
+				"playbook_path": "site.yml", "playbook_content": "- hosts: all\n",
+				"gcp_service_account": tc.key, "environment_vars": tc.vars,
+			}}
+			if run := runJob(t, cp, Options{}); run.result.Status != "completed" {
+				t.Fatalf("result = %+v, want completed", run.result)
+			}
+			if got := cloudEnv(stubs, t)["GCP_PROJECT"]; got != tc.want {
+				t.Errorf("GCP_PROJECT = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

@@ -503,8 +503,8 @@ func asPodIdentity(doc map[string]any) bool {
 	return false
 }
 
-// outputStream sends a work item's output to the API in order, at most once a second or every
-// 4 KiB, and the rest when closed.
+// outputStream sends a work item's output to the API in order, every 4 KiB or a second after the last
+// send, also when the work item prints nothing more, and the rest when closed.
 type outputStream struct {
 	ctx    context.Context //nolint:containedctx // the stream lives exactly as long as the work item
 	client *executor.Client
@@ -519,20 +519,35 @@ type outputStream struct {
 	rests []string
 	buf   bytes.Buffer
 	last  time.Time
+	// due sends what is buffered when no write does so in time. It is nil when none is waiting.
+	due *time.Timer
 }
+
+// outputInterval is how long a whole line waits at most before it is sent.
+const outputInterval = time.Second
 
 func (o *outputStream) Write(p []byte) (int, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.lines.Line = o.takeLocked
 	_, _ = o.lines.Write(p)
-	if time.Since(o.last) > time.Second || o.buf.Len() > 4096 {
+	if time.Since(o.last) > outputInterval || o.buf.Len() > 4096 {
 		o.flushLocked(o.ctx)
+	} else if o.buf.Len() > 0 && o.due == nil {
+		o.due = time.AfterFunc(outputInterval-time.Since(o.last), o.flushDue)
 	}
 	return len(p), nil
 }
 
-// takeLocked masks a line and adds it to what is sent next, which stays within what the API takes.
+// flushDue sends what the last writes left. After a flush or Close there is nothing to send.
+func (o *outputStream) flushDue() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.due = nil
+	o.flushLocked(o.ctx)
+}
+
+// takeLocked masks a line and bounds the raw batch before the client encodes it.
 func (o *outputStream) takeLocked(line string) {
 	line, o.rests = o.mask.StderrLine(line, o.rests)
 	if o.buf.Len()+len(line) > executor.MaxLineBytes {
@@ -561,4 +576,7 @@ func (o *outputStream) Close(ctx context.Context) {
 	o.ctx, o.lines.Line = ctx, o.takeLocked
 	o.lines.Flush()
 	o.flushLocked(ctx)
+	if o.due != nil {
+		o.due.Stop()
+	}
 }

@@ -36,13 +36,18 @@ func PlaybookSourceMessage(commit string, capturedAt *time.Time) string {
 	)
 }
 
-// FreshSourceMessage is the banner for a fresh-mode run: the playbook was captured at its branch
-// head when the job was launched, so the run uses the remote's latest commit (#933, decision 18).
-func FreshSourceMessage(commit string) string {
+// FreshSourceMessage is the banner for a fresh-mode run: its commit, and when that was read from the
+// branch. That was for this launch (#933, decision 18), or earlier within the playbook's cache
+// timeout (#549).
+func FreshSourceMessage(commit string, capturedAt *time.Time) string {
 	if commit == "" {
 		commit = "unknown"
 	} else if len(commit) > 7 {
 		commit = commit[:7]
 	}
-	return fmt.Sprintf("Source: fresh - running commit %s, captured from the branch head when this job was launched.\n", commit)
+	captured := ""
+	if capturedAt != nil {
+		captured = " " + capturedAt.UTC().Format("2006-01-02 15:04 MST")
+	}
+	return fmt.Sprintf("Source: fresh - running commit %s, updated from Git%s.\n", commit, captured)
 }

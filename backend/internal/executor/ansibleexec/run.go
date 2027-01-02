@@ -196,7 +196,7 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 		repoDir = checkoutDir
 		banner := PlaybookSourceMessage(source.Commit, source.CapturedAt)
 		if source.Mode == runnercontract.PlaybookSourceFresh {
-			banner = FreshSourceMessage(source.Commit)
+			banner = FreshSourceMessage(source.Commit, source.CapturedAt)
 		}
 		EmitEvent(jobCtx, events, PlaybookSourceEvent(banner))
 	case arts.VCS != nil:
@@ -219,6 +219,12 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 			return failed(err.Error())
 		}
 		mask.Add(unlocked)
+		// ssh offers the certificate of a key that it finds beside the key under this name.
+		if certificate := arts.Credential.SSHCertificate; certificate != "" {
+			if err := os.WriteFile(secrets.Path("ssh_key-cert.pub"), []byte(certificate+"\n"), 0o600); err != nil {
+				return failed("Failed to write the SSH key's certificate: " + err.Error())
+			}
+		}
 	}
 
 	// Ad hoc jobs ship the generated transient playbook as content instead of a repository; it is
@@ -509,6 +515,18 @@ func shredSecrets(ctx context.Context, secrets *executor.SecretDir, events Event
 	ended.ErrorMessage = strings.TrimPrefix(ended.ErrorMessage+"\n"+message, "\n")
 }
 
+// setsVariable reports whether the job's own variables or one of its custom credentials set the environment
+// variable name, so that a default of the platform gives way to it.
+func setsVariable(arts *runnercontract.AnsibleArtifacts, name string) bool {
+	if _, set := arts.EnvironmentVars[name]; set {
+		return true
+	}
+	return slices.ContainsFunc(arts.CustomCredentials, func(c runnercontract.CustomCredential) bool {
+		_, set := c.Injectors.Env[name]
+		return set
+	})
+}
+
 // playEnv is the environment ansible-playbook runs with: that of every stage, with the job's own
 // variables, which are its credential's port, its cloud identity materialised into files and its
 // vault, and the SSH settings its ansible.cfg leaves to the platform. A cloud
@@ -555,6 +573,11 @@ func playEnv(ctx context.Context, arts *runnercontract.AnsibleArtifacts, stages 
 		}
 		for k, v := range gcpEnv {
 			env = append(env, k+"="+v)
+		}
+		if !setsVariable(arts, ansible.GCPProjectVar) {
+			if project := ansible.GCPCredentialProject(arts.GCPServiceAccount); project != "" {
+				env = append(env, ansible.GCPProjectVar+"="+project)
+			}
 		}
 	}
 	env = stages.with(env...)

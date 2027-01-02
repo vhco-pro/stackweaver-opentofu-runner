@@ -98,6 +98,9 @@ func serveAskpass(ctx context.Context, dir, host, username, token string) (*askp
 	}
 	if err := os.Chmod(path, 0o600); err != nil {
 		_ = ln.Close()
+		if own != "" {
+			_ = os.RemoveAll(own)
+		}
 		return nil, fmt.Errorf("restricting the askpass socket: %w", err)
 	}
 	s := &askpassServer{ln: ln, path: path, own: own, host: host, username: username, token: token, done: make(chan struct{})}

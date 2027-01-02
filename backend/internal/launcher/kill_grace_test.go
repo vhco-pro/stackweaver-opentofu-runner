@@ -89,17 +89,17 @@ func TestCancelKeepsTheGraceButRemovesOnExit(t *testing.T) {
 	})
 }
 
-// The launcher's default kill grace is the job pod's terminationGracePeriodSeconds, so the kubelet
-// never sends SIGKILL to an executor the launcher still grants time to report (#933, D3, D4).
-func TestDefaultKillGraceIsThePodsGrace(t *testing.T) {
-	if got := (Config{}).killGrace(); got != 60*time.Second {
-		t.Errorf("default kill grace %s, want 60s", got)
+// Every stop gives the executor the same StopGrace: the launcher's own, the pod's when a node drains, and
+// a removal of a pod that still runs. The shortest one would cut off an apply that saves its state.
+func TestEveryStopGivesTheStopGrace(t *testing.T) {
+	if got := (Config{}).killGrace(); got != runnercontract.StopGrace {
+		t.Errorf("default kill grace %s, want %s", got, runnercontract.StopGrace)
 	}
 	pod := k8s.RenderPod(k8s.PodRequest{JobID: "run-x", Namespace: "jobs", PlatformImage: "platform:1", ExecutorPath: "/stackweaver"}, k8s.Template{})
 	if pod.Spec.TerminationGracePeriodSeconds == nil {
 		t.Fatal("the job pod sets no terminationGracePeriodSeconds")
 	}
-	if pg := time.Duration(*pod.Spec.TerminationGracePeriodSeconds) * time.Second; pg != (Config{}).killGrace() {
-		t.Errorf("pod grace %s, launcher kill grace %s: they must agree", pg, (Config{}).killGrace())
+	if got := time.Duration(*pod.Spec.TerminationGracePeriodSeconds) * time.Second; got != runnercontract.StopGrace {
+		t.Errorf("pod grace %s, want %s", got, runnercontract.StopGrace)
 	}
 }

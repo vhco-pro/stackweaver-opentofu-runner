@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -47,7 +48,7 @@ type ReadThrough struct {
 	Dir    string
 	Source Source
 	// Limit bounds the whole directory in bytes (cache.local_size_limit); zero means no bound.
-	// Over it, the least recently used entries go first.
+	// Over it, the least recently used entries outside the current job go first.
 	Limit int64
 	Logf  func(format string, args ...any)
 
@@ -60,10 +61,8 @@ func (r *ReadThrough) logf(format string, args ...any) {
 	}
 }
 
-// Prepare makes every entry of d present and verified under its pool's directory and
-// returns that directory, the source of the job's read-only mount. An entry the API does not hold,
-// or whose body does not hash to its key, is left out: the executor fetches what it lacks through
-// its blob route, and verifies everything it reads either way.
+// Prepare warms the pool's cache and returns its directory, the source of the job's read-only
+// mount. The executor fetches missing entries through its blob route and verifies everything it reads.
 func (r *ReadThrough) Prepare(ctx context.Context, d *runnercontract.CacheDescriptor) (string, error) {
 	prepared, err := r.PrepareJob(ctx, d)
 	return prepared.Dir, err
@@ -100,6 +99,7 @@ func (r *ReadThrough) PrepareJob(ctx context.Context, d *runnercontract.CacheDes
 	}
 	defer r.mu.Unlock()
 	keep := map[string]bool{}
+	defer r.evict(keep)
 	for _, e := range d.Entries {
 		if !e.Kind.Valid() || !validDigest(e.SHA256) {
 			continue
@@ -131,7 +131,6 @@ func (r *ReadThrough) PrepareJob(ctx context.Context, d *runnercontract.CacheDes
 	if err := ctx.Err(); err != nil {
 		return Preparation{}, err
 	}
-	r.evict(keep)
 	return prepared, nil
 }
 
@@ -220,7 +219,11 @@ func (r *ReadThrough) fetchAttempt(ctx context.Context, org string, e runnercont
 		}
 	}()
 	h := sha256.New()
-	_, copyErr := io.Copy(io.MultiWriter(tmp, h), body)
+	var source io.Reader = body
+	if r.Limit > 0 && r.Limit < math.MaxInt64 {
+		source = io.LimitReader(body, r.Limit+1)
+	}
+	size, copyErr := io.Copy(io.MultiWriter(tmp, h), source)
 	closeErr := tmp.Close()
 	if copyErr != nil || closeErr != nil {
 		var fileErr *os.PathError
@@ -229,6 +232,9 @@ func (r *ReadThrough) fetchAttempt(ctx context.Context, org string, e runnercont
 	}
 	if ctx.Err() != nil {
 		return false, ctx.Err()
+	}
+	if r.Limit > 0 && size > r.Limit {
+		return false, fmt.Errorf("the entry exceeds the local cache limit of %d bytes", r.Limit)
 	}
 	if hex.EncodeToString(h.Sum(nil)) != e.SHA256 {
 		return false, fmt.Errorf("the %s entry %s does not hash to its key; not placed", e.Kind, e.SHA256)
@@ -240,8 +246,8 @@ func (r *ReadThrough) fetchAttempt(ctx context.Context, org string, e runnercont
 	return false, os.Rename(tmp.Name(), path)
 }
 
-// evict removes the least recently used entries until the directory is under Limit, never one in
-// keep, which the job being placed is about to read.
+// evict removes the least recently used entries until the directory fits. It prefers to
+// retain entries the job being placed is about to read.
 func (r *ReadThrough) evict(keep map[string]bool) {
 	if r.Limit <= 0 {
 		return
@@ -265,13 +271,15 @@ func (r *ReadThrough) evict(keep map[string]bool) {
 		total += info.Size()
 		return nil
 	})
-	sort.Slice(files, func(i, j int) bool { return files[i].used.Before(files[j].used) })
+	sort.Slice(files, func(i, j int) bool {
+		if keep[files[i].path] != keep[files[j].path] {
+			return !keep[files[i].path]
+		}
+		return files[i].used.Before(files[j].used)
+	})
 	for _, f := range files {
 		if total <= r.Limit {
 			return
-		}
-		if keep[f.path] {
-			continue
 		}
 		if os.Remove(f.path) == nil {
 			total -= f.size

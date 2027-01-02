@@ -766,8 +766,8 @@ func TestExecute_ApplyCompletesWhenStoppedDuringStateUpload(t *testing.T) {
 	if ctx.Err() == nil || !bytes.Contains(h.api.state, []byte(`"serial":2`)) {
 		t.Fatal("the test did not stop the executor during the new state's upload")
 	}
-	if elapsed := time.Since(<-stopped); elapsed >= 60*time.Second {
-		t.Errorf("placement stopped after %s, want it to end within the 60-second kill grace", elapsed)
+	if elapsed := time.Since(<-stopped); elapsed >= runnercontract.StopGrace {
+		t.Errorf("placement stopped after %s, want it to end within the stop grace of %s", elapsed, runnercontract.StopGrace)
 	}
 	if res.Status != "completed" || h.api.completed == nil || h.api.completed.Status != "completed" {
 		t.Fatalf("apply status = %q, reported %+v, want completed", res.Status, h.api.completed)

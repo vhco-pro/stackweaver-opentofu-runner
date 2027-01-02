@@ -251,6 +251,7 @@ func runConfiguredLauncher() int {
 	return launcher.Main(launcher.Binary{
 		Executors:       map[string]driver.ExecutorFunc{launcher.EngineTofu: execute, launcher.EngineAnsible: execute},
 		Version:         launcherVersion(),
+		Release:         version,
 		HasUserEntry:    executor.HasOwnUserEntry,
 		RecoveryRuntime: runtime,
 	})

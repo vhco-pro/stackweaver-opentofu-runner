@@ -86,10 +86,15 @@ type Config struct {
 	StatusInterval time.Duration
 	// DrainGrace bounds how long in-flight jobs may run once the launcher is told to stop.
 	DrainGrace time.Duration
-	// KillGrace is how long a killed executor gets to report before it is stopped hard.
+	// KillGrace is how long a stopped executor gets to report before it is killed, StopGrace when zero.
 	KillGrace time.Duration
 	// HealthAddr is where /healthz and /readyz are served; empty serves none.
 	HealthAddr string
+	// MetricsEnabled serves Prometheus metrics on the health listener.
+	MetricsEnabled bool
+	// Release is the version stamped into the build, empty for a build without one. Metrics name it
+	// instead of AgentVersion, which the environment can set.
+	Release string
 	// ReapInterval is how often the failed placements kept for inspection are swept once their
 	// keep_failed_jobs_for has passed (RUNNER_REAP_INTERVAL); zero means DefaultReapInterval.
 	ReapInterval time.Duration
@@ -152,17 +157,18 @@ func (c Config) killGrace() time.Duration {
 	if c.KillGrace > 0 {
 		return c.KillGrace
 	}
-	return 60 * time.Second
+	return runnercontract.StopGrace
 }
 
 // Launcher registers once, holds one heartbeat, claims what it is offered and has its driver place
 // an executor for each claim (#933, D3).
 type Launcher struct {
-	cfg    Config
-	client *Client
-	driver driver.Driver
-	poller *Poller
-	goos   string
+	cfg     Config
+	client  *Client
+	driver  driver.Driver
+	poller  *Poller
+	goos    string
+	metrics *launcherMetrics
 	// onHealthListen, when set, is called with the health listener's address once it listens.
 	onHealthListen func(net.Addr)
 	// waitBackoff is the first pause after a wait that failed, a second when zero. Tests shorten it.
@@ -242,6 +248,10 @@ func New(cfg Config, d driver.Driver) *Launcher {
 		inContainer: runsInAContainer(),
 		promotions:  make(chan promotion, 64),
 		promoting:   map[string]struct{}{},
+	}
+	if cfg.MetricsEnabled {
+		l.metrics = newLauncherMetrics(l)
+		c.metrics = l.metrics
 	}
 	l.verifiers = l.defaultVerifiers
 	if cfg.CacheDir != "" {
@@ -693,8 +703,16 @@ func (l *Launcher) acquire(ctx context.Context, offer runnercontract.PendingJob,
 	// Every job runs its engine's job image, the platform default, until run images resolve a job's
 	// own image and level with its offer (D4).
 	report := &runnercontract.Placement{Driver: l.driver.Name(), Image: image, ImageLevel: runnercontract.ImageLevelPlatform}
-	if err := l.client.Start(ctx, offer, report); err != nil {
-		if !errors.Is(err, ErrClaimLost) && !terminalRefusal(err) {
+	claimStarted := time.Now()
+	err := l.client.Start(ctx, offer, report)
+	if l.metrics != nil {
+		l.metrics.claimTime.WithLabelValues(metricEngine(kind)).Observe(time.Since(claimStarted).Seconds())
+	}
+	if err != nil {
+		if errors.Is(err, ErrClaimLost) || terminalRefusal(err) {
+			l.metrics.acquired(kind, "not_started")
+		} else {
+			l.metrics.acquired(kind, "startup_failed")
 			l.client.logf("Claiming job %s failed: %v", offer.JobID, err)
 			l.deliverFailure(ctx, s, "the launcher could not confirm startup: "+err.Error())
 		}
@@ -703,7 +721,10 @@ func (l *Launcher) acquire(ctx context.Context, offer runnercontract.PendingJob,
 	tok, err := l.client.JobToken(ctx, offer.JobID, s.expected)
 	if err != nil {
 		l.client.logf("Job %s claimed but no job token was issued: %v", offer.JobID, err)
-		if !terminalRefusal(err) {
+		if terminalRefusal(err) {
+			l.metrics.acquired(kind, "not_started")
+		} else {
+			l.metrics.acquired(kind, "startup_failed")
 			l.deliverFailure(ctx, s, "the launcher could not obtain a job token: "+err.Error())
 		}
 		return
@@ -717,6 +738,7 @@ func (l *Launcher) acquire(ctx context.Context, offer runnercontract.PendingJob,
 		defer cancel()
 	}
 	if tok.RequiresIsolation && l.driver.Name() == driver.NameInProcess {
+		l.metrics.acquired(kind, "not_started")
 		l.client.logf("Refusing job %s: %s", offer.JobID, runnercontract.IsolationRefusal)
 		l.deliverFailure(ctx, s, runnercontract.IsolationRefusal)
 		return
@@ -724,6 +746,7 @@ func (l *Launcher) acquire(ctx context.Context, offer runnercontract.PendingJob,
 	// A preparation runs the repository's command: in-process it would run beside the launcher, and
 	// with host-identity it would reach the node's identity (D4).
 	if tok.Preparation && (l.driver.Name() == driver.NameInProcess || l.cfg.NetworkMode == NetworkHostIdentity) {
+		l.metrics.acquired(kind, "not_started")
 		l.client.logf("Refusing job %s: %s", offer.JobID, runnercontract.PreparationRefusal)
 		l.deliverFailure(ctx, s, runnercontract.PreparationRefusal)
 		return
@@ -761,6 +784,7 @@ func (l *Launcher) acquire(ctx context.Context, offer runnercontract.PendingJob,
 		} else if img.PullCredential {
 			cred, err := l.client.PullCredential(ctx, offer.JobID, tok.Attempt)
 			if err != nil {
+				l.metrics.acquired(kind, "startup_failed")
 				l.client.logf("Job %s: reading the pull credential of its run image failed: %v", offer.JobID, err)
 				l.deliverFailure(ctx, s, "the launcher could not read the pull credential of the run image "+img.Ref+": "+err.Error())
 				return
@@ -779,14 +803,27 @@ func (l *Launcher) acquire(ctx context.Context, offer runnercontract.PendingJob,
 		}
 	}
 	if ctx.Err() != nil {
+		l.metrics.acquired(kind, "not_started")
 		return
 	}
 	if l.driver.Name() == driver.NameContainer {
 		req.ReportImagePull = func(pull models.ImagePull) { _ = l.reportPull(ctx, s.jobID, s.token, pull) }
 	}
+	placeStarted := time.Now()
 	p, err := l.driver.Place(ctx, req)
 	var unavailable *driver.UnavailableError
 	cannotPlace := errors.As(err, &unavailable)
+	if l.metrics != nil {
+		l.metrics.placeTime.WithLabelValues(metricEngine(kind)).Observe(time.Since(placeStarted).Seconds())
+		switch {
+		case err == nil:
+			l.metrics.acquired(kind, "placed")
+		case cannotPlace:
+			l.metrics.acquired(kind, "driver_unavailable")
+		default:
+			l.metrics.acquired(kind, "place_failed")
+		}
+	}
 	s.unplaced = cannotPlace && !unavailable.MayRun
 	// The driver refuses a job for its own settings before it makes anything of it.
 	var refused *driver.JobError

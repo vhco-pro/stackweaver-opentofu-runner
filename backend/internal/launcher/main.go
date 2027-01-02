@@ -79,8 +79,9 @@ const (
 	EnvFirewallImage = "RUNNER_FIREWALL_IMAGE"
 	// EnvDockerConfig names, comma separated, the Docker config files (or directories of them) the
 	// launcher's own registry credentials are read from (one-launcher spec, A3, OD19).
-	EnvDockerConfig = "RUNNER_DOCKER_CONFIG"
-	EnvHealthAddr   = "RUNNER_HEALTH_ADDR"
+	EnvDockerConfig   = "RUNNER_DOCKER_CONFIG"
+	EnvHealthAddr     = "RUNNER_HEALTH_ADDR"
+	EnvMetricsEnabled = "RUNNER_METRICS_ENABLED"
 	// The Kubernetes driver's settings (#933, D4, D5, D11).
 	EnvJobNamespace = "RUNNER_JOB_NAMESPACE"
 	EnvPodTemplate  = "RUNNER_POD_TEMPLATE_CONFIGMAP"
@@ -135,6 +136,8 @@ type Binary struct {
 	Executors map[string]driver.ExecutorFunc
 	// Version is reported at registration.
 	Version string
+	// Release is the version stamped into the build, empty without one.
+	Release string
 	// HasUserEntry reports whether this process's user has an entry in /etc/passwd, which the jobs of
 	// the in-process driver need for SSH; nil leaves it unchecked.
 	HasUserEntry func() bool
@@ -149,6 +152,7 @@ func ConfigFromEnv(b Binary, getenv func(string) string) (Config, error) {
 		Name:         strings.TrimSpace(getenv(EnvName)),
 		NetworkMode:  firstOf(getenv(EnvNetworkMode), NetworkPlatform),
 		AgentVersion: b.Version,
+		Release:      b.Release,
 		HealthAddr:   firstOf(getenv(EnvHealthAddr), DefaultHealthAddr),
 		Capacity:     1,
 		DrainGrace:   5 * time.Minute,
@@ -159,6 +163,16 @@ func ConfigFromEnv(b Binary, getenv func(string) string) (Config, error) {
 	}
 	if cfg.HealthAddr == "off" {
 		cfg.HealthAddr = ""
+	}
+	switch getenv(EnvMetricsEnabled) {
+	case "true":
+		if cfg.HealthAddr == "" {
+			return cfg, errors.New(EnvMetricsEnabled + " needs a listener configured by " + EnvHealthAddr)
+		}
+		cfg.MetricsEnabled = true
+	case "", "false":
+	default:
+		return cfg, errors.New(EnvMetricsEnabled + " must be true or false")
 	}
 	if v := strings.TrimSpace(getenv(EnvCapacity)); v != "" {
 		n, err := strconv.Atoi(v)

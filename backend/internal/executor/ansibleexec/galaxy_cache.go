@@ -455,7 +455,7 @@ func validSegment(s string) bool {
 	return s != "" && s != "." && s != ".." && !strings.ContainsAny(s, `/\`)
 }
 
-// extractTarGz unpacks a verified archive into dir, refusing any entry that would leave it.
+// extractTarGz unpacks the files and directories of a verified Git archive into dir.
 func extractTarGz(path, dir string) error {
 	f, err := os.Open(path) //nolint:gosec // G304: the job's own cache scratch
 	if err != nil {
@@ -477,6 +477,9 @@ func extractTarGz(path, dir string) error {
 		if err != nil {
 			return err
 		}
+		if h.Typeflag == tar.TypeXGlobalHeader {
+			continue // git archive records the commit here.
+		}
 		target := filepath.Join(dir, h.Name) //nolint:gosec // G305: checked against root below
 		if !strings.HasPrefix(target+string(os.PathSeparator), root) {
 			return fmt.Errorf("the archive entry %s leaves its directory", h.Name)
@@ -487,6 +490,10 @@ func extractTarGz(path, dir string) error {
 				return err
 			}
 		case tar.TypeReg:
+			const maxFileBytes = 256 << 20
+			if h.Size > maxFileBytes {
+				return fmt.Errorf("extracting %s: the file exceeds 256 MiB", h.Name)
+			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
 				return err
 			}
@@ -494,10 +501,12 @@ func extractTarGz(path, dir string) error {
 			if err != nil {
 				return err
 			}
-			_, copyErr := io.Copy(out, io.LimitReader(tr, 256<<20))
+			_, copyErr := io.Copy(out, io.LimitReader(tr, maxFileBytes))
 			if err := errors.Join(copyErr, out.Close()); err != nil {
 				return err
 			}
+		default:
+			return fmt.Errorf("extracting %q: unsupported tar entry type %q", h.Name, h.Typeflag)
 		}
 	}
 }
