@@ -190,6 +190,10 @@ func (s engineScope) Init(ctx context.Context, dir string, env []string, readonl
 	return s.Run(ctx, dir, args, env, out, stderr)
 }
 
+func (s engineScope) Show(ctx context.Context, dir, plan string, env []string, out, stderr io.Writer) error {
+	return s.Run(ctx, dir, []string{"show", "-json", plan}, env, out, stderr)
+}
+
 func (s engineScope) Run(ctx context.Context, dir string, args, env []string, out, stderr io.Writer) error {
 	if s.record != "" {
 		env = append(env, "STUB_RECORD="+s.record)

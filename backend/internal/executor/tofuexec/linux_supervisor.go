@@ -25,10 +25,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/michielvha/logger"
 	"github.com/michielvha/stackweaver/backend/internal/executor"
 	"github.com/michielvha/stackweaver/backend/internal/executor/identity"
 	"github.com/michielvha/stackweaver/backend/internal/executor/outputmask"
 	"github.com/michielvha/stackweaver/backend/internal/executor/retention"
+	"github.com/michielvha/stackweaver/core/models"
 	"github.com/michielvha/stackweaver/core/runnercontract"
 	"github.com/michielvha/stackweaver/core/tofu"
 )
@@ -199,6 +201,8 @@ func (s *LinuxSupervisor) removeWork(ctx context.Context, res retention.Reservat
 
 type mutationScope interface {
 	Init(context.Context, string, []string, bool, io.Writer, io.Writer) error
+	// Show writes the saved plan as JSON. It comes before Run, which ends the scope's use.
+	Show(ctx context.Context, dir, plan string, environment []string, stdout, stderr io.Writer) error
 	Run(context.Context, string, []string, []string, io.Writer, io.Writer) error
 	Isolate(context.Context) error
 	Close()
@@ -331,6 +335,28 @@ func (p *linuxMutation) applyArguments(secrets *executor.SecretDir, receipt runn
 	}
 	args, _, _ := phaseArgs(p.proof.RunType, p.plan, path, nil)
 	return append([]string{args[0], "-json"}, args[1:]...), nil
+}
+
+// plannedVariableFile reads the plan inside the engine's own boundary, after admission, because an
+// encrypted plan can need the admitted environment.
+func (p *linuxMutation) plannedVariableFile(ctx context.Context, secrets *executor.SecretDir, environment []string) (string, error) {
+	version := p.artifacts.TofuVersion
+	if !comparesPlannedVariables(version) {
+		return "", nil
+	}
+	shown := planJSONBuffer{limit: models.MaxPrivatePlanJSONBytes}
+	if err := p.scope.Show(ctx, p.dir, p.plan, environment, &shown, io.Discard); err != nil {
+		logger.Warnf("Reading the saved plan before its guarded apply: %v", err)
+		return "", nil
+	}
+	path, err := writePlannedVariables(secrets, version, shown.content.Bytes())
+	if err != nil || path == "" {
+		return "", err
+	}
+	if err := os.Chown(path, int(p.uid), int(p.gid)); err != nil {
+		return "", fmt.Errorf("granting the engine access to the planned variables: %w", err)
+	}
+	return path, nil
 }
 
 func (s *LinuxSupervisor) isOriginalDriver(claim *runnercontract.MutationClaim) bool {
@@ -635,6 +661,11 @@ func (p *linuxMutation) Execute(ctx context.Context, receipt runnercontract.Muta
 	if err != nil {
 		return fail(err)
 	}
+	plannedFile, err := p.plannedVariableFile(ctx, secrets, environment)
+	if err != nil {
+		return fail(err)
+	}
+	args = withPlannedVariables(args, plannedFile)
 	var diagnosticStdout, diagnosticStderr privateDiagnosticBuffer
 	progress := make(mutationProgress)
 	reader, stdout := io.Pipe()

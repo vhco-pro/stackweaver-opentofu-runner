@@ -262,7 +262,8 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 	tfEnv := initEnv
 	maskEnvironment(job.mask, initEnv)
 
-	// Only ephemeral inputs get a fresh variable file during saved-plan apply.
+	// Of the workspace's variables, a saved-plan apply takes the ephemeral ones alone. The others come
+	// from the plan (plannedVariables).
 	_, isPlan, _ := phaseArgs(job.RunType, "", "", nil)
 	inputs := arts
 	if !isPlan && (len(arts.Variables) != 0 || len(arts.GeneratedTFCEnvironment) != 0) {
@@ -413,7 +414,17 @@ func run(ctx context.Context, c *executor.Client, job Job, arts *runnercontract.
 
 	var planned []logparser.PlannedResource
 	if !isPlan {
-		planned = plannedResources(ctx, tfBinary, terraformDir, tfEnv, planPath, job.mask)
+		planJSON, err := extractPlanJSON(ctx, tfBinary, terraformDir, tfEnv, planPath)
+		if err != nil {
+			logger.Warnf("Reading the saved plan before its apply: %s", job.mask.WrappedLines(err.Error()))
+		} else {
+			planned = plannedResources(planJSON)
+			file, err := writePlannedVariables(secrets, arts.TofuVersion, []byte(planJSON))
+			if err != nil {
+				return failed("", err)
+			}
+			args = withPlannedVariables(args, file)
+		}
 	}
 
 	if err := verifyPlanningStateFile(arts.StateInput, terraformDir); err != nil {
@@ -1136,13 +1147,7 @@ func restorePlanLockFile(planPath, terraformDir string) {
 	}
 }
 
-func plannedResources(ctx context.Context, tfBinary, dir string, env []string, planPath string, mask *outputmask.Mask) []logparser.PlannedResource {
-	planJSON, err := extractPlanJSON(ctx, tfBinary, dir, env, planPath)
-	if err != nil {
-		// Only the apply's progress starts from these; the apply itself reads the plan.
-		logger.Warnf("Listing the planned resources: %s", mask.WrappedLines(err.Error()))
-		return nil
-	}
+func plannedResources(planJSON string) []logparser.PlannedResource {
 	var plan map[string]any
 	if err := json.Unmarshal([]byte(planJSON), &plan); err != nil {
 		return nil
